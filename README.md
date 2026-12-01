@@ -187,6 +187,7 @@ python -I tools/install_dlc.py "%USERPROFILE%\Documents\crackdown2" "<DLC packag
 |---|---|
 | `crackdown2/` | Game hooks and runtime fixes |
 | `patches/sdk/` | SDK fixes |
+| `thirdparty/rexglue_guide/` | Unmodified [RexLiveless](https://github.com/SolarCookies/RexLiveless) Guide submodule (pull upstream updates with `tools/update-rexglue-guide.ps1` or `.sh`; Crackdown 2 hooks live in `crackdown2/src/hooks_live.cpp`) |
 | `archipelago/crackdown2/` | The Archipelago world |
 | `docs/` | `re-notes.md` (reverse-engineering notes), `playbook.md`, plans and handoffs |
 

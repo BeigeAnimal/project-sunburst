@@ -1,3 +1,6 @@
 [submodule "sdk"]
 	path = sdk
 	url = https://github.com/rexglue/rexglue-sdk
+[submodule "thirdparty/rexglue_guide"]
+	path = thirdparty/rexglue_guide
+	url = https://github.com/SolarCookies/RexLiveless.git

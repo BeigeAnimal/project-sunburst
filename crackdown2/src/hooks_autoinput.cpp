@@ -23,6 +23,7 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging/macros.h>
+#include <rexglue_guide/guide.h>
 
 REXCVAR_DEFINE_STRING(auto_input, "", "Crackdown2",
                       "Test only: comma list of pad inputs TOKEN[:hold_ms] played in order (see hooks_autoinput.cpp)");
@@ -112,6 +113,20 @@ namespace {
 
 void Apply(PPCContext& ctx, uint8_t* base, uint32_t user, uint32_t state_ea) {
   if (!state_ea) return;
+  // Hold guest controller input while the RexLiveless Guide, sign-in screen, or keyboard is open
+  // (RexLiveless's own XamInputGetState already read the real pad state before we return here).
+  if (rexglue_guide::IsOpen()) {
+    if (ctx.r3.u32 == 0) {
+      REX_STORE_U16(state_ea + 4, 0);
+      REX_STORE_U8(state_ea + 6, 0);
+      REX_STORE_U8(state_ea + 7, 0);
+      REX_STORE_U16(state_ea + 8, 0);
+      REX_STORE_U16(state_ea + 10, 0);
+      REX_STORE_U16(state_ea + 12, 0);
+      REX_STORE_U16(state_ea + 14, 0);
+    }
+    return;
+  }
   if (user == 0) {
     if (const uint16_t extra = g_test_buttons.load(std::memory_order_relaxed) | crackdown2::SweepWatchdogButtons()) {
       REX_STORE_U16(state_ea + 4, uint16_t(REX_LOAD_U16(state_ea + 4) | extra));
