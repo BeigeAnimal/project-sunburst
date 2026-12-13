@@ -20,10 +20,10 @@ def install(root, package):
     name = os.path.basename(package)
     assert len(name) <= 42, f'{name}: keep the original package file name'
     display = d[0x411:0x411 + 256].decode('utf-16-be').split('\0')[0]
-    license_mask = 0
-    for i in range(16):
-        _, bits, flags = struct.unpack('>QII', d[0x22C + 16 * i:0x22C + 16 * i + 16])
-        if flags: license_mask |= bits
+    # The package's license table names the buyer's console/profile, which nothing here can check, and the
+    # Toy Box premium items stay locked with the bits it grants a dump (0x1): the installed package is the
+    # license, so every offer bit is set.
+    license_mask = 0xFFFFFFFF
 
     base = os.path.join(root, '0000000000000000', f'{TITLE:08X}')
     dest = os.path.join(base, '00000002', name)

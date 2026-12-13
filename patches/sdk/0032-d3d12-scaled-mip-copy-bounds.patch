@@ -1,0 +1,47 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] d3d12: clamp scaled-texture mip copies to the host mip size
+
+With draw resolution scaling (resolution_scale=2, or draw_resolution_scale_y
+above 1), a resolution-scaled texture's non-packed mip is loaded into a
+footprint of max(guest size >> level, 1) * scale, but the host mip is
+max(guest size * scale >> level, 1). Once the guest mip reaches 1 the host mip
+is smaller: a 256x1 base scaled 2x copies 256x2 into the 256x1 level. The copy
+then writes past the destination (D3D12 debug layer:
+COPYTEXTUREREGION_DSTREGIONOUTOFBOUNDS, 256x2 into 256x1 down to 2x2 into 2x1)
+and the device is removed (0x887A0001 INVALID_CALL) about 2 s after boot.
+Width only reaches the mismatch at the last mip, which is why x-only scaling
+survived.
+
+The non-packed path now copies a source box clamped to the host mip, the same
+extent the packed-tail path already uses.
+
+---
+diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
+index 2be0e8e..db7e4e7 100644
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -1920,6 +1920,24 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+                      host_block_height);
+       source_box.back = source_box.front + std::max(depth >> level, uint32_t(1));
+       source_box_ptr = &source_box;
++    } else if (texture_resolution_scaled) {
++      // A scaled mip is loaded as max(guest size >> level, 1) * scale, but the host mip is
++      // max(guest size * scale >> level, 1): once the guest size reaches 1 the host mip is smaller,
++      // and copying the whole footprint is COPYTEXTUREREGION_DSTREGIONOUTOFBOUNDS (device removed).
++      const D3D12_SUBRESOURCE_FOOTPRINT& footprint = location_source.PlacedFootprint.Footprint;
++      source_box.left = 0;
++      source_box.top = 0;
++      source_box.front = 0;
++      source_box.right = std::min(
++          footprint.Width,
++          rex::align(std::max((width * texture_resolution_scale_x) >> level, uint32_t(1)),
++                     host_block_width));
++      source_box.bottom = std::min(
++          footprint.Height,
++          rex::align(std::max((height * texture_resolution_scale_y) >> level, uint32_t(1)),
++                     host_block_height));
++      source_box.back = footprint.Depth;
++      source_box_ptr = &source_box;
+     } else {
+       source_box_ptr = nullptr;
+     }

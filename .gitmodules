@@ -4,3 +4,6 @@
 [submodule "thirdparty/rexglue_guide"]
 	path = thirdparty/rexglue_guide
 	url = https://github.com/SolarCookies/RexLiveless.git
+[submodule "thirdparty/XenosRecomp"]
+	path = thirdparty/XenosRecomp
+	url = https://github.com/zolaware/reblue-XenosRecomp.git

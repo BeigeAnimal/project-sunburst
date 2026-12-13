@@ -99,13 +99,10 @@ rex::ui::FrameStats GuestFrameStats() {
 void FlushFrameLog() {
   if (g_log) std::fflush(g_log);
 }
-}  // namespace crackdown2
-
-
-REX_HOOK_RAW(sub_82385DA8) {
+void OnGuestFramePresent(uint8_t* base) {
   PaceFrame();
-  crackdown2::ap::ProbeFrame(base);
+  if (base) crackdown2::ap::ProbeFrame(base);
   OnFrame();
   crackdown2::UpdateSimClock();
-  __imp__sub_82385DA8(ctx, base);
 }
+}  // namespace crackdown2

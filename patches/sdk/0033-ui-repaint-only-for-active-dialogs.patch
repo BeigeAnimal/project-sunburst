@@ -1,0 +1,83 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ui: repaint continuously only for dialogs that need it
+
+ReXApp always registers the achievement toast dialog (it waits for Push).
+ImGuiDrawer requested a UI repaint after every draw while any dialog was
+registered, so the presenter repainted at every UI tick, i.e. every vblank:
+with --vsync=false the window presented the same guest frame at the monitor
+refresh rate (240 presents/s on a 240 Hz display with --fps_cap=60), which
+frame rate overlays report as an uncapped frame rate, and the GPU redid the
+output copy each time.
+
+ImGuiDialog::NeedsContinuousRepaint() (default true, declared last so the
+vtable slots of existing overrides don't move) lets a dialog opt out; the
+toast returns true only while a toast is queued. The UI still repaints with
+every guest output refresh, so a pushed toast shows on the next guest frame
+and then animates continuously until it expires. The debug, console and
+settings overlays keep repainting continuously while open.
+
+---
+diff --git a/include/rex/ui/imgui_dialog.h b/include/rex/ui/imgui_dialog.h
+index a7ab6b3..8fbbf2d 100644
+--- a/include/rex/ui/imgui_dialog.h
++++ b/include/rex/ui/imgui_dialog.h
+@@ -52,6 +52,11 @@ class ImGuiDialog {
+   virtual void OnClose() {}
+   virtual void OnDraw(ImGuiIO& io) { (void)io; }
+ 
++ public:
++  // False while the dialog has nothing to show, so the drawer stops repainting at the monitor rate and the
++  // window presents only with the guest output. Declared last to keep the existing vtable slots.
++  virtual bool NeedsContinuousRepaint() const { return true; }
++
+  private:
+   ImGuiDrawer* imgui_drawer_ = nullptr;
+   bool has_close_pending_ = false;
+diff --git a/include/rex/ui/overlay/achievement_toast.h b/include/rex/ui/overlay/achievement_toast.h
+index 7642601..2af72fc 100644
+--- a/include/rex/ui/overlay/achievement_toast.h
++++ b/include/rex/ui/overlay/achievement_toast.h
+@@ -35,6 +35,12 @@ class AchievementToastDialog : public AchievementNotificationDialog {
+   // Thread-safe: safe to call from any thread, including guest threads.
+   void Push(const rex::system::AchievementEvent& event) override;
+ 
++  // Always registered for Push, but only animates while a toast is queued.
++  bool NeedsContinuousRepaint() const override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return !queue_.empty();
++  }
++
+  protected:
+   void OnDraw(ImGuiIO& io) override;
+ 
+@@ -47,7 +53,7 @@ class AchievementToastDialog : public AchievementNotificationDialog {
+     std::optional<std::chrono::steady_clock::time_point> visible_since;
+   };
+ 
+-  std::mutex mutex_;
++  mutable std::mutex mutex_;
+   std::deque<PendingToast> queue_;
+   AchievementIconCache icon_cache_;
+ };
+diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
+index f270f3c..b7edb33 100644
+--- a/src/ui/imgui_drawer.cpp
++++ b/src/ui/imgui_drawer.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <cfloat>
+ #include <cstring>
+ #include <filesystem>
+@@ -436,7 +437,8 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
+   // it now if needed.
+   DetachIfLastDialogRemoved();
+ 
+-  if (!dialogs_.empty()) {
++  if (std::any_of(dialogs_.begin(), dialogs_.end(),
++                  [](const ImGuiDialog* dialog) { return dialog->NeedsContinuousRepaint(); })) {
+     // Repaint (and handle input) continuously if still active. In detached mode
+     // there is no presenter; the app drives repaint via its own present loop.
+     if (presenter_) {

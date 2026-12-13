@@ -1,0 +1,179 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+namespace rex::ui {
+class ImGuiDrawer;
+}
+
+namespace crackdown2::renderer {
+
+using Microsoft::WRL::ComPtr;
+
+struct UploadAllocation {
+  void* cpu_ptr = nullptr;
+  D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
+  uint32_t offset = 0;
+  uint32_t size = 0;
+  ID3D12Resource* buffer = nullptr;
+};
+
+struct DescriptorHandle {
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+  uint32_t index = UINT32_MAX;
+  bool valid() const { return index != UINT32_MAX; }
+};
+
+class D3D12Backend {
+ public:
+  static constexpr uint32_t kFrameCount = 3;
+  static constexpr uint32_t kSrvHeapCapacity = 16384;
+  static constexpr uint32_t kSamplerHeapCapacity = 2048;
+  static constexpr uint32_t kRtvHeapCapacity = 1024;
+  static constexpr uint32_t kDsvHeapCapacity = 256;
+  static constexpr uint32_t kUploadRingBytesPerFrame = 256 * 1024 * 1024;  // 256 MB
+  static constexpr uint32_t kOcclusionQueryCapacity = 4096;
+
+  static D3D12Backend& Instance();
+
+  bool Initialize(HWND hwnd, uint32_t width, uint32_t height);
+  void Shutdown();
+
+  void SetPendingWindow(HWND hwnd, uint32_t width, uint32_t height);
+  bool EnsureInitialized();
+  bool IsInitialized() const { return initialized_.load(std::memory_order_acquire); }
+
+  void RequestResize(uint32_t width, uint32_t height);
+  void SetImGuiDrawer(rex::ui::ImGuiDrawer* drawer) { imgui_drawer_ = drawer; }
+
+  // Frame lifecycle (called on guest render thread)
+  bool BeginFrame();
+  void EndFrameAndPresent(bool vsync);
+  void WaitForGpuIdle();
+
+  // Upload ring allocation (256-byte aligned by default)
+  UploadAllocation AllocateUpload(uint32_t size, uint32_t alignment = 256);
+
+  // Hardware occlusion queries (per-frame heap + readback buffer, zero-stall async read)
+  uint32_t AllocateOcclusionQuery(uint32_t& out_frame_idx, uint64_t& out_fence);
+  ID3D12QueryHeap* current_occ_query_heap() const {
+    return frames_[frame_index_].occ_query_heap.Get();
+  }
+  ID3D12Resource* current_occ_readback() const {
+    return frames_[frame_index_].occ_readback.Get();
+  }
+  bool TryReadOcclusionQuery(uint32_t frame_idx, uint32_t slot, uint64_t fence_val,
+                             uint64_t& out_samples) const;
+
+  // Descriptor allocators
+  DescriptorHandle AllocateSrv();
+  void FreeSrv(uint32_t index);
+  DescriptorHandle AllocateSampler();
+  DescriptorHandle AllocateRtv();
+  DescriptorHandle AllocateDsv();
+
+  // Helpers for texture/buffer upload on active command list
+  void TransitionResource(ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                          D3D12_RESOURCE_STATES after);
+  void TrackFrameResource(ComPtr<ID3D12Resource> res);
+
+  ID3D12Device* device() const { return device_.Get(); }
+  ID3D12CommandQueue* queue() const { return queue_.Get(); }
+  ID3D12GraphicsCommandList* cmd_list() const { return cmd_list_.Get(); }
+  ID3D12RootSignature* xenos_root_signature() const { return xenos_root_sig_.Get(); }
+  ID3D12DescriptorHeap* srv_heap() const { return srv_heap_.Get(); }
+  ID3D12DescriptorHeap* sampler_heap() const { return sampler_heap_.Get(); }
+
+  ID3D12Resource* current_backbuffer() const { return backbuffers_[backbuffer_index_].Get(); }
+  D3D12_CPU_DESCRIPTOR_HANDLE current_backbuffer_rtv() const;
+  uint32_t width() const { return width_; }
+  uint32_t height() const { return height_; }
+  uint32_t frame_index() const { return frame_index_; }
+  bool frame_open() const { return frame_open_; }
+
+  std::mutex& mutex() { return mutex_; }
+
+ private:
+  D3D12Backend() = default;
+  ~D3D12Backend();
+
+  bool CreateSwapChainResources();
+  void ReleaseSwapChainResources();
+  bool CreateXenosRootSignature();
+  void ApplyPendingResize();
+  void WaitForFrame(uint32_t frame_idx);
+
+  struct FrameContext {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Resource> upload_buffer;
+    uint8_t* upload_cpu_ptr = nullptr;
+    uint32_t upload_offset = 0;
+    uint64_t fence_value = 0;
+    ComPtr<ID3D12QueryHeap> occ_query_heap;
+    ComPtr<ID3D12Resource> occ_readback;
+    const uint64_t* occ_cpu_ptr = nullptr;
+    uint32_t occ_cursor = 0;
+    std::vector<ComPtr<ID3D12Resource>> transient_resources;
+  };
+
+  std::mutex mutex_;
+  std::atomic<bool> initialized_{false};
+  std::atomic<bool> shutting_down_{false};
+  HWND hwnd_ = nullptr;
+  uint32_t width_ = 1280;
+  uint32_t height_ = 720;
+  std::atomic<uint32_t> pending_width_{0};
+  std::atomic<uint32_t> pending_height_{0};
+  rex::ui::ImGuiDrawer* imgui_drawer_ = nullptr;
+
+  ComPtr<IDXGIFactory4> factory_;
+  ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12CommandQueue> queue_;
+  ComPtr<IDXGISwapChain3> swapchain_;
+  ComPtr<ID3D12GraphicsCommandList> cmd_list_;
+  ComPtr<ID3D12RootSignature> xenos_root_sig_;
+
+  ComPtr<ID3D12Fence> fence_;
+  HANDLE fence_event_ = nullptr;
+  uint64_t next_fence_value_ = 1;
+
+  std::array<FrameContext, kFrameCount> frames_{};
+  std::array<ComPtr<ID3D12Resource>, kFrameCount> backbuffers_{};
+  uint32_t frame_index_ = 0;
+  uint32_t backbuffer_index_ = 0;
+  bool frame_open_ = false;
+
+  // Descriptor heaps
+  ComPtr<ID3D12DescriptorHeap> srv_heap_;
+  ComPtr<ID3D12DescriptorHeap> sampler_heap_;
+  ComPtr<ID3D12DescriptorHeap> rtv_heap_;
+  ComPtr<ID3D12DescriptorHeap> dsv_heap_;
+  uint32_t srv_stride_ = 0;
+  uint32_t sampler_stride_ = 0;
+  uint32_t rtv_stride_ = 0;
+  uint32_t dsv_stride_ = 0;
+
+  uint32_t next_srv_index_ = 0;
+  std::vector<uint32_t> free_srv_indices_;
+  uint32_t next_sampler_index_ = 0;
+  uint32_t next_rtv_index_ = kFrameCount;  // 0..kFrameCount-1 reserved for backbuffers
+  uint32_t next_dsv_index_ = 0;
+};
+
+}  // namespace crackdown2::renderer
