@@ -18,6 +18,7 @@
 #include <bit>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <vector>
@@ -25,33 +26,15 @@
 #include <set>
 #include <sstream>
 #include <cstdint>
-#include <cstdio>
-#include <filesystem>
+#include <iomanip>
 #include <string>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging/macros.h>
+#include <rex/ppc/hook.h>
 
-REXCVAR_DEFINE_BOOL(ap_probe, false, "Crackdown2",
-                    "Diagnostic: log orb pickups, XP and skill-level calls, and dump the orb registry");
-REXCVAR_DEFINE_STRING(ap_probe_dump, "", "Crackdown2",
-                      "Diagnostic: with --ap_probe, write the orb registry as JSON to this file");
-REXCVAR_DEFINE_INT32(ap_dev_teleport_orb, -1, "Crackdown2",
-                     "Test tool: move the agent onto this registry ordinal's pickup once, "
-                     "--ap_dev_teleport_delay_s after the agent's controller first updates");
-REXCVAR_DEFINE_DOUBLE(ap_dev_teleport_delay_s, 8.0, "Crackdown2",
-                      "With --ap_dev_teleport_orb / --ap_dev_sweep: delay in seconds");
-REXCVAR_DEFINE_STRING(ap_dev_sweep, "", "Crackdown2", "Test tool: pickups or jump (see ap_probe.cpp)");
-REXCVAR_DEFINE_STRING(ap_dev_sweep_out, "", "Crackdown2", "Test tool: CSV for --ap_dev_sweep");
-REXCVAR_DEFINE_INT32(ap_dev_sweep_from, 0, "Crackdown2", "Test tool: first registry ordinal for --ap_dev_sweep");
-REXCVAR_DEFINE_INT32(ap_dev_sweep_to, 9999, "Crackdown2", "Test tool: last registry ordinal for --ap_dev_sweep");
-REXCVAR_DEFINE_STRING(ap_dev_sweep_skip, "", "Crackdown2",
-                      "Test tool: skip pickups already in these sweep CSVs (comma-separated paths), to resume");
-REXCVAR_DEFINE_BOOL(ap_dev_sweep_ring, false, "Crackdown2", "Test tool: --ap_dev_sweep=pickups also drops around orbs");
-REXCVAR_DEFINE_INT32(ap_dev_complete_race, -1, "Crackdown2",
-                     "Test tool (synthetic): write a finish time into this race's +940 once, 20 s into gameplay, to "
-                     "exercise the race check path without driving the race");
+#include "cd2_log.h"
+#include "cd2_settings.h"
+
+#define REXCVAR_GET(name) (crackdown2::GetSettings().name.Get())
 
 namespace {
 constexpr uint32_t kStatsPtr = 0x83800E20;
@@ -79,18 +62,23 @@ void DumpRegistry(uint8_t* base) {
               REX_LOAD_U32(stats + 4036));
   const std::string& path = REXCVAR_GET(ap_probe_dump);
   if (path.empty()) return;
-  std::FILE* f = std::fopen(path.c_str(), "w");
-  if (!f) return;
-  std::fputs("[\n", f);
+  std::ofstream f(path);
+  if (!f.is_open()) return;
+  f << "[\n";
+  bool first = true;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t p = REX_LOAD_U32(stats + 12 + 4 * i);
-    std::fprintf(f, "%s{\"n\":%u,\"ptr\":\"%08X\",\"vt\":\"%08X\",\"reg\":%u,\"type\":%u,\"district\":%u,"
-                 "\"pos\":[%.3f,%.3f,%.3f],\"active\":%u}\n", i ? "," : "", i, p, REX_LOAD_U32(p),
-                 REX_LOAD_U32(p + 128), REX_LOAD_U32(p + 136), REX_LOAD_U32(p + 140), F32(base, p + 144),
-                 F32(base, p + 148), F32(base, p + 152), REX_LOAD_U8(p + 160));
+    if (!p) continue;
+    f << (first ? "" : ",") << "{\"n\":" << i << ",\"ptr\":\"" << std::uppercase << std::hex
+      << std::setw(8) << std::setfill('0') << p << "\",\"vt\":\"" << std::setw(8)
+      << REX_LOAD_U32(p) << std::dec << "\",\"reg\":" << REX_LOAD_U32(p + 128)
+      << ",\"type\":" << REX_LOAD_U32(p + 136) << ",\"district\":" << REX_LOAD_U32(p + 140)
+      << std::fixed << std::setprecision(3) << ",\"pos\":[" << F32(base, p + 144) << ','
+      << F32(base, p + 148) << ',' << F32(base, p + 152) << "],\"active\":"
+      << uint32_t(REX_LOAD_U8(p + 160)) << "}\n";
+    first = false;
   }
-  std::fputs("]\n", f);
-  std::fclose(f);
+  f << "]\n";
   REXLOG_INFO("ap_probe: wrote {} pickups to {}", count, path);
 }
 
@@ -105,14 +93,15 @@ void DumpRaces(uint8_t* base) {
   const uint32_t m = REX_LOAD_U32(0x83801614);
   if (!m) return;
   const uint32_t begin = REX_LOAD_U32(m + 128), end = REX_LOAD_U32(m + 132);
-  const uint32_t n = end > begin ? (end - begin) / 4 : 0;
+  const uint32_t n = (begin && end > begin) ? (end - begin) / 4 : 0;
   if (n != last) { last = n; stable = 0; return; }
   if (!n || n > 200 || ++stable < 300) return;
   done = true;
   REXLOG_INFO("ap_probe: race manager {:08X} vt {:08X} races {} road done {} rooftop done {}", m, REX_LOAD_U32(m), n,
-              REX_LOAD_U8(m + 427), REX_LOAD_U8(m + 428));
+              uint32_t(REX_LOAD_U8(m + 427)), uint32_t(REX_LOAD_U8(m + 428)));
   for (uint32_t i = 0; i < n; ++i) {
     const uint32_t r = REX_LOAD_U32(begin + 4 * i);
+    if (!r) continue;
     const uint32_t proto = REX_LOAD_U32(r + 876);
     REXLOG_INFO("ap_probe: race {} obj {:08X} vt {:08X} time {:08X} group {:08X} proto {:08X} proto_vt {:08X} "
                 "words {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", i, r, REX_LOAD_U32(r),
@@ -123,28 +112,36 @@ void DumpRaces(uint8_t* base) {
   // JSON for tools/re/make_ap_catalog.py: ordinal, kind (prototype vtable 0x8215CAA0 road / 0x8215C888 rooftop),
   // group, GUID (+8..+20) and position (+0x70).
   if (const std::string& path = REXCVAR_GET(ap_probe_dump); !path.empty()) {
-    if (std::FILE* f = std::fopen((path + ".races.json").c_str(), "w")) {
-      std::fputs("[\n", f);
+    if (std::ofstream f(path + ".races.json"); f.is_open()) {
+      f << "[\n";
+      bool first = true;
       for (uint32_t i = 0; i < n; ++i) {
         const uint32_t r = REX_LOAD_U32(begin + 4 * i);
-        const uint32_t pvt = REX_LOAD_U32(REX_LOAD_U32(r + 876));
-        std::fprintf(f, "%s{\"n\":%u,\"kind\":\"%s\",\"group\":\"%08X\",\"guid\":\"%08X%08X%08X%08X\","
-                     "\"pos\":[%.3f,%.3f,%.3f],\"time\":%d}\n", i ? "," : "", i,
-                     pvt == 0x8215CAA0 ? "road" : pvt == 0x8215C888 ? "rooftop" : "?", REX_LOAD_U32(r + 932),
-                     REX_LOAD_U32(r + 8), REX_LOAD_U32(r + 12), REX_LOAD_U32(r + 16), REX_LOAD_U32(r + 20),
-                     F32(base, r + 0x70), F32(base, r + 0x74), F32(base, r + 0x78), int32_t(REX_LOAD_U32(r + 940)));
+        if (!r) continue;
+        const uint32_t proto = REX_LOAD_U32(r + 876);
+        const uint32_t pvt = proto ? REX_LOAD_U32(proto) : 0;
+        f << (first ? "" : ",") << "{\"n\":" << i << ",\"kind\":\""
+          << (pvt == 0x8215CAA0 ? "road" : pvt == 0x8215C888 ? "rooftop" : "?")
+          << "\",\"group\":\"" << std::uppercase << std::hex << std::setfill('0') << std::setw(8)
+          << REX_LOAD_U32(r + 932) << "\",\"guid\":\"" << std::setw(8) << REX_LOAD_U32(r + 8)
+          << std::setw(8) << REX_LOAD_U32(r + 12) << std::setw(8) << REX_LOAD_U32(r + 16)
+          << std::setw(8) << REX_LOAD_U32(r + 20) << std::dec << std::fixed << std::setprecision(3)
+          << "\",\"pos\":[" << F32(base, r + 0x70) << ',' << F32(base, r + 0x74) << ','
+          << F32(base, r + 0x78) << "],\"time\":" << int32_t(REX_LOAD_U32(r + 940)) << "}\n";
+        first = false;
       }
-      std::fputs("]\n", f);
-      std::fclose(f);
+      f << "]\n";
     }
   }
   // One full race object, for finding its name/id fields.
   const uint32_t r0 = REX_LOAD_U32(begin);
-  for (uint32_t off = 0; off < 1024; off += 32) {
-    REXLOG_INFO("ap_probe: race0 +{:03X}: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", off,
-                REX_LOAD_U32(r0 + off), REX_LOAD_U32(r0 + off + 4), REX_LOAD_U32(r0 + off + 8),
-                REX_LOAD_U32(r0 + off + 12), REX_LOAD_U32(r0 + off + 16), REX_LOAD_U32(r0 + off + 20),
-                REX_LOAD_U32(r0 + off + 24), REX_LOAD_U32(r0 + off + 28));
+  if (r0) {
+    for (uint32_t off = 0; off < 1024; off += 32) {
+      REXLOG_INFO("ap_probe: race0 +{:03X}: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", off,
+                  REX_LOAD_U32(r0 + off), REX_LOAD_U32(r0 + off + 4), REX_LOAD_U32(r0 + off + 8),
+                  REX_LOAD_U32(r0 + off + 12), REX_LOAD_U32(r0 + off + 16), REX_LOAD_U32(r0 + off + 20),
+                  REX_LOAD_U32(r0 + off + 24), REX_LOAD_U32(r0 + off + 28));
+    }
   }
 }
 
@@ -170,7 +167,8 @@ void DumpTracker(uint8_t* base) {
   }
   for (uint32_t list : {3044u, 3060u, 3076u}) {
     const uint32_t b = REX_LOAD_U32(t + list + 4), e = REX_LOAD_U32(t + list + 8);
-    for (uint32_t a = b; a < e && a < b + 16 * 64; a += 16)
+    if (!b || e <= b) continue;
+    for (uint32_t a = b; a < e && (a - b) < 16 * 64; a += 16)
       REXLOG_INFO("ap_probe: tracker list +{} guid {:08X}{:08X}{:08X}{:08X}", list, REX_LOAD_U32(a), REX_LOAD_U32(a + 4),
                   REX_LOAD_U32(a + 8), REX_LOAD_U32(a + 12));
   }
@@ -188,40 +186,50 @@ void DumpCampaign(PPCContext& ctx, uint8_t* base) {
   const uint32_t c = REX_LOAD_U32(0x838009CC);
   if (!c) return;
   const uint32_t begin = REX_LOAD_U32(c + 12), end = REX_LOAD_U32(c + 16);
-  const uint32_t n = end > begin && end - begin < 0x4000 ? (end - begin) / 4 : 0;
-  REXLOG_INFO("ap_probe: campaign {:08X} objectives {} bytes40 {} {} {} {} {} {} {}", c, n, REX_LOAD_U8(c + 40),
-              REX_LOAD_U8(c + 41), REX_LOAD_U8(c + 42), REX_LOAD_U8(c + 43), REX_LOAD_U8(c + 44), REX_LOAD_U8(c + 45),
-              REX_LOAD_U8(c + 46));
+  const uint32_t n = (begin && end > begin && end - begin < 0x4000) ? (end - begin) / 4 : 0;
+  REXLOG_INFO("ap_probe: campaign {:08X} objectives {} bytes40 {} {} {} {} {} {} {}", c, n,
+              uint32_t(REX_LOAD_U8(c + 40)), uint32_t(REX_LOAD_U8(c + 41)), uint32_t(REX_LOAD_U8(c + 42)),
+              uint32_t(REX_LOAD_U8(c + 43)), uint32_t(REX_LOAD_U8(c + 44)), uint32_t(REX_LOAD_U8(c + 45)),
+              uint32_t(REX_LOAD_U8(c + 46)));
   const std::string& path = REXCVAR_GET(ap_probe_dump);
-  std::FILE* f = path.empty() ? nullptr : std::fopen((path + ".campaign.json").c_str(), "w");
-  if (f) std::fputs("[\n", f);
+  std::ofstream f;
+  if (!path.empty()) {
+    f.open(path + ".campaign.json");
+    if (f.is_open()) f << "[\n";
+  }
+  bool first = true;
   for (uint32_t i = 0; i < n; ++i) {
     const uint32_t iface = REX_LOAD_U32(begin + 4 * i);
-    if (!iface) continue;
+    if (iface < 16) continue;
+    const uint32_t vt = REX_LOAD_U32(iface);
+    if (!vt) continue;
     const uint32_t obj = iface - 16;
     const PPCContext saved = ctx;
     ctx.r3.u64 = iface;
-    ctx.ctr.u64 = REX_LOAD_U32(REX_LOAD_U32(iface) + 80);
+    ctx.ctr.u64 = REX_LOAD_U32(vt + 80);
     REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
     const uint32_t done = ctx.r3.u32 & 0xFF;
     ctx = saved;
     REXLOG_INFO("ap_probe: objective {} obj {:08X} vt {:08X} iface_vt {:08X} guid {:08X}{:08X}{:08X}{:08X} done {} "
-                "pos {:.1f} {:.1f} {:.1f}", i, obj, REX_LOAD_U32(obj), REX_LOAD_U32(iface), REX_LOAD_U32(obj + 8),
+                "pos {:.1f} {:.1f} {:.1f}", i, obj, REX_LOAD_U32(obj), vt, REX_LOAD_U32(obj + 8),
                 REX_LOAD_U32(obj + 12), REX_LOAD_U32(obj + 16), REX_LOAD_U32(obj + 20), done, F32(base, obj + 0x70),
                 F32(base, obj + 0x74), F32(base, obj + 0x78));
-    if (f)
-      std::fprintf(f, "%s{\"n\":%u,\"vt\":\"%08X\",\"guid\":\"%08X%08X%08X%08X\",\"done\":%u,"
-                   "\"pos\":[%.3f,%.3f,%.3f]}\n", i ? "," : "", i, REX_LOAD_U32(obj), REX_LOAD_U32(obj + 8),
-                   REX_LOAD_U32(obj + 12), REX_LOAD_U32(obj + 16), REX_LOAD_U32(obj + 20), done, F32(base, obj + 0x70),
-                   F32(base, obj + 0x74), F32(base, obj + 0x78));
+    if (f.is_open()) {
+      f << (first ? "" : ",") << "{\"n\":" << i << ",\"vt\":\"" << std::uppercase << std::hex
+        << std::setfill('0') << std::setw(8) << REX_LOAD_U32(obj) << "\",\"guid\":\""
+        << std::setw(8) << REX_LOAD_U32(obj + 8) << std::setw(8) << REX_LOAD_U32(obj + 12)
+        << std::setw(8) << REX_LOAD_U32(obj + 16) << std::setw(8) << REX_LOAD_U32(obj + 20)
+        << std::dec << "\",\"done\":" << done << std::fixed << std::setprecision(3) << ",\"pos\":["
+        << F32(base, obj + 0x70) << ',' << F32(base, obj + 0x74) << ',' << F32(base, obj + 0x78)
+        << "]}\n";
+      first = false;
+    }
   }
-  if (f) {
-    std::fputs("]\n", f);
-    std::fclose(f);
-  }
+  if (f.is_open()) f << "]\n";
 }
 
 void LogSkills(uint8_t* base, uint32_t set, const char* what) {
+  if (!set) return;
   REXLOG_INFO("ap_probe: {} skillset {:08X} owner {:08X} max {} {} {} {} {} level {} {} {} {} {} xp {:.1f} {:.1f} "
               "{:.1f} {:.1f} {:.1f}", what, set, REX_LOAD_U32(set + 4), (int8_t)REX_LOAD_U8(set + 8),
               (int8_t)REX_LOAD_U8(set + 9), (int8_t)REX_LOAD_U8(set + 10), (int8_t)REX_LOAD_U8(set + 11),
@@ -250,9 +258,10 @@ void ProbeSetActive(PPCContext& ctx, uint8_t* base) {
   static const bool on = REXCVAR_GET(ap_probe);
   if (!on) return;
   const uint32_t p = ctx.r3.u32;
+  if (!p) return;
   REXLOG_INFO("ap_probe: SetActive pickup {:08X} vt {:08X} reg {} type {} district {} active {} -> {} pos {:.1f} "
               "{:.1f} {:.1f} lr {:08X}", p, REX_LOAD_U32(p), REX_LOAD_U32(p + 128), REX_LOAD_U32(p + 136),
-              REX_LOAD_U32(p + 140), REX_LOAD_U8(p + 160), ctx.r4.u32 & 0xFF, F32(base, p + 144),
+              REX_LOAD_U32(p + 140), uint32_t(REX_LOAD_U8(p + 160)), ctx.r4.u32 & 0xFF, F32(base, p + 144),
               F32(base, p + 148), F32(base, p + 152), (uint32_t)ctx.lr);
 }
 
@@ -304,14 +313,15 @@ struct Target {
   int retries = 0;
 };
 struct Sweep {
-  bool started = false, done = false, active = false;
+  bool started = false, active = false;
+  std::atomic<bool> done{false};
   std::vector<Target> targets;
   size_t next = 0;
   Clock::time_point step_start{}, start{};
   float last_y = 0, base_y = 0, max_y = 0;
   int still = 0;
   Clock::time_point release_until{};  // a stuck agent (hanging from a ledge) lets go before the next teleport
-  std::FILE* out = nullptr;
+  std::ofstream out;
 };
 Sweep g_sweep;
 uint32_t g_controller = 0;  // the agent's character controller (sub_822498F8 r3)
@@ -330,6 +340,7 @@ uint32_t AgentCharacter(uint8_t* base) {
 
 void Teleport(PPCContext& ctx, uint8_t* base, uint32_t controller, const float (&v)[3]) {
   const uint32_t proxy = REX_LOAD_U32(controller + 560);
+  if (!proxy) return;
   const uint32_t pos = controller + 656;
   for (int i = 0; i < 3; ++i) REX_STORE_U32(pos + 4 * i, std::bit_cast<uint32_t>(v[i]));
   for (uint32_t i = 0; i < 16; i += 4) REX_STORE_U32(proxy + 16 + i, 0);
@@ -347,23 +358,36 @@ void BuildTargets(uint8_t* base, uint32_t controller) {
   if (const int32_t ordinal = REXCVAR_GET(ap_dev_teleport_orb); ordinal >= 0 && mode.empty()) {
     if (stats && uint32_t(ordinal) < REX_LOAD_U32(stats + 4012)) {
       const uint32_t p = REX_LOAD_U32(stats + 12 + 4 * ordinal);
-      Target x{"pickup", uint32_t(ordinal)};
-      for (int i = 0; i < 3; ++i) x.pos[i] = F32(base, p + 144 + 4 * i);
-      t.push_back(x);
+      if (p) {
+        Target x{"pickup", uint32_t(ordinal)};
+        for (int i = 0; i < 3; ++i) x.pos[i] = F32(base, p + 144 + 4 * i);
+        t.push_back(x);
+      }
     }
   } else if (mode == "pickups") {
     const uint32_t count = stats ? REX_LOAD_U32(stats + 4012) : 0;
-    const uint32_t last = std::min<uint32_t>(count, uint32_t(REXCVAR_GET(ap_dev_sweep_to)) + 1);
+    const int32_t to = REXCVAR_GET(ap_dev_sweep_to);
+    const uint32_t last =
+        (to < 0) ? 0u : std::min<uint32_t>(count, (to == INT32_MAX) ? count : uint32_t(to) + 1u);
     std::set<uint32_t> skip;  // resume: a sweep stops when the agent dies (it cannot regenerate it)
     std::stringstream files(REXCVAR_GET(ap_dev_sweep_skip));
     for (std::string file; std::getline(files, file, ',');) {
       std::ifstream in(file);
-      for (std::string line; std::getline(in, line);)
-        if (line.rfind("pickup,", 0) == 0) skip.insert(uint32_t(std::stoul(line.substr(7))));
+      for (std::string line; std::getline(in, line);) {
+        if (line.rfind("pickup,", 0) == 0) {
+          uint32_t ord = 0;
+          const char* first = line.data() + 7;
+          const char* end = line.data() + line.size();
+          if (auto [ptr, ec] = std::from_chars(first, end, ord); ec == std::errc{}) {
+            skip.insert(ord);
+          }
+        }
+      }
     }
     for (uint32_t i = uint32_t(std::max(0, REXCVAR_GET(ap_dev_sweep_from))); i < last; ++i) {
       if (skip.contains(i)) continue;
       const uint32_t p = REX_LOAD_U32(stats + 12 + 4 * i);
+      if (!p) continue;
       const uint32_t type = REX_LOAD_U32(p + 136);
       if (type == 10) continue;  // online orbs: Xbox Live co-op only
       const float orb[3] = {F32(base, p + 144), F32(base, p + 148), F32(base, p + 152)};
@@ -417,8 +441,13 @@ void BuildTargets(uint8_t* base, uint32_t controller) {
     }
   }
   const std::string& path = REXCVAR_GET(ap_dev_sweep_out);
-  if (!path.empty() && (g_sweep.out = std::fopen(path.c_str(), "w")))
-    std::fputs("what,ordinal,sample,type,tx,ty,tz,x,y,z,collected,level,hold_ms,apex,seconds,retries\n", g_sweep.out);
+  if (g_sweep.out.is_open()) g_sweep.out.close();
+  if (!path.empty()) {
+    g_sweep.out.open(path);
+    if (g_sweep.out.is_open()) {
+      g_sweep.out << "what,ordinal,sample,type,tx,ty,tz,x,y,z,collected,level,hold_ms,apex,seconds,retries\n";
+    }
+  }
   REXLOG_INFO("ap_dev_sweep: {} targets ({})", t.size(), mode.empty() ? "teleport_orb" : mode);
 }
 
@@ -503,19 +532,25 @@ void StepSweep(PPCContext& ctx, uint8_t* base, uint32_t controller) {
     }
     uint32_t type = 0, collected = 0;
     if (t.what != "jump") {
-      const uint32_t p = REX_LOAD_U32(Stats(base) + 12 + 4 * t.ordinal);
-      type = REX_LOAD_U32(p + 136);
-      collected = REX_LOAD_U8(p + 160) == 0;
+      const uint32_t stats = Stats(base);
+      const uint32_t p = stats ? REX_LOAD_U32(stats + 12 + 4 * t.ordinal) : 0;
+      if (p) {
+        type = REX_LOAD_U32(p + 136);
+        collected = REX_LOAD_U8(p + 160) == 0;
+      }
     }
-    if (w.out) {
-      std::fprintf(w.out, "%s,%u,%d,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%d,%d,%.2f,%.2f,%d\n", t.what.c_str(),
-                   t.ordinal, t.sample, type, t.pos[0], t.pos[1], t.pos[2], F32(base, controller + 656), y,
-                   F32(base, controller + 664), collected, t.level, t.hold_ms, w.max_y - w.base_y, elapsed, t.retries);
-      std::fflush(w.out);
+    if (w.out.is_open()) {
+      w.out << t.what << ',' << t.ordinal << ',' << t.sample << ',' << type << std::fixed
+            << std::setprecision(2) << ',' << t.pos[0] << ',' << t.pos[1] << ',' << t.pos[2] << ','
+            << F32(base, controller + 656) << ',' << y << ',' << F32(base, controller + 664) << ','
+            << collected << ',' << t.level << ',' << t.hold_ms << ',' << (w.max_y - w.base_y) << ','
+            << elapsed << ',' << t.retries << '\n';
+      w.out.flush();
     }
   }
   if (w.next >= w.targets.size()) {
-    w.done = true;
+    w.done.store(true, std::memory_order_relaxed);
+    if (w.out.is_open()) w.out.close();
     crackdown2::SetTestButtons(0);
     REXLOG_INFO("ap_dev_sweep: done, {} targets", w.targets.size());
     return;
@@ -542,7 +577,7 @@ namespace crackdown2 {
 // Called from the pad hook (hooks_autoinput.cpp): extra buttons while a running sweep is stuck outside gameplay.
 uint16_t SweepWatchdogButtons() {
   const int64_t alive = g_sweep_alive_ms.load(std::memory_order_relaxed);
-  if (!alive || g_sweep.done) return 0;
+  if (!alive || g_sweep.done.load(std::memory_order_relaxed)) return 0;
   const int64_t now = NowMs();
   if (now - alive <= 4000) return 0;
   const int64_t phase = (now / 400) % 4;  // A (Regenerate), then Y (Regenerate at nearest drop point)
@@ -563,9 +598,11 @@ void ProbeUpdate(PPCContext& ctx, uint8_t* base) {
   if (race >= 0 && g_controller && ++frames == 1200) {
     const uint32_t m = REX_LOAD_U32(0x83801614);
     const uint32_t begin = m ? REX_LOAD_U32(m + 128) : 0, end = m ? REX_LOAD_U32(m + 132) : 0;
-    if (begin && uint32_t(race) < (end - begin) / 4) {
-      REX_STORE_U32(REX_LOAD_U32(begin + 4 * race) + 940, 60000);
-      REXLOG_WARN("ap_dev_complete_race: race {} +940 = 60000 (synthetic)", race);
+    if (begin && end > begin && uint32_t(race) < (end - begin) / 4) {
+      if (const uint32_t r = REX_LOAD_U32(begin + 4 * race)) {
+        REX_STORE_U32(r + 940, 60000);
+        REXLOG_WARN("ap_dev_complete_race: race {} +940 = 60000 (synthetic)", race);
+      }
     }
   }
 }
@@ -577,7 +614,7 @@ REX_HOOK_RAW(sub_822498F8) {
                          REXCVAR_GET(ap_dev_complete_race) >= 0;
   if (on) {
     const uint32_t character = AgentCharacter(base);
-    if (character && REX_LOAD_U32(ctx.r3.u32 + 304) == character) {
+    if (character && ctx.r3.u32 && REX_LOAD_U32(ctx.r3.u32 + 304) == character) {
       g_controller = ctx.r3.u32;
       if (g_sweep.active && g_sweep.next && g_sweep.targets[g_sweep.next - 1].what != "jump")
         ClampFall(base, ctx.r3.u32);

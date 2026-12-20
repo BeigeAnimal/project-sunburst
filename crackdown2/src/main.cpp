@@ -4,4 +4,4 @@
 
 #include "crackdown2_app.h"
 
-REX_DEFINE_APP(crackdown2, Crackdown2App::Create)
+REX_TITLE_APP(Crackdown2App)

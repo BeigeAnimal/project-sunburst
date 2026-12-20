@@ -1,11 +1,15 @@
 #include "client.h"
 
-#include <rex/logging.h>
+#include "cd2_log.h"
 
+#include <charconv>
 #include <chrono>
+#include <limits>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
@@ -22,6 +26,7 @@ constexpr int kHandshakeTimeoutMs = 10000;
 struct Endpoint {
   bool secure = false;
   std::wstring host;
+  std::string host_utf8;
   uint16_t port = 38281;
 };
 
@@ -34,12 +39,17 @@ std::vector<Endpoint> Endpoints(const std::string& address) {
   while (!rest.empty() && rest.back() == '/') rest.pop_back();
   uint16_t port = 38281;
   if (auto colon = rest.rfind(':'); colon != std::string::npos) {
-    try { port = static_cast<uint16_t>(std::stoi(rest.substr(colon + 1))); } catch (...) { return {}; }
+    int parsed = 0;
+    const char* first = rest.data() + colon + 1;
+    const char* last = rest.data() + rest.size();
+    auto [ptr, ec] = std::from_chars(first, last, parsed);
+    if (ec != std::errc{} || ptr != last || parsed < 1 || parsed > 65535) return {};
+    port = static_cast<uint16_t>(parsed);
     rest = rest.substr(0, colon);
   }
   if (rest.empty()) return {};
   std::vector<Endpoint> out;
-  for (bool secure : schemes) out.push_back({secure, std::wstring(rest.begin(), rest.end()), port});
+  for (bool secure : schemes) out.push_back({secure, std::wstring(rest.begin(), rest.end()), rest, port});
   return out;
 }
 }  // namespace
@@ -58,7 +68,7 @@ struct Client::Socket {
     if (session) WinHttpCloseHandle(session);
   }
   bool Open(const Endpoint& e, std::string& error) {
-    session = WinHttpOpen(L"Crackdown2Recomp-AP/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    session = WinHttpOpen(L"ProjectSunburst-AP/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) return Fail("WinHttpOpen", error);
     WinHttpSetTimeouts(session, kHandshakeTimeoutMs, kHandshakeTimeoutMs, kHandshakeTimeoutMs,
@@ -112,7 +122,9 @@ struct Client::Socket {
   }
   bool SendText(const std::string& text) {
     std::lock_guard lock(send_mutex);
-    if (closed || shutdown_sent) return false;
+    if (closed || shutdown_sent || !ws || text.size() > std::numeric_limits<DWORD>::max()) {
+      return false;
+    }
     return WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
                                 const_cast<char*>(text.data()), DWORD(text.size())) == NO_ERROR;
   }
@@ -267,7 +279,7 @@ void Client::Run(std::shared_ptr<State> s) {
       auto attempt = std::make_shared<Socket>();
       if (attempt->Open(endpoint, error)) { socket = attempt; break; }
       REXLOG_INFO("ap: connect {}{}:{} failed: {}", endpoint.secure ? "wss://" : "ws://",
-                  std::string(endpoint.host.begin(), endpoint.host.end()), endpoint.port, error);
+                  endpoint.host_utf8, endpoint.port, error);
       if (s->stop) break;
     }
     if (socket) {

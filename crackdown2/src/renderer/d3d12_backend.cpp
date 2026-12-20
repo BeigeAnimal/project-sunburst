@@ -1,26 +1,16 @@
 #include "renderer/d3d12_backend.h"
+#include "renderer/d3d12_immediate_drawer.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
-#include <rex/logging/macros.h>
-#include <rex/ui/imgui_drawer.h>
-#include <rex/ui/presenter.h>
+#include "cd2_log.h"
+#include <rex/gpu/graphics_system.h>
+#include <rex/overlay_renderer.h>
+#include <rex/ui/ui_system.h>
 
 namespace crackdown2::renderer {
-
-namespace {
-class NativeD3D12UIDrawContext : public rex::ui::AppUIDrawContext {
- public:
-  NativeD3D12UIDrawContext(uint32_t width, uint32_t height, ID3D12GraphicsCommandList* cmd_list)
-      : rex::ui::AppUIDrawContext(width, height), cmd_list_(cmd_list) {}
-  ID3D12GraphicsCommandList* cmd_list() const { return cmd_list_; }
-
- private:
-  ID3D12GraphicsCommandList* cmd_list_;
-};
-}  // namespace
 
 D3D12Backend& D3D12Backend::Instance() {
   static D3D12Backend instance;
@@ -34,6 +24,11 @@ void D3D12Backend::SetPendingWindow(HWND hwnd, uint32_t width, uint32_t height) 
   hwnd_ = hwnd;
   if (width > 0) width_ = width;
   if (height > 0) height_ = height;
+  RefreshMonitors();
+}
+
+bool D3D12Backend::IsWindowFullscreen() const {
+  return ui_system_ && ui_system_->GetSettings().fullscreen.Get();
 }
 
 bool D3D12Backend::EnsureInitialized() {
@@ -58,6 +53,13 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
   hwnd_ = hwnd;
   width_ = std::max(width, 1u);
   height_ = std::max(height, 1u);
+  if (hwnd_) {
+    RECT rc{};
+    if (GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+      width_ = static_cast<uint32_t>(rc.right - rc.left);
+      height_ = static_cast<uint32_t>(rc.bottom - rc.top);
+    }
+  }
 
   HRESULT hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_));
   if (FAILED(hr)) {
@@ -66,7 +68,22 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
   }
 
   // Opt-in D3D12 debug layer via CD2_D3D12_DEBUG=1 (off by default for full 60 FPS).
+  bool enable_debug = false;
+#if defined(_WIN32)
+  {
+    char* dbg = nullptr;
+    size_t dbg_len = 0;
+    if (_dupenv_s(&dbg, &dbg_len, "CD2_D3D12_DEBUG") == 0 && dbg) {
+      enable_debug = (dbg[0] == '1');
+      std::free(dbg);
+    }
+  }
+#else
   if (const char* dbg = std::getenv("CD2_D3D12_DEBUG"); dbg && dbg[0] == '1') {
+    enable_debug = true;
+  }
+#endif
+  if (enable_debug) {
     ComPtr<ID3D12Debug> debug_ctrl;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug_ctrl)))) {
       debug_ctrl->EnableDebugLayer();
@@ -107,6 +124,7 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
       return false;
     }
   }
+  device_.As(&info_queue_);
 
   D3D12_COMMAND_QUEUE_DESC qdesc{};
   qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -136,6 +154,12 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     REXLOG_ERROR("D3D12Backend: failed to create descriptor heaps");
     return false;
   }
+  srv_cpu_start_ = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+  srv_gpu_start_ = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+  sampler_cpu_start_ = sampler_heap_->GetCPUDescriptorHandleForHeapStart();
+  sampler_gpu_start_ = sampler_heap_->GetGPUDescriptorHandleForHeapStart();
+  rtv_cpu_start_ = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+  dsv_cpu_start_ = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
 
   // Create swapchain
   DXGI_SWAP_CHAIN_DESC1 scd{};
@@ -148,9 +172,11 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
   scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
   scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
+  allow_tearing_ = true;
   ComPtr<IDXGISwapChain1> sc1;
   hr = factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd_, &scd, nullptr, nullptr, &sc1);
   if (FAILED(hr)) {
+    allow_tearing_ = false;
     scd.Flags = 0;
     hr = factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd_, &scd, nullptr, nullptr, &sc1);
     if (FAILED(hr)) {
@@ -186,6 +212,7 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     D3D12_RANGE read_range{0, 0};
     hr = frames_[i].upload_buffer->Map(0, &read_range, reinterpret_cast<void**>(&frames_[i].upload_cpu_ptr));
     if (FAILED(hr)) return false;
+    frames_[i].upload_gpu_base = frames_[i].upload_buffer->GetGPUVirtualAddress();
 
     D3D12_QUERY_HEAP_DESC qhd{};
     qhd.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION;
@@ -257,6 +284,13 @@ void D3D12Backend::Shutdown() {
     f.upload_buffer.Reset();
     f.allocator.Reset();
   }
+  if (swapchain_) {
+    BOOL is_fs = FALSE;
+    if (SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && is_fs) {
+      swapchain_->SetFullscreenState(FALSE, nullptr);
+    }
+    dxgi_exclusive_active_ = false;
+  }
   ReleaseSwapChainResources();
   xenos_root_sig_.Reset();
   cmd_list_.Reset();
@@ -266,18 +300,20 @@ void D3D12Backend::Shutdown() {
   rtv_heap_.Reset();
   dsv_heap_.Reset();
   fence_.Reset();
+  last_completed_fence_.store(0, std::memory_order_relaxed);
   if (fence_event_) {
     CloseHandle(fence_event_);
     fence_event_ = nullptr;
   }
   queue_.Reset();
+  info_queue_.Reset();
   device_.Reset();
   factory_.Reset();
   frame_open_ = false;
 }
 
 bool D3D12Backend::CreateSwapChainResources() {
-  D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_cpu_start_;
   for (uint32_t i = 0; i < kFrameCount; ++i) {
     if (FAILED(swapchain_->GetBuffer(i, IID_PPV_ARGS(&backbuffers_[i])))) return false;
     device_->CreateRenderTargetView(backbuffers_[i].Get(), nullptr, rtv);
@@ -374,31 +410,410 @@ void D3D12Backend::RequestResize(uint32_t width, uint32_t height) {
   pending_height_.store(height, std::memory_order_relaxed);
 }
 
+static BOOL CALLBACK EnumMonitorCallback(HMONITOR hmon, HDC, LPRECT, LPARAM lparam) {
+  auto* list = reinterpret_cast<std::vector<MonitorInfo>*>(lparam);
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(hmon, &mi)) return TRUE;
+
+  MonitorInfo info{};
+  info.left = mi.rcMonitor.left;
+  info.top = mi.rcMonitor.top;
+  info.right = mi.rcMonitor.right;
+  info.bottom = mi.rcMonitor.bottom;
+  info.work_left = mi.rcWork.left;
+  info.work_top = mi.rcWork.top;
+  info.work_right = mi.rcWork.right;
+  info.work_bottom = mi.rcWork.bottom;
+  info.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+  wcsncpy_s(info.device_name, mi.szDevice, _TRUNCATE);
+
+  const int32_t rc_w = info.right - info.left;
+  const int32_t rc_h = info.bottom - info.top;
+  info.width = rc_w > 0 ? static_cast<uint32_t>(rc_w) : 1280u;
+  info.height = rc_h > 0 ? static_cast<uint32_t>(rc_h) : 720u;
+  info.refresh_hz = 60u;
+
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+    if (dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+      info.width = static_cast<uint32_t>(dm.dmPelsWidth);
+      info.height = static_cast<uint32_t>(dm.dmPelsHeight);
+    }
+    if (dm.dmDisplayFrequency >= 30u && dm.dmDisplayFrequency <= 500u) {
+      info.refresh_hz = static_cast<uint32_t>(dm.dmDisplayFrequency);
+    }
+  }
+  list->push_back(info);
+  return TRUE;
+}
+
+void D3D12Backend::EnsureMonitorsLocked() const {
+  if (!monitors_.empty()) return;
+  EnumDisplayMonitors(nullptr, nullptr, EnumMonitorCallback,
+                      reinterpret_cast<LPARAM>(&monitors_));
+  std::sort(monitors_.begin(), monitors_.end(), [](const MonitorInfo& a, const MonitorInfo& b) {
+    if (a.is_primary != b.is_primary) return a.is_primary > b.is_primary;
+    if (a.left != b.left) return a.left < b.left;
+    return a.top < b.top;
+  });
+}
+
+void D3D12Backend::RefreshMonitors() {
+  std::vector<MonitorInfo> list;
+  EnumDisplayMonitors(nullptr, nullptr, EnumMonitorCallback, reinterpret_cast<LPARAM>(&list));
+  std::sort(list.begin(), list.end(), [](const MonitorInfo& a, const MonitorInfo& b) {
+    if (a.is_primary != b.is_primary) return a.is_primary > b.is_primary;
+    if (a.left != b.left) return a.left < b.left;
+    return a.top < b.top;
+  });
+  std::lock_guard<std::mutex> lock(monitors_mutex_);
+  monitors_ = std::move(list);
+}
+
+uint32_t D3D12Backend::GetMonitorCount() const {
+  std::lock_guard<std::mutex> lock(monitors_mutex_);
+  EnsureMonitorsLocked();
+  return static_cast<uint32_t>(monitors_.size());
+}
+
+bool D3D12Backend::GetMonitorInfo(uint32_t index, MonitorInfo& out) const {
+  std::lock_guard<std::mutex> lock(monitors_mutex_);
+  EnsureMonitorsLocked();
+  if (monitors_.empty()) return false;
+  if (index >= monitors_.size()) index = static_cast<uint32_t>(monitors_.size() - 1u);
+  out = monitors_[index];
+  return true;
+}
+
+bool D3D12Backend::GetTargetMonitorInfo(MonitorInfo& out, uint32_t target_idx) const {
+  return GetMonitorInfo(target_idx, out);
+}
+
+bool D3D12Backend::GetTargetMonitorMode(uint32_t& out_w, uint32_t& out_h, uint32_t& out_hz) const {
+  MonitorInfo info{};
+  if (GetMonitorInfo(desired_monitor_index_.load(std::memory_order_acquire), info)) {
+    out_w = info.width;
+    out_h = info.height;
+    out_hz = info.refresh_hz;
+    return true;
+  }
+  out_w = 1280u;
+  out_h = 720u;
+  out_hz = 60u;
+  return false;
+}
+
+uint32_t D3D12Backend::GetTargetMonitor() const {
+  return desired_monitor_index_.load(std::memory_order_acquire);
+}
+
+void D3D12Backend::SetTargetMonitor(uint32_t index) {
+  RefreshMonitors();
+  const uint32_t count = GetMonitorCount();
+  if (count > 0 && index >= count) index = count - 1u;
+  const uint32_t prev = desired_monitor_index_.exchange(index, std::memory_order_acq_rel);
+  const uint64_t gen = display_mode_request_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (!initialized_.load(std::memory_order_acquire) && ui_system_ && ui_system_->IsUIThread()) {
+    const auto mode =
+        static_cast<DisplayMode>(desired_display_mode_.load(std::memory_order_acquire));
+    ui_dispatched_gen_ = gen;
+    DispatchWindowFullscreenState(mode, index, gen);
+    applied_monitor_index_ = index;
+    if (hwnd_) {
+      RECT rc{};
+      if (GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        width_ = static_cast<uint32_t>(rc.right - rc.left);
+        height_ = static_cast<uint32_t>(rc.bottom - rc.top);
+      }
+    }
+  } else if (prev != index) {
+    REXLOG_INFO("D3D12Backend: queued monitor switch {} -> {}", prev, index);
+  }
+}
+
+void D3D12Backend::SetDisplayMode(DisplayMode mode) {
+  desired_display_mode_.store(static_cast<uint32_t>(mode), std::memory_order_release);
+  const uint32_t target_mon = desired_monitor_index_.load(std::memory_order_acquire);
+  const uint64_t gen = display_mode_request_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  // Before D3D12 initialization (called on UI thread from OnPreLaunchModule -> LoadGraphicsSettings),
+  // apply the SDL3 window state synchronously so Initialize() creates the swapchain at the exact
+  // monitor/window dimensions on frame 0.
+  if (!initialized_.load(std::memory_order_acquire) && ui_system_ && ui_system_->IsUIThread()) {
+    ui_dispatched_gen_ = gen;
+    DispatchWindowFullscreenState(mode, target_mon, gen);
+    applied_monitor_index_ = target_mon;
+    if (hwnd_) {
+      RECT rc{};
+      if (GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        width_ = static_cast<uint32_t>(rc.right - rc.left);
+        height_ = static_cast<uint32_t>(rc.bottom - rc.top);
+      }
+    }
+  }
+}
+
+void D3D12Backend::OnWindowFocusGained() {
+  if (static_cast<DisplayMode>(desired_display_mode_.load(std::memory_order_acquire)) ==
+      DisplayMode::kFullscreen) {
+    reenter_fullscreen_requested_.store(true, std::memory_order_release);
+  }
+}
+
+bool D3D12Backend::ResizeSwapChainBuffers(uint32_t nw, uint32_t nh) {
+  if (!swapchain_ || nw == 0 || nh == 0) return false;
+  WaitForGpuIdle();
+  ReleaseSwapChainResources();
+  const UINT flags = allow_tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+  HRESULT hr = swapchain_->ResizeBuffers(kFrameCount, nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM, flags);
+  if (FAILED(hr)) {
+    REXLOG_WARN("D3D12Backend: ResizeBuffers({}x{}, flags=0x{:X}) failed 0x{:08X}",
+                nw, nh, flags, static_cast<uint32_t>(hr));
+    hr = swapchain_->ResizeBuffers(kFrameCount, 0, 0, DXGI_FORMAT_UNKNOWN, flags);
+  }
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  if (SUCCEEDED(swapchain_->GetDesc1(&desc)) && desc.Width > 0 && desc.Height > 0) {
+    width_ = desc.Width;
+    height_ = desc.Height;
+  } else if (SUCCEEDED(hr)) {
+    width_ = nw;
+    height_ = nh;
+  }
+  backbuffer_index_ = swapchain_->GetCurrentBackBufferIndex();
+  return CreateSwapChainResources();
+}
+
+void D3D12Backend::DispatchWindowFullscreenState(DisplayMode desired, uint32_t target_mon,
+                                                 uint64_t gen) {
+  auto* ui = ui_system_;
+  if (!ui || window_closing_.load(std::memory_order_acquire)) {
+    ui_window_applied_gen_.store(gen, std::memory_order_release);
+    return;
+  }
+  const bool want_fs = (desired != DisplayMode::kWindowed);
+  auto apply_fn = [this, ui, want_fs, desired, target_mon, gen]() {
+    if (!window_closing_.load(std::memory_order_acquire) && ui->HasWindow()) {
+      MonitorInfo mon{};
+      const bool has_mon = GetTargetMonitorInfo(mon, target_mon);
+      const bool was_fs = ui->GetSettings().fullscreen.Get();
+
+      auto is_on_target_mon = [&]() -> bool {
+        if (!hwnd_ || !has_mon) return true;
+        HMONITOR cur_mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFOEXW cur_mi{};
+        cur_mi.cbSize = sizeof(cur_mi);
+        if (!cur_mon || !GetMonitorInfoW(cur_mon, &cur_mi)) return false;
+        return wcscmp(cur_mi.szDevice, mon.device_name) == 0;
+      };
+
+      if (want_fs) {
+        // Place the window on the target monitor BEFORE SDL enters fullscreen so SDL targets
+        // the selected monitor on first transition.
+        if (hwnd_ && has_mon && !is_on_target_mon()) {
+          if (was_fs) {
+            (void)ui->GetSettings().fullscreen.Set(false);
+          }
+          SetWindowPos(hwnd_, nullptr, mon.left, mon.top, 0, 0,
+                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (ui->GetSettings().fullscreen.Get() != true) {
+          (void)ui->GetSettings().fullscreen.Set(true);
+        }
+        // Assert exact target-monitor bounds for borderless (and pre-exclusive fullscreen).
+        if (hwnd_ && has_mon) {
+          const int mw = mon.right - mon.left;
+          const int mh = mon.bottom - mon.top;
+          SetWindowPos(hwnd_, HWND_NOTOPMOST, mon.left, mon.top, mw, mh,
+                       SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        }
+      } else {
+        const bool need_move = hwnd_ && has_mon && (was_fs || !is_on_target_mon());
+        if (was_fs) {
+          (void)ui->GetSettings().fullscreen.Set(false);
+        }
+        if (need_move) {
+          RECT wr{};
+          int ww = 1280;
+          int wh = 720;
+          if (GetWindowRect(hwnd_, &wr) && wr.right > wr.left && wr.bottom > wr.top) {
+            ww = wr.right - wr.left;
+            wh = wr.bottom - wr.top;
+          }
+          const int work_w = std::max(1, mon.work_right - mon.work_left);
+          const int work_h = std::max(1, mon.work_bottom - mon.work_top);
+          ww = std::min(ww, work_w);
+          wh = std::min(wh, work_h);
+          const int x = mon.work_left + (work_w - ww) / 2;
+          const int y = mon.work_top + (work_h - wh) / 2;
+          SetWindowPos(hwnd_, HWND_NOTOPMOST, x, y, ww, wh,
+                       SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        }
+      }
+      if (hwnd_) {
+        RECT rc{};
+        if (GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+          RequestResize(static_cast<uint32_t>(rc.right - rc.left),
+                        static_cast<uint32_t>(rc.bottom - rc.top));
+        }
+      }
+    }
+    ui_window_applied_gen_.store(gen, std::memory_order_release);
+  };
+  if (ui->IsUIThread()) {
+    apply_fn();
+  } else {
+    ui->PostTask(std::move(apply_fn));
+  }
+}
+
+void D3D12Backend::EnterDxgiExclusiveFullscreen(uint32_t target_mon) {
+  if (!swapchain_ || !hwnd_ || IsIconic(hwnd_)) return;
+  WaitForGpuIdle();
+
+  pending_width_.exchange(0, std::memory_order_relaxed);
+  pending_height_.exchange(0, std::memory_order_relaxed);
+  RECT rc{};
+  if (GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+    const uint32_t cw = static_cast<uint32_t>(rc.right - rc.left);
+    const uint32_t ch = static_cast<uint32_t>(rc.bottom - rc.top);
+    if (cw != width_ || ch != height_) {
+      ResizeSwapChainBuffers(cw, ch);
+    }
+  }
+
+  ComPtr<IDXGIOutput> output;
+  MonitorInfo mon{};
+  if (factory_ && GetTargetMonitorInfo(mon, target_mon)) {
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT ai = 0; !output && factory_->EnumAdapters1(ai, &adapter) != DXGI_ERROR_NOT_FOUND;
+         ++ai) {
+      ComPtr<IDXGIOutput> cand;
+      for (UINT oi = 0; adapter->EnumOutputs(oi, &cand) != DXGI_ERROR_NOT_FOUND; ++oi) {
+        DXGI_OUTPUT_DESC od{};
+        if (SUCCEEDED(cand->GetDesc(&od)) && wcscmp(od.DeviceName, mon.device_name) == 0) {
+          output = cand;
+          break;
+        }
+        cand.Reset();
+      }
+      adapter.Reset();
+    }
+  }
+  if (!output) {
+    swapchain_->GetContainingOutput(&output);
+  }
+  HRESULT hr = swapchain_->SetFullscreenState(TRUE, output.Get());
+  if (FAILED(hr) && output) {
+    hr = swapchain_->SetFullscreenState(TRUE, nullptr);
+  }
+  BOOL is_fs = FALSE;
+  if (SUCCEEDED(hr) && SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && is_fs) {
+    dxgi_exclusive_active_ = true;
+    uint32_t rw = width_;
+    uint32_t rh = height_;
+    if (GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+      rw = static_cast<uint32_t>(rc.right - rc.left);
+      rh = static_cast<uint32_t>(rc.bottom - rc.top);
+    }
+    ResizeSwapChainBuffers(rw, rh);
+    REXLOG_INFO("D3D12Backend: entered exclusive fullscreen on monitor {} ({}x{})", target_mon,
+                width_, height_);
+  } else {
+    dxgi_exclusive_active_ = false;
+    REXLOG_WARN("D3D12Backend: SetFullscreenState(TRUE) failed 0x{:08X} — staying in borderless",
+                static_cast<uint32_t>(hr));
+  }
+}
+
+void D3D12Backend::ApplyPendingDisplayMode() {
+  const uint64_t req_gen = display_mode_request_gen_.load(std::memory_order_acquire);
+  const bool reenter_fs = reenter_fullscreen_requested_.exchange(false, std::memory_order_acq_rel);
+  const auto desired =
+      static_cast<DisplayMode>(desired_display_mode_.load(std::memory_order_acquire));
+  const uint32_t desired_mon = desired_monitor_index_.load(std::memory_order_acquire);
+
+  if (swapchain_ && dxgi_exclusive_active_) {
+    BOOL is_fs = FALSE;
+    if (SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && !is_fs) {
+      dxgi_exclusive_active_ = false;
+    }
+  }
+
+  if (req_gen == applied_display_mode_gen_) {
+    if (reenter_fs && desired == DisplayMode::kFullscreen && !dxgi_exclusive_active_ &&
+        swapchain_ && hwnd_ && !IsIconic(hwnd_)) {
+      EnterDxgiExclusiveFullscreen(desired_mon);
+    }
+    return;
+  }
+
+  const bool monitor_changed = (desired_mon != applied_monitor_index_);
+
+  // Step 1: Exit DXGI exclusive fullscreen BEFORE updating SDL window styles or switching monitor.
+  if ((desired != DisplayMode::kFullscreen || monitor_changed) && swapchain_) {
+    BOOL is_fs = FALSE;
+    if (dxgi_exclusive_active_ ||
+        (SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && is_fs)) {
+      WaitForGpuIdle();
+      swapchain_->SetFullscreenState(FALSE, nullptr);
+      dxgi_exclusive_active_ = false;
+      RECT rc{};
+      if (hwnd_ && GetClientRect(hwnd_, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        ResizeSwapChainBuffers(static_cast<uint32_t>(rc.right - rc.left),
+                               static_cast<uint32_t>(rc.bottom - rc.top));
+      }
+      REXLOG_INFO("D3D12Backend: exited exclusive fullscreen");
+    }
+  }
+
+  // Step 2: Apply SDL3 window state and target monitor position on the UI thread.
+  if (ui_dispatched_gen_ < req_gen) {
+    ui_dispatched_gen_ = req_gen;
+    DispatchWindowFullscreenState(desired, desired_mon, req_gen);
+  }
+  if (ui_window_applied_gen_.load(std::memory_order_acquire) < req_gen) {
+    return;
+  }
+
+  // Step 3: Enter DXGI exclusive fullscreen once the window covers the target monitor.
+  if (desired == DisplayMode::kFullscreen) {
+    EnterDxgiExclusiveFullscreen(desired_mon);
+  }
+
+  applied_display_mode_ = desired;
+  applied_monitor_index_ = desired_mon;
+  applied_display_mode_gen_ = req_gen;
+}
+
 void D3D12Backend::ApplyPendingResize() {
   uint32_t nw = pending_width_.exchange(0, std::memory_order_relaxed);
   uint32_t nh = pending_height_.exchange(0, std::memory_order_relaxed);
   if (nw == 0 || nh == 0 || (nw == width_ && nh == height_)) return;
+  ResizeSwapChainBuffers(nw, nh);
+}
 
-  WaitForGpuIdle();
-  ReleaseSwapChainResources();
-  HRESULT hr = swapchain_->ResizeBuffers(kFrameCount, nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM,
-                                         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-  if (FAILED(hr)) {
-    hr = swapchain_->ResizeBuffers(kFrameCount, nw, nh, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+uint64_t D3D12Backend::GetCompletedFenceValue(uint64_t min_needed) const {
+  uint64_t cached = last_completed_fence_.load(std::memory_order_acquire);
+  if (cached >= min_needed) return cached;
+  const uint64_t completed = fence_->GetCompletedValue();
+  if (completed != UINT64_MAX && completed > cached) {
+    while (completed > cached &&
+           !last_completed_fence_.compare_exchange_weak(
+               cached, completed, std::memory_order_release, std::memory_order_relaxed)) {
+    }
   }
-  if (SUCCEEDED(hr)) {
-    width_ = nw;
-    height_ = nh;
-    backbuffer_index_ = swapchain_->GetCurrentBackBufferIndex();
-    CreateSwapChainResources();
-  }
+  return completed;
 }
 
 void D3D12Backend::WaitForFrame(uint32_t frame_idx) {
   const uint64_t val = frames_[frame_idx].fence_value;
-  if (val != 0 && fence_->GetCompletedValue() < val) {
+  if (val != 0 && GetCompletedFenceValue(val) < val) {
     fence_->SetEventOnCompletion(val, fence_event_);
     WaitForSingleObject(fence_event_, INFINITE);
+    (void)GetCompletedFenceValue(val);
   }
 }
 
@@ -406,9 +821,10 @@ void D3D12Backend::WaitForGpuIdle() {
   if (!queue_ || !fence_ || !fence_event_) return;
   const uint64_t val = next_fence_value_++;
   queue_->Signal(fence_.Get(), val);
-  if (fence_->GetCompletedValue() < val) {
+  if (GetCompletedFenceValue(val) < val) {
     fence_->SetEventOnCompletion(val, fence_event_);
     WaitForSingleObject(fence_event_, INFINITE);
+    (void)GetCompletedFenceValue(val);
   }
 }
 
@@ -416,12 +832,18 @@ bool D3D12Backend::BeginFrame() {
   if (!EnsureInitialized()) return false;
   if (frame_open_) return true;
 
+  ApplyPendingDisplayMode();
   ApplyPendingResize();
   WaitForFrame(frame_index_);
 
   auto& f = frames_[frame_index_];
   f.transient_resources.clear();
   f.upload_offset = 0;
+  f.overflow_buffer = nullptr;
+  f.overflow_cpu_ptr = nullptr;
+  f.overflow_gpu_base = 0;
+  f.overflow_offset = 0;
+  f.overflow_capacity = 0;
   f.occ_cursor = 0;
   f.allocator->Reset();
   cmd_list_->Reset(f.allocator.Get(), nullptr);
@@ -430,6 +852,10 @@ bool D3D12Backend::BeginFrame() {
   cmd_list_->SetDescriptorHeaps(2, heaps);
 
   backbuffer_index_ = swapchain_->GetCurrentBackBufferIndex();
+  if (!backbuffers_[backbuffer_index_]) {
+    cmd_list_->Close();
+    return false;
+  }
   TransitionResource(backbuffers_[backbuffer_index_].Get(), D3D12_RESOURCE_STATE_PRESENT,
                      D3D12_RESOURCE_STATE_RENDER_TARGET);
 
@@ -443,16 +869,28 @@ void D3D12Backend::EndFrameAndPresent(bool vsync) {
     if (!BeginFrame()) return;
   }
 
-  // Render detached ImGui overlay on top of the backbuffer
-  if (imgui_drawer_) {
+  // Render ImGui overlays and custom Crackdown 2 menu cursor on top of the backbuffer.
+  if (!window_closing_.load(std::memory_order_acquire) &&
+      ((ui_system_ && overlay_renderer_) || cursor_drawer_)) {
     auto rtv = current_backbuffer_rtv();
     cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
     D3D12_RECT sc{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
     cmd_list_->RSSetViewports(1, &vp);
     cmd_list_->RSSetScissorRects(1, &sc);
-    NativeD3D12UIDrawContext ui_ctx(width_, height_, cmd_list_.Get());
-    imgui_drawer_->Draw(ui_ctx);
+    if (ui_system_ && overlay_renderer_) {
+      ui_system_->DrawOverlays(*overlay_renderer_);
+    }
+    if (cursor_drawer_) {
+      cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      cmd_list_->RSSetViewports(1, &vp);
+      cmd_list_->RSSetScissorRects(1, &sc);
+      const bool ui_bound = cursor_drawer_->RenderPromptGlyphs();
+      cursor_drawer_->RenderCustomCursor(ui_bound);
+    }
+  }
+  if (graphics_system_) {
+    graphics_system_->ReportFrame();
   }
 
   TransitionResource(backbuffers_[backbuffer_index_].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -468,16 +906,15 @@ void D3D12Backend::EndFrameAndPresent(bool vsync) {
   }
   {
     static int s_iq_logged = 0;
-    ComPtr<ID3D12InfoQueue> iq;
-    if (s_iq_logged < 40 && device_ && SUCCEEDED(device_.As(&iq))) {
-      const UINT64 n = iq->GetNumStoredMessages();
+    if (s_iq_logged < 40 && info_queue_) {
+      const UINT64 n = info_queue_->GetNumStoredMessages();
       for (UINT64 i = 0; i < n && s_iq_logged < 40; ++i) {
         SIZE_T len = 0;
-        iq->GetMessage(i, nullptr, &len);
+        info_queue_->GetMessage(i, nullptr, &len);
         if (len > 0) {
           std::vector<uint8_t> buf(len);
           auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
-          if (SUCCEEDED(iq->GetMessage(i, msg, &len)) &&
+          if (SUCCEEDED(info_queue_->GetMessage(i, msg, &len)) &&
               (msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
                msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR)) {
             ++s_iq_logged;
@@ -486,16 +923,28 @@ void D3D12Backend::EndFrameAndPresent(bool vsync) {
           }
         }
       }
-      iq->ClearStoredMessages();
+      info_queue_->ClearStoredMessages();
+      if (s_iq_logged >= 40) info_queue_.Reset();
     }
   }
-  ID3D12CommandList* lists[1] = {cmd_list_.Get()};
-  queue_->ExecuteCommandLists(1, lists);
+  if (SUCCEEDED(close_hr)) {
+    ID3D12CommandList* lists[1] = {cmd_list_.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+  }
 
   UINT sync_interval = vsync ? 1 : 0;
-  UINT present_flags = vsync ? 0 : DXGI_PRESENT_ALLOW_TEARING;
+  bool is_dxgi_fs = dxgi_exclusive_active_;
+  if (is_dxgi_fs && swapchain_) {
+    BOOL fs_state = FALSE;
+    if (SUCCEEDED(swapchain_->GetFullscreenState(&fs_state, nullptr)) && !fs_state) {
+      dxgi_exclusive_active_ = false;
+      is_dxgi_fs = false;
+    }
+  }
+  UINT present_flags =
+      (vsync || !allow_tearing_ || is_dxgi_fs) ? 0 : DXGI_PRESENT_ALLOW_TEARING;
   HRESULT phr = swapchain_->Present(sync_interval, present_flags);
-  if (FAILED(phr)) {
+  if (FAILED(phr) && present_flags != 0) {
     phr = swapchain_->Present(sync_interval, 0);
   }
   if (FAILED(phr) && (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET)) {
@@ -556,7 +1005,7 @@ uint32_t D3D12Backend::AllocateOcclusionQuery(uint32_t& out_frame_idx, uint64_t&
 bool D3D12Backend::TryReadOcclusionQuery(uint32_t frame_idx, uint32_t slot, uint64_t fence_val,
                                          uint64_t& out_samples) const {
   if (!fence_ || frame_idx >= kFrameCount || slot >= kOcclusionQueryCapacity) return false;
-  if (fence_->GetCompletedValue() < fence_val) return false;
+  if (GetCompletedFenceValue(fence_val) < fence_val) return false;
   const auto& f = frames_[frame_idx];
   if (!f.occ_cpu_ptr) return false;
   out_samples = f.occ_cpu_ptr[slot];
@@ -566,46 +1015,64 @@ bool D3D12Backend::TryReadOcclusionQuery(uint32_t frame_idx, uint32_t slot, uint
 UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment) {
   UploadAllocation out{};
   if (!initialized_.load(std::memory_order_acquire) || size == 0) return out;
+  // Keep a 4 KB mapped safety tail at the end of every upload buffer so trimmed root CBVs
+  // bound to shaders declaring float4 g_C[256] can never trigger an OOB GPU prefetch fault.
+  constexpr uint32_t kCbTailGuardBytes = 4096u;
   auto& f = frames_[frame_index_];
   const uint32_t aligned = (f.upload_offset + alignment - 1) & ~(alignment - 1);
-  if (aligned + size > kUploadRingBytesPerFrame) {
-    static int s_overflow_warns = 0;
-    if (s_overflow_warns < 10) {
-      ++s_overflow_warns;
-      REXLOG_WARN("D3D12Backend: upload ring overflow (used={} req={} cap={}), using slow transient buffer",
-                  aligned, size, kUploadRingBytesPerFrame);
+  if (aligned + size + kCbTailGuardBytes > kUploadRingBytesPerFrame) {
+    // Bump-allocate from chained 64 MB overflow chunks instead of creating thousands of tiny
+    // per-call committed buffers during initial world-load texture/VB bursts.
+    uint32_t ov_aligned =
+        f.overflow_buffer ? ((f.overflow_offset + alignment - 1) & ~(alignment - 1)) : 0u;
+    if (!f.overflow_buffer || ov_aligned + size + kCbTailGuardBytes > f.overflow_capacity) {
+      constexpr uint32_t kOverflowChunkBytes = 64u * 1024u * 1024u;
+      const uint32_t chunk_bytes = std::max(kOverflowChunkBytes, size + kCbTailGuardBytes);
+      D3D12_HEAP_PROPERTIES hp{};
+      hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+      D3D12_RESOURCE_DESC rd{};
+      rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      rd.Width = chunk_bytes;
+      rd.Height = 1;
+      rd.DepthOrArraySize = 1;
+      rd.MipLevels = 1;
+      rd.SampleDesc.Count = 1;
+      rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      ComPtr<ID3D12Resource> chunk;
+      if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                  IID_PPV_ARGS(&chunk)))) {
+        return out;
+      }
+      D3D12_RANGE rr{0, 0};
+      void* mapped = nullptr;
+      if (FAILED(chunk->Map(0, &rr, &mapped))) return out;
+      f.overflow_buffer = chunk.Get();
+      f.overflow_cpu_ptr = static_cast<uint8_t*>(mapped);
+      f.overflow_gpu_base = chunk->GetGPUVirtualAddress();
+      f.overflow_offset = 0;
+      f.overflow_capacity = chunk_bytes;
+      f.transient_resources.push_back(std::move(chunk));
+      ov_aligned = 0;
+      static int s_overflow_warns = 0;
+      if (s_overflow_warns < 10) {
+        ++s_overflow_warns;
+        REXLOG_INFO("D3D12Backend: allocated {} MB upload overflow chunk (primary={} MB, req={})",
+                    chunk_bytes / (1024u * 1024u), kUploadRingBytesPerFrame / (1024u * 1024u),
+                    size);
+      }
     }
-    // Fallback: allocate a transient committed upload buffer for oversized transfers
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = size;
-    rd.Height = 1;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
-    rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ComPtr<ID3D12Resource> tmp;
-    if (FAILED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                IID_PPV_ARGS(&tmp)))) {
-      return out;
-    }
-    D3D12_RANGE rr{0, 0};
-    void* mapped = nullptr;
-    if (FAILED(tmp->Map(0, &rr, &mapped))) return out;
-    out.cpu_ptr = mapped;
-    out.gpu_addr = tmp->GetGPUVirtualAddress();
-    out.offset = 0;
+    out.cpu_ptr = f.overflow_cpu_ptr + ov_aligned;
+    out.gpu_addr = f.overflow_gpu_base + ov_aligned;
+    out.offset = ov_aligned;
     out.size = size;
-    out.buffer = tmp.Get();
-    f.transient_resources.push_back(std::move(tmp));
+    out.buffer = f.overflow_buffer;
+    f.overflow_offset = ov_aligned + size;
     return out;
   }
 
   out.cpu_ptr = f.upload_cpu_ptr + aligned;
-  out.gpu_addr = f.upload_buffer->GetGPUVirtualAddress() + aligned;
+  out.gpu_addr = f.upload_gpu_base + aligned;
   out.offset = aligned;
   out.size = size;
   out.buffer = f.upload_buffer.Get();
@@ -624,9 +1091,9 @@ DescriptorHandle D3D12Backend::AllocateSrv() {
   }
   if (idx == UINT32_MAX) return h;
   h.index = idx;
-  h.cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+  h.cpu = srv_cpu_start_;
   h.cpu.ptr += static_cast<SIZE_T>(idx) * srv_stride_;
-  h.gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+  h.gpu = srv_gpu_start_;
   h.gpu.ptr += static_cast<UINT64>(idx) * srv_stride_;
   return h;
 }
@@ -640,9 +1107,9 @@ DescriptorHandle D3D12Backend::AllocateSampler() {
   if (next_sampler_index_ >= kSamplerHeapCapacity) return h;
   uint32_t idx = next_sampler_index_++;
   h.index = idx;
-  h.cpu = sampler_heap_->GetCPUDescriptorHandleForHeapStart();
+  h.cpu = sampler_cpu_start_;
   h.cpu.ptr += static_cast<SIZE_T>(idx) * sampler_stride_;
-  h.gpu = sampler_heap_->GetGPUDescriptorHandleForHeapStart();
+  h.gpu = sampler_gpu_start_;
   h.gpu.ptr += static_cast<UINT64>(idx) * sampler_stride_;
   return h;
 }
@@ -652,7 +1119,7 @@ DescriptorHandle D3D12Backend::AllocateRtv() {
   if (next_rtv_index_ >= kRtvHeapCapacity) return h;
   uint32_t idx = next_rtv_index_++;
   h.index = idx;
-  h.cpu = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+  h.cpu = rtv_cpu_start_;
   h.cpu.ptr += static_cast<SIZE_T>(idx) * rtv_stride_;
   return h;
 }
@@ -662,13 +1129,13 @@ DescriptorHandle D3D12Backend::AllocateDsv() {
   if (next_dsv_index_ >= kDsvHeapCapacity) return h;
   uint32_t idx = next_dsv_index_++;
   h.index = idx;
-  h.cpu = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+  h.cpu = dsv_cpu_start_;
   h.cpu.ptr += static_cast<SIZE_T>(idx) * dsv_stride_;
   return h;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12Backend::current_backbuffer_rtv() const {
-  D3D12_CPU_DESCRIPTOR_HANDLE h = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+  D3D12_CPU_DESCRIPTOR_HANDLE h = rtv_cpu_start_;
   h.ptr += static_cast<SIZE_T>(backbuffer_index_) * rtv_stride_;
   return h;
 }

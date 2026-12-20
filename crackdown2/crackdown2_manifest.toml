@@ -2,10 +2,10 @@
 
 [project]
 name = "crackdown2"
-sdk_version = "0.10.0"
+sdk_version = "0.15.0"
 game_root = "../game"
 
 [entrypoint]
 file_path = "../game/default.xex"
 out_directory_path = "generated/default"
-includes = ["config/functions.toml", "config/gapfill.toml", "config/midasm_hooks.toml"]
+includes = ["config/functions.toml", "config/midasm_hooks.toml"]

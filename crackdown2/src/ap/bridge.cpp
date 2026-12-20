@@ -20,36 +20,120 @@
 // only when the same flags come back.
 #include "generated/default/crackdown2_init.h"
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
+#include <rex/ppc/hook.h>
 
+#include "cd2_log.h"
+#include "cd2_settings.h"
+
+#define REXCVAR_GET(name) (crackdown2::GetSettings().name.Get())
+
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
 #include <set>
+#include <string>
+#include <vector>
 #include <toml++/toml.hpp>
 
 #include "bridge.h"
 #include "catalog.h"
 #include "client.h"
 #include "session_state.h"
-#include "sha256.h"
+// Self-contained FIPS 180-4 SHA-256 (replaces removed sdk/thirdparty/crypto/sha256.h).
+namespace sha256 {
+class SHA256 {
+ public:
+  void add(const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    while (len--) {
+      buf_[buf_len_++] = *p++;
+      if (buf_len_ == 64) {
+        transform(buf_);
+        total_bits_ += 512;
+        buf_len_ = 0;
+      }
+    }
+  }
 
-REXCVAR_DEFINE_STRING(ap_server, "", "Archipelago",
-                      "Archipelago server (host:port, ws://... or wss://...); empty = offline");
-REXCVAR_DEFINE_STRING(ap_slot, "", "Archipelago", "Archipelago slot (player) name");
-REXCVAR_DEFINE_STRING(ap_password, "", "Archipelago",
-                      "Archipelago room password; prefer the launcher, which keeps it in "
-                      "<user_data>/archipelago/connection.toml (cvar values can reach debug logs)");
-REXCVAR_DEFINE_BOOL(ap_dev_bind_load, false, "Archipelago",
-                    "Developer: bind the loaded native save when the profile has no randomized session yet "
-                    "(normally only a new game binds); for tests from an existing save");
+  std::string getHash() {
+    uint64_t bits = total_bits_ + uint64_t(buf_len_) * 8;
+    buf_[buf_len_++] = 0x80;
+    if (buf_len_ > 56) {
+      while (buf_len_ < 64) buf_[buf_len_++] = 0;
+      transform(buf_);
+      buf_len_ = 0;
+    }
+    while (buf_len_ < 56) buf_[buf_len_++] = 0;
+    for (int i = 7; i >= 0; --i) buf_[buf_len_++] = static_cast<uint8_t>((bits >> (i * 8)) & 0xFF);
+    transform(buf_);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < 8; ++i) {
+      for (int j = 0; j < 8; ++j) {
+        out[i * 8 + j] = kHex[(h_[i] >> (28 - j * 4)) & 0xF];
+      }
+    }
+    return out;
+  }
+
+ private:
+  static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+  void transform(const uint8_t block[64]) {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
+             (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+      uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      h = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
+    h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+  }
+
+  uint32_t h_[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  uint8_t buf_[64]{};
+  size_t buf_len_ = 0;
+  uint64_t total_bits_ = 0;
+};
+}  // namespace sha256
+
+// Archipelago settings are declared in cd2_settings.h.
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -158,7 +242,7 @@ std::optional<std::string> ProfileXuid() {
   std::optional<std::string> found;
   for (const auto& entry : fs::directory_iterator(g.root, ec)) {
     const auto name = entry.path().filename().string();
-    if (name.size() != 16 || name == "0000000000000000" || !entry.is_directory()) continue;
+    if (name.size() != 16 || name == "0000000000000000" || !entry.is_directory(ec)) continue;
     if (!fs::exists(entry.path() / kTitle / "00000001", ec)) continue;
     if (found) return std::nullopt;  // ambiguous: refuse to guess
     found = name;
@@ -199,10 +283,13 @@ std::optional<std::string> Fingerprint(uint8_t* base) {
   sha256::SHA256 hash;
   const uint32_t count = kRegistrySize;
   hash.add(&count, sizeof(count));
+  uint8_t flags[kRegistrySize]{};
   for (uint32_t i = 0; i < kRegistrySize; ++i) {
-    const uint8_t active = REX_LOAD_U8(REX_LOAD_U32(stats + 12 + 4 * i) + 160);
-    hash.add(&active, 1);
+    const uint32_t p = REX_LOAD_U32(stats + 12 + 4 * i);
+    if (!p) return std::nullopt;
+    flags[i] = REX_LOAD_U8(p + 160);
   }
+  hash.add(flags, sizeof(flags));
   return hash.getHash();
 }
 
@@ -249,9 +336,10 @@ uint32_t RaceTable(uint8_t* base) {
   const uint32_t m = REX_LOAD_U32(0x83801614);
   if (!m) return 0;
   const uint32_t begin = REX_LOAD_U32(m + 128), end = REX_LOAD_U32(m + 132);
-  if (!begin || end - begin != 4 * g.catalog->races.size()) return 0;
+  if (!begin || end <= begin || end - begin != 4 * g.catalog->races.size()) return 0;
   for (const auto& [ordinal, r] : g.catalog->races) {
     const uint32_t race = REX_LOAD_U32(begin + 4 * ordinal);
+    if (!race) return 0;
     char guid[33];
     std::snprintf(guid, sizeof(guid), "%08X%08X%08X%08X", REX_LOAD_U32(race + 8), REX_LOAD_U32(race + 12),
                   REX_LOAD_U32(race + 16), REX_LOAD_U32(race + 20));
@@ -286,7 +374,7 @@ void PollObjectives(PPCContext& ctx, uint8_t* base) {
   const uint32_t c = REX_LOAD_U32(0x838009CC);
   if (!c) return;
   const uint32_t begin = REX_LOAD_U32(c + 12), end = REX_LOAD_U32(c + 16);
-  if (!begin || end - begin != 4 * 103) return;
+  if (!begin || end <= begin || end - begin != 4 * 103) return;
   bool any = false;
   for (const auto& [index, x] : g.catalog->objectives) {
     const uint32_t entry = REX_LOAD_U32(begin + 4 * index);
@@ -405,16 +493,18 @@ void HandlePacket(const NetEvent& e) {
     for (const auto& player : p.value("players", nlohmann::json::array()))
       if (player.value("team", -1) == contract->binding.team)
         g.players[player.value("slot", 0)] = player.value("alias", player.value("name", std::string()));
-    REXLOG_INFO("ap: connected team {} slot {}; {} locations ({} checked on server)", contract->binding.team,
-                contract->binding.slot, contract->locations.size(), CheckedIn(p).size());
     // Connected is authoritative: a server restored from an older save forgets checks, which become pending.
     g.server_checked = CheckedIn(p);
+    REXLOG_INFO("ap: connected team {} slot {}; {} locations ({} checked on server)", contract->binding.team,
+                contract->binding.slot, contract->locations.size(), g.server_checked.size());
     if (g.session) g.session->Acknowledge(ActiveBinding(), g.server_checked, true);
     SendPendingChecks();
   } else if (e.cmd == "ReceivedItems") {
     if (!g.session) return;  // not yet bound: binding requests a full Sync
+    const auto& arr = p.at("items");
     std::vector<NetworkItem> items;
-    for (const auto& i : p.at("items"))
+    items.reserve(arr.size());
+    for (const auto& i : arr)
       items.push_back({i.at("item").get<int64_t>(), i.at("location").get<int64_t>(), i.at("player").get<int>(),
                        i.at("flags").get<int>()});
     const auto index = p.at("index").get<int64_t>();
@@ -434,11 +524,18 @@ void HandlePacket(const NetEvent& e) {
       auto piece = part["text"].get<std::string>();
       const auto type = part.value("type", std::string());
       try {
-        if (type == "player_id" && g.players.contains(std::stoi(piece))) piece = g.players[std::stoi(piece)];
-        else if (type == "item_id" && g.catalog->item_names.contains(std::stoll(piece)))
-          piece = g.catalog->item_names.at(std::stoll(piece));
-        else if (type == "location_id")
-          if (auto name = g.catalog->LocationName(std::stoll(piece)); !name.empty()) piece = name;
+        if (type == "player_id") {
+          if (auto it = g.players.find(std::stoi(piece)); it != g.players.end()) piece = it->second;
+        } else if (type == "item_id") {
+          if (auto it = g.catalog->item_names.find(std::stoll(piece));
+              it != g.catalog->item_names.end()) {
+            piece = it->second;
+          }
+        } else if (type == "location_id") {
+          if (auto name = g.catalog->LocationName(std::stoll(piece)); !name.empty()) {
+            piece = std::move(name);
+          }
+        }
       } catch (const std::exception&) {
       }
       text += piece;
@@ -625,6 +722,8 @@ void Reconcile(PPCContext& ctx, uint8_t* base) {
 
 // --- public entry points ---------------------------------------------------
 
+std::atomic<bool> g_ap_enabled{false};
+
 void Initialize(const fs::path& user_data_root) {
   std::lock_guard lock(g_mutex);
   g.root = user_data_root;
@@ -638,11 +737,13 @@ void Initialize(const fs::path& user_data_root) {
     }
   } catch (const std::exception& e) {
     g.enabled = true;
+    g_ap_enabled.store(true, std::memory_order_release);
     Halt(std::string("cannot open ") + g.sidecar.string() + ": " + e.what());
     return;
   }
   const auto server = REXCVAR_GET(ap_server);
   g.enabled = g.stored.has_value() || !server.empty();
+  g_ap_enabled.store(g.enabled, std::memory_order_release);
   if (!g.enabled) return;
   REXLOG_INFO("ap: catalog {}; profile session {}; server {}", g.catalog->version,
               g.stored ? "seed " + g.stored->binding.seed + " save " + g.stored->binding.save : "unbound",
@@ -653,6 +754,7 @@ void Initialize(const fs::path& user_data_root) {
 void Shutdown() { g.client.Stop(); }
 
 void OnFrame(PPCContext& ctx, uint8_t* base) {
+  if (!g_ap_enabled.load(std::memory_order_acquire)) return;
   std::lock_guard lock(g_mutex);
   if (!g.enabled) return;
   if (g.halt.empty()) PumpNetwork();
@@ -664,7 +766,7 @@ using namespace crackdown2::ap;
 
 // World (re)load: stats reset. Binding is decided again once the new world is up.
 REX_HOOK_RAW(sub_8270B448) {
-  {
+  if (g_ap_enabled.load(std::memory_order_acquire)) {
     std::lock_guard lock(g_mutex);
     if (g.enabled) {
       g.mode = Mode::transition;
@@ -680,6 +782,7 @@ REX_HOOK_RAW(sub_8226B2F0) {
   g_in_native_load = true;
   __imp__sub_8226B2F0(ctx, base);
   g_in_native_load = false;
+  if (!g_ap_enabled.load(std::memory_order_acquire)) return;
   std::lock_guard lock(g_mutex);
   if (!g.enabled) return;
   g.load_seen = true;
@@ -702,7 +805,7 @@ REX_HOOK_RAW(sub_8226B2F0) {
 
 // Native save: the flags it writes join this binding's lineage before the file is written.
 REX_HOOK_RAW(sub_822708A8) {
-  {
+  if (g_ap_enabled.load(std::memory_order_acquire)) {
     std::lock_guard lock(g_mutex);
     if (g.enabled && SaveIsBound() && g.halt.empty()) {
       try {
@@ -720,18 +823,21 @@ REX_HOOK_RAW(sub_822708A8) {
 
 REX_HOOK_RAW(sub_82709D18) {
   const uint32_t pickup = ctx.r3.u32, lr = static_cast<uint32_t>(ctx.lr);
-  const bool collect = (ctx.r4.u32 & 0xFF) == 0 && REX_LOAD_U8(pickup + 160) != 0 && !g_in_native_load &&
-                       !(lr >= kClearLogsBegin && lr < kClearLogsEnd);
+  const bool collect = pickup != 0 && (ctx.r4.u32 & 0xFF) == 0 && REX_LOAD_U8(pickup + 160) != 0 &&
+                       !g_in_native_load && !(lr >= kClearLogsBegin && lr < kClearLogsEnd);
   crackdown2::ap::ProbeSetActive(ctx, base);
   __imp__sub_82709D18(ctx, base);
-  if (!collect) return;
+  if (!collect || !g_ap_enabled.load(std::memory_order_acquire)) return;
   std::lock_guard lock(g_mutex);
   if (!g.enabled || !SaveIsBound() || !g.halt.empty()) return;
   const uint32_t stats = Registry(base);
   const uint32_t ordinal = REX_LOAD_U32(pickup + 128);
+  if (!stats || ordinal >= kRegistrySize || REX_LOAD_U32(stats + 12 + 4 * ordinal) != pickup) {
+    REXLOG_ERROR("ap: collected pickup {:08X} (ordinal {}) does not match the catalog", pickup, ordinal);
+    return;
+  }
   const auto it = g.catalog->pickups.find(ordinal);
-  if (!stats || ordinal >= kRegistrySize || REX_LOAD_U32(stats + 12 + 4 * ordinal) != pickup ||
-      it == g.catalog->pickups.end() || it->second.type != REX_LOAD_U32(pickup + 136)) {
+  if (it == g.catalog->pickups.end() || it->second.type != REX_LOAD_U32(pickup + 136)) {
     REXLOG_ERROR("ap: collected pickup {:08X} (ordinal {}) does not match the catalog", pickup, ordinal);
     return;
   }
@@ -745,9 +851,10 @@ REX_HOOK_RAW(sub_82709D18) {
 
 // Gameplay XP for the agent is dropped in a bound save: skills rise only from received items.
 REX_HOOK_RAW(sub_82753CA0) {
-  {
+  if (g_ap_enabled.load(std::memory_order_acquire)) {
     std::lock_guard lock(g_mutex);
-    if (g.enabled && SaveIsBound() && g.halt.empty() && ctx.r3.u32 == PrimarySkills(base)) {
+    if (g.enabled && SaveIsBound() && g.halt.empty() && ctx.r3.u32 != 0 &&
+        ctx.r3.u32 == PrimarySkills(base)) {
       static uint32_t dropped = 0;
       if (++dropped <= 20 || dropped % 100 == 0)
         REXLOG_INFO("ap: dropped {:.1f} {} XP (lr {:08X}, {} dropped so far)", ctx.f1.f64,

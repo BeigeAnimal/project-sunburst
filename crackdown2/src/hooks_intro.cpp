@@ -12,12 +12,10 @@
 
 #include "generated/default/crackdown2_init.h"
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging/macros.h>
+#include <rex/ppc/hook.h>
 
-REXCVAR_DEFINE_BOOL(skip_intro_videos, true, "Crackdown2",
-                    "Skip the boot logos (Ruffian.usm, legal text, TitleFadeUp.usm) straight to Press Start");
+#include "cd2_log.h"
+#include "cd2_settings.h"
 
 namespace {
 thread_local bool g_in_boot_screens = false;
@@ -38,7 +36,7 @@ REX_HOOK_RAW(sub_828AB9F0) {
     g_state_frames = 0;
   }
   ++g_state_frames;
-  const bool skip = REXCVAR_GET(skip_intro_videos) && g_state_frames > kSettleFrames;
+  const bool skip = crackdown2::GetSettings().skip_intro_videos.Get() && g_state_frames > kSettleFrames;
   // State 2 (legal text) treats a press as "wait for release" and only moves on once the time since its start
   // (u32 ms at this+328, from sub_82954E48) reaches 4500, so there the start time is moved back instead.
   if (skip && state == 2 && g_state_frames == kSettleFrames + 1) {

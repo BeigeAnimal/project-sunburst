@@ -11,7 +11,9 @@ Usage: make_ap_catalog.py <probe.json> [--climb crackdown2/ap/climb.csv] crackdo
 import csv
 import hashlib
 import json
+import os
 import sys
+from pathlib import Path
 
 VERSION = "crackdown2-ap-5"
 LOCATION_BASE = 75_400_000  # Crackdown 1 uses 734xxxxx; distinct so both games can share a multiworld
@@ -47,9 +49,16 @@ def agility_needed(p, climb):
 RACE_NEEDS = {"road": {"driving": 2, "agility": 1}, "rooftop": {"driving": 1, "agility": 3}}
 
 
+def _require(cond, msg):
+    if not cond:
+        raise SystemExit(msg)
+
+
 def races_from(path):
-    races = json.load(open(path))
-    assert [r["n"] for r in races] == list(range(30)) and sorted(r["kind"] for r in races) == ["road"] * 15 + ["rooftop"] * 15
+    with open(path, encoding="utf-8") as f:
+        races = json.load(f)
+    _require([r["n"] for r in races] == list(range(30)) and sorted(r["kind"] for r in races) == ["road"] * 15 + ["rooftop"] * 15,
+             f"{path}: unexpected race list")
     counters, out = {}, []
     for r in races:
         counters[r["kind"]] = counters.get(r["kind"], 0) + 1
@@ -68,7 +77,8 @@ OBJECTIVE_KINDS = {"820073D8": ("tactical", "Tactical Location", 27), "820078E0"
 
 
 def objectives_from(path):
-    entries = json.load(open(path))
+    with open(path, encoding="utf-8") as f:
+        entries = json.load(f)
     counters, out = {}, []
     for e in entries:
         if e["iface_vt"] not in OBJECTIVE_KINDS:
@@ -78,7 +88,7 @@ def objectives_from(path):
         item = {"id": LOCATION_BASE + 2000 + e["n"], "index": e["n"], "kind": kind, "iface_vt": e["iface_vt"],
                 "name": f"{label} {counters[kind]:02d}", "combat": 1}
         out.append(item)
-    assert counters == {k: n for k, _, n in OBJECTIVE_KINDS.values()}, counters
+    _require(counters == {k: n for k, _, n in OBJECTIVE_KINDS.values()}, f"{path}: unexpected objective counts {counters}")
     return out
 
 
@@ -86,18 +96,25 @@ EXPECTED = {"agility": 500, "hidden": 300, "audio_log": 52, "online": 80}
 
 
 def main(src, dsts, climb_path=None):
-    climb = {int(r["ordinal"]): float(r["climb"]) for r in csv.DictReader(open(climb_path))} if climb_path else {}
-    raw = open(src, "rb").read()
+    _require(bool(dsts), __doc__)
+    climb = {}
+    if climb_path:
+        with open(climb_path, encoding="utf-8", newline="") as cf:
+            climb = {int(r["ordinal"]): float(r["climb"]) for r in csv.DictReader(cf)}
+    with open(src, "rb") as sf:
+        raw = sf.read()
     pickups = json.loads(raw)
-    assert [p["n"] for p in pickups] == list(range(len(pickups))) and all(p["reg"] == p["n"] for p in pickups)
+    _require([p["n"] for p in pickups] == list(range(len(pickups))) and all(p["reg"] == p["n"] for p in pickups),
+             f"{src}: unexpected pickup ordinals")
     counters, entries = {}, []
     for p in pickups:
+        _require(p["type"] in KINDS, f"{src}: unknown pickup type {p['type']}")
         kind = KINDS[p["type"]]
         counters[kind] = counters.get(kind, 0) + 1
         entries.append({"id": LOCATION_BASE + p["n"], "ordinal": p["n"], "kind": kind, "type": p["type"],
                         "district": p["district"], "agility": agility_needed(p, climb), "name": f"{NAMES[kind]} {counters[kind]:03d}",
                         "position": [round(v, 3) for v in p["pos"]]})
-    assert counters == EXPECTED, counters
+    _require(counters == EXPECTED, f"{src}: unexpected pickup counts {counters}")
     items = {f"Progressive {name}": ITEM_BASE + i for i, name in enumerate(SKILLS)}
     items["Agency Commendation"] = ITEM_BASE + 1000
     catalog = {
@@ -112,14 +129,26 @@ def main(src, dsts, climb_path=None):
         "objectives": objectives_from(src + ".campaign.json"),
     }
     for dst in dsts:
-        with open(dst, "w", encoding="ascii", newline="\n") as f:
-            json.dump(catalog, f, indent=1)
-            f.write("\n")
+        out = Path(dst)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        try:
+            with tmp.open("w", encoding="ascii", newline="\n") as f:
+                json.dump(catalog, f, indent=1)
+                f.write("\n")
+            os.replace(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        raise SystemExit(__doc__)
     args = sys.argv[2:]
     climb_file = None
     if args[:1] == ["--climb"]:
+        if len(args) < 3:
+            raise SystemExit(__doc__)
         climb_file, args = args[1], args[2:]
     main(sys.argv[1], args, climb_file)

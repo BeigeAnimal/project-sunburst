@@ -11,33 +11,62 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/ui/overlay/debug_overlay.h>
+#include <rex/ppc/hook.h>
 
+#include "cd2_settings.h"
 #include "host_tuning.h"
-
-REXCVAR_DEFINE_INT32(fps_cap, 0, "Crackdown2",
-                     "Host frame limiter at the end of each guest frame (0 = off). With vsync on the guest's vblank "
-                     "waits already hold 30 fps; use with --vsync=false")
-    .range(0, 1000);
-REXCVAR_DEFINE_STRING(frame_log, "", "Crackdown2", "Write one row per guest frame (frame_time_us) to this CSV");
 
 namespace {
 using Clock = std::chrono::steady_clock;
+std::mutex g_log_mutex;
 std::FILE* g_log = nullptr;
 std::atomic<uint64_t> g_frames{0};
 std::atomic<double> g_fps{0.0};
+std::atomic<int32_t> g_live_fps_cap{-1};  // >= 0 overrides --fps_cap live (0 = uncapped)
+
+#if defined(_WIN32)
+void EnsureHighResTimer() {
+  static const bool init = [] {
+    if (HMODULE winmm = LoadLibraryA("winmm.dll")) {
+      using TimeBeginPeriodFn = UINT(WINAPI*)(UINT);
+      if (auto fn = reinterpret_cast<TimeBeginPeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"))) {
+        fn(1);
+      }
+    }
+    return true;
+  }();
+  (void)init;
+}
+#endif
 
 void OnFrame() {
   static const bool opened = [] {
-    const std::string& path = REXCVAR_GET(frame_log);
-    if (!path.empty() && (g_log = std::fopen(path.c_str(), "w"))) {
-      std::setvbuf(g_log, nullptr, _IOFBF, 1 << 16);
-      std::fputs("frame_time_us\n", g_log);
+    const std::string path = crackdown2::GetSettings().frame_log.Get();
+    if (!path.empty()) {
+      std::lock_guard<std::mutex> lock(g_log_mutex);
+#if defined(_WIN32)
+      std::FILE* fp = nullptr;
+      if (fopen_s(&fp, path.c_str(), "w") == 0) g_log = fp;
+#else
+      g_log = std::fopen(path.c_str(), "w");
+#endif
+      if (g_log) {
+        std::setvbuf(g_log, nullptr, _IOFBF, 1 << 16);
+        std::fputs("frame_time_us\n", g_log);
+      }
     }
     return true;
   }();
@@ -46,10 +75,14 @@ void OnFrame() {
   static uint64_t window_frames = 0;
   const Clock::time_point now = Clock::now();
   if (g_log && last != Clock::time_point{}) {
-    std::fprintf(g_log, "%lld\n",
-                 static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(now - last).count()));
+    const long long us =
+        std::chrono::duration_cast<std::chrono::microseconds>(now - last).count();
     static uint32_t rows = 0;
-    if (++rows % 60 == 0) std::fflush(g_log);  // test runs end with a kill, not a window close
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log) {
+      std::fprintf(g_log, "%lld\n", us);
+      if (++rows % 60 == 0) std::fflush(g_log);  // test runs end with a kill, not a window close
+    }
   }
   last = now;
   g_frames.fetch_add(1, std::memory_order_relaxed);
@@ -66,38 +99,49 @@ void OnFrame() {
 // so frames are paced here, right before the present: sleep to ~1.5 ms before the deadline, then spin. Same
 // pacer as Crackdown 1's hooks_framerate.cpp PaceFrame. A frame that ran long resets the deadline (no catch-up).
 void PaceFrame() {
-  const int32_t cap = REXCVAR_GET(fps_cap);
+  const int32_t live = g_live_fps_cap.load(std::memory_order_acquire);
+  const int32_t cap = (live >= 0) ? live : crackdown2::GetSettings().fps_cap.Get();
   if (cap <= 0) return;
+#if defined(_WIN32)
+  EnsureHighResTimer();
+#endif
   const Clock::duration period =
       std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / cap));
   static Clock::time_point deadline{};
+  static int32_t prev_cap = 0;
   Clock::time_point now = Clock::now();
-  if (now >= deadline) {
+  if (cap != prev_cap || now >= deadline) {
+    prev_cap = cap;
     deadline = now + period;
     return;
   }
-  while (deadline - now > std::chrono::microseconds(1500)) {
+  while (deadline - now > std::chrono::microseconds(2500)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     now = Clock::now();
   }
   while (now < deadline) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#else
     std::this_thread::yield();
+#endif
     now = Clock::now();
   }
-  deadline += period;
+  deadline = (now - deadline > period) ? (now + period) : (deadline + period);
 }
 }  // namespace
 
 namespace crackdown2 {
-rex::ui::FrameStats GuestFrameStats() {
-  rex::ui::FrameStats stats;
-  stats.frame_count = g_frames.load(std::memory_order_relaxed);
-  stats.fps = g_fps.load(std::memory_order_relaxed);
-  stats.frame_time_ms = stats.fps > 0 ? 1000.0 / stats.fps : 0;
-  return stats;
-}
 void FlushFrameLog() {
+  std::lock_guard<std::mutex> lock(g_log_mutex);
   if (g_log) std::fflush(g_log);
+}
+void SetLiveFpsCap(int32_t fps) {
+  g_live_fps_cap.store(fps >= 0 ? fps : 0, std::memory_order_release);
+}
+int32_t GetLiveFpsCap() {
+  const int32_t live = g_live_fps_cap.load(std::memory_order_acquire);
+  return (live >= 0) ? live : crackdown2::GetSettings().fps_cap.Get();
 }
 void OnGuestFramePresent(uint8_t* base) {
   PaceFrame();

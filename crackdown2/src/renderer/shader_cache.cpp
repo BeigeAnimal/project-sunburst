@@ -1,8 +1,12 @@
 #include "renderer/shader_cache.h"
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <thread>
+#include <unordered_set>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -11,10 +15,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <commctrl.h>
 #include <objidl.h>
 #include "pch.h"
 
-#include <rex/logging/macros.h>
+#include "cd2_log.h"
 
 // Pull in XenosRecomp's ShaderRecompiler & DxcCompiler declarations.
 #include "dxc_compiler.h"
@@ -50,6 +55,66 @@ uint32_t EstimateXenosShaderSize(const uint8_t* data, uint32_t max_bytes) {
   return std::min<uint32_t>(max_bytes, 4096u);
 }
 
+// Compute the 256-byte-aligned size of VertexShaderConstants (b0) / PixelShaderConstants (b1)
+// actually accessed by this HLSL shader. Falls back conservatively to full size (4096 / 3584)
+// whenever relative indexing (a0/aL) or named packoffset constants are used.
+uint32_t ComputeMaxConstBytesFromHlsl(const std::string& hlsl, bool is_pixel) {
+  const uint32_t max_regs = is_pixel ? 224u : 256u;
+  const uint32_t full_bytes = max_regs * 16u;
+  const char* cb_name = is_pixel ? "cbuffer PixelShaderConstants" : "cbuffer VertexShaderConstants";
+  const size_t cb_pos = hlsl.find(cb_name);
+  if (cb_pos == std::string::npos) return full_bytes;
+  const size_t cb_end = hlsl.find("};", cb_pos);
+  if (cb_end == std::string::npos) return full_bytes;
+  if (hlsl.find("float4 g_C[", cb_pos) >= cb_end) return full_bytes;
+
+  const size_t main_pos = hlsl.find("void main(", cb_end);
+  if (main_pos == std::string::npos) return full_bytes;
+
+  bool found_any = false;
+  uint32_t max_idx = 0;
+  size_t p = main_pos;
+  while ((p = hlsl.find("g_C", p)) != std::string::npos) {
+    if (p > 0) {
+      const unsigned char prev = static_cast<unsigned char>(hlsl[p - 1]);
+      if (std::isalnum(prev) || prev == '_') {
+        p += 3;
+        continue;
+      }
+    }
+    if (p + 3 >= hlsl.size()) break;
+    const char open = hlsl[p + 3];
+    if (open != '(' && open != '[') {
+      p += 3;
+      continue;
+    }
+    const char close = (open == '(') ? ')' : ']';
+    const size_t end = hlsl.find(close, p + 4);
+    if (end == std::string::npos) return full_bytes;
+    uint32_t val = 0;
+    bool has_digit = false;
+    for (size_t i = p + 4; i < end; ++i) {
+      const char ch = hlsl[i];
+      if (ch == ' ' || ch == '\t') continue;
+      if (ch >= '0' && ch <= '9') {
+        has_digit = true;
+        val = val * 10u + static_cast<uint32_t>(ch - '0');
+        if (val >= max_regs) return full_bytes;
+      } else {
+        // Dynamic/relative indexing (e.g. a0, aL, 28 + a0) -> need full constant buffer.
+        return full_bytes;
+      }
+    }
+    if (!has_digit) return full_bytes;
+    found_any = true;
+    if (val > max_idx) max_idx = val;
+    p = end + 1;
+  }
+  if (!found_any) return 256u;
+  const uint32_t bytes = (((max_idx + 1u) * 16u) + 255u) & ~255u;
+  return std::clamp(bytes, 256u, full_bytes);
+}
+
 // Full DXIL shader_common.h matching thirdparty/XenosRecomp/XenosRecomp/shader_common.h
 // with REBLUE_RECOMP support and g_SpecConstants() defined inline for direct vs_6_0 / ps_6_0.
 const char* kCrackdown2ShaderCommonHlsl = R"HLSL(
@@ -82,6 +147,11 @@ const char* kCrackdown2ShaderCommonHlsl = R"HLSL(
 #define BOOL_BIT(n) ((g_Booleans((n) / 32u) & (1u << ((n) & 31u))) != 0)
 #define FETCH_OFFSET_SCALE(slot) (((g_ScaledFetchSlots >> (slot)) & 1u) != 0 ? g_FetchScale : float2(1.0, 1.0))
 #define g_SpecConstants() (g_SpecFlags)
+#define g_ShadowComparisonSlots 0u
+#define g_ShadowNearIndex 0u
+#define g_ShadowNearBand 0.0f
+#define g_ShadowNearUV float4(0.0, 0.0, 0.0, 0.0)
+#define g_ShadowNearDepth float2(1.0, 0.0)
 
 Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
 Texture3D<float4> g_Texture3DDescriptorHeap[] : register(t0, space1);
@@ -171,6 +241,53 @@ float shadowCmp2D(uint resourceDescriptorIndex, float2 texCoord, float ref)
         texture.Load(int3(c1.x, c0.y, 0)).x,
         texture.Load(int3(c0.x, c1.y, 0)).x,
         texture.Load(int3(c1, 0)).x) > ref;
+    return lerp(lerp(taps.x, taps.y, weights.x), lerp(taps.z, taps.w, weights.x), weights.y);
+}
+
+float shadowCmp2D(uint resourceDescriptorIndex, float2 texCoord, float ref, bool hardware)
+{
+    return shadowCmp2D(resourceDescriptorIndex, texCoord, ref);
+}
+
+struct ShadowFilterState
+{
+    uint nearIndex;
+    float nearBand;
+    float4 nearUV;
+    float2 nearDepth;
+};
+
+ShadowFilterState makeShadowFilterState(uint nearIndex, float nearBand, float4 nearUV, float2 nearDepth)
+{
+    ShadowFilterState state = (ShadowFilterState)0;
+    state.nearIndex = nearIndex;
+    state.nearBand = nearBand;
+    state.nearUV = nearUV;
+    state.nearDepth = nearDepth;
+    return state;
+}
+
+float shadowFilterTap(uint index, float2 taps[8], uint tapCount, uint tap, float ref, bool hardware, inout ShadowFilterState state)
+{
+    return shadowCmp2D(index, taps[tap], ref, hardware);
+}
+
+float shadowCmp2DRevZ(uint resourceDescriptorIndex, float2 texCoord, float ref)
+{
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
+    int2 dimensions = int2(getTexture2DDimensions(texture));
+    float2 coord = texCoord * dimensions - 0.5;
+    float2 weights = frac(coord);
+    int2 base = int2(floor(coord));
+    int2 p00 = base;
+    int2 p10 = base + int2(1, 0);
+    int2 p01 = base + int2(0, 1);
+    int2 p11 = base + int2(1, 1);
+    float d00 = (p00.x >= 0 && p00.y >= 0 && p00.x < dimensions.x && p00.y < dimensions.y) ? texture.Load(int3(p00, 0)).x : 0.0;
+    float d10 = (p10.x >= 0 && p10.y >= 0 && p10.x < dimensions.x && p10.y < dimensions.y) ? texture.Load(int3(p10, 0)).x : 0.0;
+    float d01 = (p01.x >= 0 && p01.y >= 0 && p01.x < dimensions.x && p01.y < dimensions.y) ? texture.Load(int3(p01, 0)).x : 0.0;
+    float d11 = (p11.x >= 0 && p11.y >= 0 && p11.x < dimensions.x && p11.y < dimensions.y) ? texture.Load(int3(p11, 0)).x : 0.0;
+    float4 taps = float4(ref > d00, ref > d10, ref > d01, ref > d11);
     return lerp(lerp(taps.x, taps.y, weights.x), lerp(taps.z, taps.w, weights.x), weights.y);
 }
 
@@ -447,8 +564,8 @@ float4 VFetchAttr(uint slot, float idxF, bool isRounded)
 )HLSL";
 
 void InspectVFetchSlots(const uint8_t* shader_data, uint32_t size,
-                        std::vector<VFetchSlot>& out_slots, bool& out_programmable) {
-  out_slots.clear();
+                        std::vector<VFetchSlot>* out_slots, bool& out_programmable) {
+  if (out_slots) out_slots->clear();
   out_programmable = false;
   if (!shader_data || size < sizeof(ShaderContainer)) return;
   const auto* sc = reinterpret_cast<const ShaderContainer*>(shader_data);
@@ -469,6 +586,7 @@ void InspectVFetchSlots(const uint8_t* shader_data, uint32_t size,
   const auto* code = reinterpret_cast<const be<uint32_t>*>(shader_data + code_base);
   const uint32_t code_dwords = (size - code_base) / 4u;
 
+  if (out_slots) out_slots->reserve(elem_count);
   for (uint32_t i = 0; i < elem_count; ++i) {
     union {
       VertexElement ve;
@@ -497,10 +615,11 @@ void InspectVFetchSlots(const uint8_t* shader_data, uint32_t size,
         slot.is_rounded = (vf.isIndexRounded != 0);
         if (slot.src_reg != 0 || slot.src_swz != 0) {
           out_programmable = true;
+          if (!out_slots) return;
         }
       }
     }
-    out_slots.push_back(slot);
+    if (out_slots) out_slots->push_back(slot);
   }
 }
 
@@ -777,11 +896,13 @@ uint32_t FixSamePacketAluHazards(const uint8_t* shader_data, uint32_t size, std:
   }
 
   if (fixed_count > 0) {
-    hlsl.clear();
+    std::string rebuilt;
+    rebuilt.reserve(hlsl.size() + fixed_count * 64u);
     for (size_t i = 0; i < lines.size(); ++i) {
-      hlsl += lines[i];
-      if (i + 1 < lines.size()) hlsl += '\n';
+      rebuilt += lines[i];
+      if (i + 1 < lines.size()) rebuilt += '\n';
     }
+    hlsl = std::move(rebuilt);
   }
   return fixed_count;
 }
@@ -918,7 +1039,7 @@ uint32_t FixDenormTexFetches(const uint8_t* shader_data, uint32_t size, std::str
     const size_t fn_start = p + 2;
     const size_t paren = hlsl.find('(', fn_start);
     if (paren == std::string::npos) break;
-    const std::string fn = hlsl.substr(fn_start, paren - fn_start);
+    const std::string_view fn(hlsl.data() + fn_start, paren - fn_start);
     if (fn == "tfetch1D" || fn == "tfetch2D" || fn == "tfetch3D" || fn == "tfetchCube") {
       if (denorm_flags[idx]) {
         if (fn == "tfetch2D") {
@@ -965,18 +1086,46 @@ ShaderCache& ShaderCache::Instance() {
 ShaderCache::~ShaderCache() { Shutdown(); }
 
 void ShaderCache::Initialize(const std::filesystem::path& cache_dir) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(cache_mutex_);
   cache_dir_ = cache_dir / "native_shaders";
   std::error_code ec;
   std::filesystem::create_directories(cache_dir_, ec);
+  // Invalidate stale cached DXIL/HLSL whenever shader translation patches change.
+  static constexpr uint32_t kShaderCacheVersion = 6;
+  const auto ver_path = cache_dir_ / "cache_version.txt";
+  uint32_t disk_ver = 0;
+  {
+    std::ifstream vf(ver_path);
+    if (vf.is_open()) vf >> disk_ver;
+  }
+  if (disk_ver != kShaderCacheVersion) {
+    uint32_t removed = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir_, ec)) {
+      if (!entry.is_regular_file()) continue;
+      const auto ext = entry.path().extension().string();
+      if (ext == ".dxil" || ext == ".hlsl" || entry.path().filename() == "pso_library.bin") {
+        std::filesystem::remove(entry.path(), ec);
+        ++removed;
+      }
+    }
+    std::ofstream vf(ver_path, std::ios::trunc);
+    if (vf.is_open()) vf << kShaderCacheVersion << "\n";
+    REXLOG_INFO("ShaderCache: upgraded cache version {} -> {} (cleared {} stale files)",
+                disk_ver, kShaderCacheVersion, removed);
+  }
   shader_common_include_ = BuildShaderCommonInclude();
   REXLOG_INFO("ShaderCache: initialized (cache_dir={})", cache_dir_.string());
 }
 
 void ShaderCache::Shutdown() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  cache_.clear();
-  dxc_.reset();
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    cache_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(dxc_mutex_);
+    dxc_.reset();
+  }
 }
 
 void ShaderCache::EnsureDxcInitialized() {
@@ -990,7 +1139,7 @@ std::string ShaderCache::BuildShaderCommonInclude() const {
 }
 
 std::vector<uint8_t> ShaderCache::CompileHlsl(const std::string& hlsl_source, bool is_pixel) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(dxc_mutex_);
   EnsureDxcInitialized();
   IDxcBlob* blob = dxc_->compiler.compile(hlsl_source, is_pixel, false, false);
   std::vector<uint8_t> out;
@@ -1002,23 +1151,46 @@ std::vector<uint8_t> ShaderCache::CompileHlsl(const std::string& hlsl_source, bo
   return out;
 }
 
+namespace {
+#if defined(_WIN32)
+bool SafeRecompileXenos(ShaderRecompiler* recompiler, const uint8_t* ptr,
+                        const char* include_data, size_t include_size,
+                        unsigned long* out_code) {
+  __try {
+    recompiler->recompile(ptr, std::string_view(include_data, include_size));
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (out_code) *out_code = GetExceptionCode();
+    return false;
+  }
+}
+#endif
+}  // namespace
+
 std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8_t* shader_data,
                                                                      uint32_t max_bytes,
                                                                      bool is_pixel) {
+  return CompileXenosShaderImpl(shader_data, max_bytes, is_pixel, nullptr);
+}
+
+std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_t* shader_data,
+                                                                    uint32_t max_bytes,
+                                                                    bool is_pixel,
+                                                                    void* external_dxc) {
   if (!shader_data || max_bytes < 32) return nullptr;
 
   const uint32_t size = EstimateXenosShaderSize(shader_data, max_bytes);
   std::vector<VFetchSlot> vfetch_slots;
   bool uses_prog_vfetch = false;
   if (!is_pixel) {
-    InspectVFetchSlots(shader_data, size, vfetch_slots, uses_prog_vfetch);
+    InspectVFetchSlots(shader_data, size, &vfetch_slots, uses_prog_vfetch);
   }
   const uint64_t hash = XXH3_64bits(shader_data, size) ^
                         (is_pixel ? 0x50535F5245424C4Bull
                                   : (uses_prog_vfetch ? 0x56535F5245425C49ull : 0x56535F5245424C47ull));
 
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(cache_mutex_);
     auto it = cache_.find(hash);
     if (it != cache_.end()) return it->second;
   }
@@ -1027,6 +1199,7 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
   result->hash = hash;
   result->is_pixel = is_pixel;
   result->uses_programmable_vfetch = uses_prog_vfetch;
+  result->max_const_bytes = is_pixel ? (224u * 16u) : (256u * 16u);
   result->vfetch_slots = std::move(vfetch_slots);
 
   // Check on-disk DXIL cache
@@ -1043,7 +1216,21 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
         result->dxil.resize(static_cast<size_t>(fsize));
         ifs.seekg(0);
         ifs.read(reinterpret_cast<char*>(result->dxil.data()), fsize);
-        std::lock_guard<std::mutex> lock(mutex_);
+        // Inspect sibling cached .hlsl (if present) to trim constant buffer uploads without
+        // bumping the shader cache version.
+        auto hlsl_path = disk_path;
+        hlsl_path.replace_extension(".hlsl");
+        std::ifstream hifs(hlsl_path, std::ios::binary | std::ios::ate);
+        if (hifs.is_open()) {
+          auto hsize = hifs.tellg();
+          if (hsize > 0) {
+            std::string hlsl_src(static_cast<size_t>(hsize), '\0');
+            hifs.seekg(0);
+            hifs.read(hlsl_src.data(), hsize);
+            result->max_const_bytes = ComputeMaxConstBytesFromHlsl(hlsl_src, is_pixel);
+          }
+        }
+        std::lock_guard<std::mutex> lock(cache_mutex_);
         cache_[hash] = result;
         return result;
       }
@@ -1128,7 +1315,6 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
             (sh_off > dt_off && sh_off <= size) ? sh_off : std::min(virt_sz, size);
 
         bool dt_corrupt = false;
-        std::vector<uint32_t> clean_f4_words;
         uint32_t cur = dt_off + 20u;
         bool saw_f4_term = false;
         while (cur + 4u <= dt_end) {
@@ -1149,8 +1335,6 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
             dt_corrupt = true;
             break;
           }
-          clean_f4_words.push_back(w0);
-          clean_f4_words.push_back(w1);
           cur += 8u;
         }
         if (!saw_f4_term) dt_corrupt = true;
@@ -1176,6 +1360,21 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
         }
 
         if (dt_corrupt) {
+          std::vector<uint32_t> clean_f4_words;
+          uint32_t rcur = dt_off + 20u;
+          while (rcur + 8u <= dt_end) {
+            const uint32_t w0 = ReadBE32Src(rcur);
+            if (w0 == 0) break;
+            const uint32_t w1 = ReadBE32Src(rcur + 4u);
+            const uint32_t f4_cnt = w0 & 0xFFFFu;
+            const uint32_t f4_regs = (f4_cnt + 3u) / 4u;
+            if (f4_cnt == 0 || f4_regs > 256u || w1 > phys_sz || f4_regs * 16u > phys_sz - w1) {
+              break;
+            }
+            clean_f4_words.push_back(w0);
+            clean_f4_words.push_back(w1);
+            rcur += 8u;
+          }
           if (patched_buf.empty()) {
             patched_buf.assign(shader_data, shader_data + size);
           }
@@ -1198,12 +1397,172 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
                       hdr_is_pixel ? "PS" : "VS", hash, clean_f4_words.size() / 2);
         }
       }
+
+      // Guard XenosRecomp against unsupported ALU export destinations (e.g. VSPointSize=63,
+      // memexport 32..37, or undeclared interpolators >= interpolatorCount). In Release builds,
+      // XenosRecomp's `interpolators.find(instr.vectorDest)` asserts and dereferences end(),
+      // crashing with a NULL-source memcpy ACCESS_VIOLATION.
+      if ((flags & 0xFFFF0000u) == 0x102A0000u) {
+        auto ReadBE32Cur = [&](uint32_t off) -> uint32_t {
+          uint32_t w = 0;
+          std::memcpy(&w, recompile_ptr + off, 4);
+          return BSwap32Local(w);
+        };
+        const uint32_t cur_size = patched_buf.empty() ? size : static_cast<uint32_t>(patched_buf.size());
+        const uint32_t virt_sz = ReadBE32Cur(4u);
+        const uint32_t sh_off = ReadBE32Cur(24u);
+        if (sh_off != 0 && sh_off + 24u <= cur_size) {
+          const uint32_t sh_phys_off = ReadBE32Cur(sh_off + 0u);
+          const uint32_t sh_code_sz = ReadBE32Cur(sh_off + 4u);
+          const uint32_t interp_info = ReadBE32Cur(sh_off + 20u);
+          const uint32_t interp_count = (interp_info >> 5) & 0x1Fu;
+          const uint32_t code_off = virt_sz + sh_phys_off;
+          if (sh_code_sz >= 12u && code_off <= cur_size && sh_code_sz <= cur_size - code_off) {
+            const uint32_t code_dwords = sh_code_sz / 4u;
+            uint32_t cf_end_bytes = sh_code_sz;
+            for (uint32_t off_dw = 0; off_dw * 4u < cf_end_bytes && off_dw + 3u <= code_dwords; off_dw += 3u) {
+              const uint32_t w0 = ReadBE32Cur(code_off + (off_dw + 0u) * 4u);
+              const uint32_t w1 = ReadBE32Cur(code_off + (off_dw + 1u) * 4u);
+              const uint32_t w2 = ReadBE32Cur(code_off + (off_dw + 2u) * 4u);
+              union {
+                ControlFlowInstruction cf[2];
+                struct { uint32_t c0; uint32_t c1; uint32_t c2; uint32_t c3; };
+              };
+              c0 = w0;
+              c1 = w1 & 0xFFFFu;
+              c2 = (w1 >> 16) | (w2 << 16);
+              c3 = w2 >> 16;
+              for (int ci = 0; ci < 2; ++ci) {
+                uint32_t addr = 0;
+                switch (cf[ci].opcode) {
+                  case ControlFlowOpcode::Exec:
+                  case ControlFlowOpcode::ExecEnd:
+                    addr = cf[ci].exec.address;
+                    break;
+                  case ControlFlowOpcode::CondExec:
+                  case ControlFlowOpcode::CondExecEnd:
+                  case ControlFlowOpcode::CondExecPredClean:
+                  case ControlFlowOpcode::CondExecPredCleanEnd:
+                    addr = cf[ci].condExec.address;
+                    break;
+                  case ControlFlowOpcode::CondExecPred:
+                  case ControlFlowOpcode::CondExecPredEnd:
+                    addr = cf[ci].condExecPred.address;
+                    break;
+                  default:
+                    break;
+                }
+                if (addr != 0 && addr * 12u < cf_end_bytes) cf_end_bytes = addr * 12u;
+              }
+            }
+
+            uint32_t stripped = 0;
+            uint32_t last_dest = 0;
+            for (uint32_t off_dw = 0; off_dw * 4u < cf_end_bytes && off_dw + 3u <= code_dwords; off_dw += 3u) {
+              const uint32_t w0 = ReadBE32Cur(code_off + (off_dw + 0u) * 4u);
+              const uint32_t w1 = ReadBE32Cur(code_off + (off_dw + 1u) * 4u);
+              const uint32_t w2 = ReadBE32Cur(code_off + (off_dw + 2u) * 4u);
+              union {
+                ControlFlowInstruction cf[2];
+                struct { uint32_t c0; uint32_t c1; uint32_t c2; uint32_t c3; };
+              };
+              c0 = w0;
+              c1 = w1 & 0xFFFFu;
+              c2 = (w1 >> 16) | (w2 << 16);
+              c3 = w2 >> 16;
+              for (int ci = 0; ci < 2; ++ci) {
+                uint32_t address = 0, count = 0, sequence = 0;
+                switch (cf[ci].opcode) {
+                  case ControlFlowOpcode::Exec:
+                  case ControlFlowOpcode::ExecEnd:
+                    address = cf[ci].exec.address;
+                    count = cf[ci].exec.count;
+                    sequence = cf[ci].exec.sequence;
+                    break;
+                  case ControlFlowOpcode::CondExec:
+                  case ControlFlowOpcode::CondExecEnd:
+                  case ControlFlowOpcode::CondExecPredClean:
+                  case ControlFlowOpcode::CondExecPredCleanEnd:
+                    address = cf[ci].condExec.address;
+                    count = cf[ci].condExec.count;
+                    sequence = cf[ci].condExec.sequence;
+                    break;
+                  case ControlFlowOpcode::CondExecPred:
+                  case ControlFlowOpcode::CondExecPredEnd:
+                    address = cf[ci].condExecPred.address;
+                    count = cf[ci].condExecPred.count;
+                    sequence = cf[ci].condExecPred.sequence;
+                    break;
+                  default:
+                    continue;
+                }
+                if (count > 0 && (address >= code_dwords / 3u || count > (code_dwords / 3u) - address)) {
+                  REXLOG_WARN(
+                      "ShaderCache: skipping {} {:016X} with out-of-bounds CF exec (addr={} count={} max_insts={})",
+                      hdr_is_pixel ? "PS" : "VS", hash, address, count, code_dwords / 3u);
+                  std::lock_guard<std::mutex> lock(cache_mutex_);
+                  cache_[hash] = result;
+                  return result;
+                }
+                for (uint32_t k = 0; k < count; ++k) {
+                  const bool is_fetch = (sequence & 1u) != 0;
+                  sequence >>= 2;
+                  const uint32_t dw = (address + k) * 3u;
+                  if (is_fetch || dw + 3u > code_dwords) continue;
+                  union {
+                    AluInstruction alu;
+                    uint32_t raw[3];
+                  };
+                  raw[0] = ReadBE32Cur(code_off + (dw + 0u) * 4u);
+                  raw[1] = ReadBE32Cur(code_off + (dw + 1u) * 4u);
+                  raw[2] = ReadBE32Cur(code_off + (dw + 2u) * 4u);
+                  if (!alu.exportData) continue;
+                  const uint32_t dest = alu.vectorDest;
+                  const bool valid = hdr_is_pixel
+                      ? (dest <= 3u || dest == 61u)
+                      : (dest == 62u || dest < interp_count);
+                  if (!valid) {
+                    if (patched_buf.empty()) {
+                      patched_buf.assign(shader_data, shader_data + size);
+                      recompile_ptr = patched_buf.data();
+                    }
+                    alu.exportData = 0;
+                    alu.vectorWriteMask = 0;
+                    alu.scalarWriteMask = 0;
+                    const uint32_t be0 = BSwap32Local(raw[0]);
+                    std::memcpy(patched_buf.data() + code_off + (dw + 0u) * 4u, &be0, 4);
+                    ++stripped;
+                    last_dest = dest;
+                  }
+                }
+              }
+            }
+            if (stripped > 0) {
+              REXLOG_INFO("ShaderCache: stripped {} unsupported export(s) (last dest={}, interp_count={}) in {} {:016X}",
+                          stripped, last_dest, interp_count, hdr_is_pixel ? "PS" : "VS", hash);
+            }
+          }
+        }
+      }
     }
 
     ShaderRecompiler recompiler;
+#if defined(_WIN32)
+    unsigned long seh_code = 0;
+    if (!SafeRecompileXenos(&recompiler, recompile_ptr,
+                            shader_common_include_.data(), shader_common_include_.size(),
+                            &seh_code)) {
+      REXLOG_WARN("ShaderCache: XenosRecomp SEH fault 0x{:08X} on {} shader {:016X} (skipping)",
+                  seh_code, is_pixel ? "PS" : "VS", hash);
+      std::lock_guard<std::mutex> lock(cache_mutex_);
+      cache_[hash] = result;
+      return result;
+    }
+#else
     recompiler.recompile(recompile_ptr, shader_common_include_);
+#endif
     if (!recompiler.out.empty()) {
-      std::string hlsl = recompiler.out;
+      std::string hlsl = std::move(recompiler.out);
       const bool actual_is_pixel =
           hlsl.find("[shader(\"pixel\")]") != std::string::npos;
       result->is_pixel = actual_is_pixel;
@@ -1293,7 +1652,7 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
       // Vertex shaders (vs_6_0) have no screen-space derivatives, so DXIL rejects Texture.Sample().
       // Rewrite tfetch2D / tfetch3D / tfetchCube to SampleLevel(..., 0.0) in vertex shaders.
       if (!actual_is_pixel) {
-        auto ReplaceFirst = [&](const std::string& from, const std::string& to) {
+        auto ReplaceFirst = [&](std::string_view from, std::string_view to) {
           const size_t pos = hlsl.find(from);
           if (pos != std::string::npos) {
             hlsl.replace(pos, from.size(), to);
@@ -1357,29 +1716,34 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
         if (cb_brace != std::string::npos && main_start != std::string::npos) {
           std::string cb_inject;
           std::string define_inject;
-          const std::string body = hlsl.substr(main_start);
-          const std::string header = hlsl.substr(0, main_start);
+          const std::string_view header(hlsl.data(), main_start);
+          const std::string_view body(hlsl.data() + main_start, hlsl.size() - main_start);
           const int max_c = actual_is_pixel ? 224 : 256;
-          for (int c = 0; c < max_c; ++c) {
-            std::string name = "c" + std::to_string(c);
-            std::string use_tok = name + ".";
-            // Check token boundary before 'c' so "rc0." or "sc0." doesn't match
-            bool used = false;
-            size_t p = body.find(use_tok);
-            while (p != std::string::npos) {
-              if (p == 0 || (!std::isalnum(static_cast<unsigned char>(body[p - 1])) &&
-                             body[p - 1] != '_')) {
-                used = true;
-                break;
-              }
-              p = body.find(use_tok, p + 1);
+          bool used_c[256]{};
+          for (size_t i = 0; i < body.size(); ++i) {
+            if (body[i] != 'c') continue;
+            if (i > 0 && (std::isalnum(static_cast<unsigned char>(body[i - 1])) ||
+                          body[i - 1] == '_')) {
+              continue;
             }
-            if (!used) continue;
+            size_t j = i + 1;
+            if (j >= body.size() || !std::isdigit(static_cast<unsigned char>(body[j]))) continue;
+            int val = 0;
+            while (j < body.size() && std::isdigit(static_cast<unsigned char>(body[j]))) {
+              val = val * 10 + (body[j] - '0');
+              if (val >= max_c) break;
+              ++j;
+            }
+            if (val < max_c && j < body.size() && body[j] == '.') used_c[val] = true;
+          }
+          for (int c = 0; c < max_c; ++c) {
+            if (!used_c[c]) continue;
+            std::string name = "c" + std::to_string(c);
             std::string decl_tok = "float4 " + name + " ";
             std::string decl_tok2 = "float4 " + name + ";";
-            if (header.find(decl_tok) == std::string::npos &&
-                header.find(decl_tok2) == std::string::npos &&
-                body.find(decl_tok) == std::string::npos) {
+            if (header.find(decl_tok) == std::string_view::npos &&
+                header.find(decl_tok2) == std::string_view::npos &&
+                body.find(decl_tok) == std::string_view::npos) {
               if (synthesized_g_c) {
                 define_inject += "#define " + name + " g_C[" + std::to_string(c) + "]\n";
               } else {
@@ -1404,9 +1768,9 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
         size_t brace_pos = hlsl.find('{', main_pos);
         size_t rparen_pos = (brace_pos != std::string::npos) ? hlsl.rfind(')', brace_pos) : std::string::npos;
         if (rparen_pos != std::string::npos && rparen_pos > main_pos + 9 && brace_pos != std::string::npos) {
-          auto HasToken = [](const std::string& haystack, const std::string& tok) {
+          auto HasToken = [](std::string_view haystack, std::string_view tok) {
             size_t p = haystack.find(tok);
-            while (p != std::string::npos) {
+            while (p != std::string_view::npos) {
               const bool left_ok = (p == 0 || (!std::isalnum(static_cast<unsigned char>(haystack[p - 1])) &&
                                                haystack[p - 1] != '_'));
               const size_t end = p + tok.size();
@@ -1419,11 +1783,13 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
             return false;
           };
 
-          const std::string orig_params = hlsl.substr(main_pos + 10, rparen_pos - (main_pos + 10));
-          const std::string orig_body = hlsl.substr(brace_pos + 1);
+          const std::string_view orig_params(hlsl.data() + main_pos + 10,
+                                             rparen_pos - (main_pos + 10));
+          const std::string_view orig_body(hlsl.data() + brace_pos + 1,
+                                           hlsl.size() - (brace_pos + 1));
           std::string param_inject;
           std::string inject;
-          bool params_nonempty = orig_params.find_first_not_of(" \t\r\n") != std::string::npos;
+          bool params_nonempty = orig_params.find_first_not_of(" \t\r\n") != std::string_view::npos;
 
           struct SemanticSpec {
             const char* var_prefix;
@@ -1440,7 +1806,7 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
           if (!actual_is_pixel) {
             // On Xbox 360 Xenos, r0.x is initialized by hardware to float(SV_VertexID)
             // (used by particle/ribbon shaders to expand quads via vertex_id % 4).
-            if (orig_params.find("SV_VertexID") == std::string::npos) {
+            if (orig_params.find("SV_VertexID") == std::string_view::npos) {
               param_inject += (params_nonempty ? ",\n\t" : "\n\t");
               param_inject += "in uint iVertexID : SV_VertexID";
               params_nonempty = true;
@@ -1479,31 +1845,45 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
           if (hlsl.find("out float oDepth : SV_Depth") != std::string::npos) {
             inject += "\n\toDepth = 0.0;\n";
           }
+          bool used_i[32]{};
+          bool used_r[64]{};
+          for (size_t i = 0; i < orig_body.size(); ++i) {
+            const char ch = orig_body[i];
+            if (ch != 'i' && ch != 'r') continue;
+            if (i > 0 && (std::isalnum(static_cast<unsigned char>(orig_body[i - 1])) ||
+                          orig_body[i - 1] == '_')) {
+              continue;
+            }
+            size_t j = i + 1;
+            if (j >= orig_body.size() || !std::isdigit(static_cast<unsigned char>(orig_body[j]))) {
+              continue;
+            }
+            const int limit = (ch == 'i') ? 32 : 64;
+            int val = 0;
+            while (j < orig_body.size() && std::isdigit(static_cast<unsigned char>(orig_body[j]))) {
+              val = val * 10 + (orig_body[j] - '0');
+              if (val >= limit) break;
+              ++j;
+            }
+            if (val < limit && j < orig_body.size() && orig_body[j] == '.') {
+              if (ch == 'i') used_i[val] = true;
+              else used_r[val] = true;
+            }
+          }
           for (int idx = 0; idx < 32; ++idx) {
-            std::string tok = "i" + std::to_string(idx) + ".";
+            if (!used_i[idx]) continue;
             std::string decl = "int4 i" + std::to_string(idx);
-            if (orig_body.find(tok) != std::string::npos && orig_body.find(decl) == std::string::npos) {
+            if (orig_body.find(decl) == std::string_view::npos) {
               inject += "\n\tint4 i" + std::to_string(idx) + " = int4(1, 0, 1, 0);\n";
             }
           }
           for (int r = 0; r < 64; ++r) {
+            if (!used_r[r]) continue;
             std::string name = "r" + std::to_string(r);
-            std::string use_tok = name + ".";
-            bool used = false;
-            size_t p = orig_body.find(use_tok);
-            while (p != std::string::npos) {
-              if (p == 0 || (!std::isalnum(static_cast<unsigned char>(orig_body[p - 1])) &&
-                             orig_body[p - 1] != '_')) {
-                used = true;
-                break;
-              }
-              p = orig_body.find(use_tok, p + 1);
-            }
-            if (!used) continue;
             std::string decl_tok = "float4 " + name + " ";
             std::string decl_tok2 = "float4 " + name + "=";
-            if (orig_body.find(decl_tok) == std::string::npos &&
-                orig_body.find(decl_tok2) == std::string::npos) {
+            if (orig_body.find(decl_tok) == std::string_view::npos &&
+                orig_body.find(decl_tok2) == std::string_view::npos) {
               inject += "\n\tfloat4 " + name + " = 0.0;\n";
             }
           }
@@ -1595,11 +1975,22 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
         }
       }
 
-      // Crackdown 2's interior-mapped building window PS (e.g. 371ca489f6b3bcad_ps) passes an
-      // integer room-palette index in iTexCoord0.z (e.g. 16.0) and indexes g_C(76 + a0) via
-      // trunc(r0.z). On D3D12 GPUs, -1 ULP perspective-interpolation rounding turns 16.0 into
-      // 15.999999 on ~50% of pixels, truncating to 15 (wrong room tint) and causing salt-and-pepper
-      // speckles across lit windows. Bias non-negative trunc() inputs by +1e-3 before a0 indexing.
+      // Crackdown 2's interior-mapped building window PS (371ca489f6b3bcaf_ps, 89131862c313f586_ps)
+      // passes flat per-window UNORM8 vertex color (iColor0) in iTexCoord6 (r6) and integer
+      // room-palette index in iTexCoord0.z (r0.z). On D3D12 GPUs, -1 ULP perspective-interpolation
+      // rounding turns exact multiples like r6.x = 51/255 (100 * r6.x = 20.0) into 19.999999 so
+      // frac(100 * r6.x) wraps from 0.0 to 0.999999 and trunc(frac * 10 + 1e-3) indexes g_C(74)
+      // instead of g_C(64) (causing salt-and-pepper speckles and diagonal-triangle blind/shutter
+      // corruption), and similarly turns r0.z = 16.0 into 15.999999. Snap r6 back to exact UNORM8
+      // and bias trunc() inputs by +1e-3 before a0 indexing.
+      if (actual_is_pixel && hlsl.find("g_C(64 + a0)") != std::string::npos) {
+        const std::string r6_pat = "float4 r6 = iTexCoord6;";
+        const size_t r6_pos = hlsl.find(r6_pat);
+        if (r6_pos != std::string::npos) {
+          hlsl.replace(r6_pos, r6_pat.size(),
+                       "float4 r6 = round(iTexCoord6 * 255.0) * (1.0 / 255.0);");
+        }
+      }
       if (actual_is_pixel && hlsl.find("a0 = (int)clamp(floor(") != std::string::npos) {
         size_t tp = hlsl.find("trunc(");
         while (tp != std::string::npos) {
@@ -1609,6 +2000,65 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
           const std::string rep = "trunc((" + inner + ") + 1e-3)";
           hlsl.replace(tp, (cp + 1) - tp, rep);
           tp = hlsl.find("trunc(", tp + rep.size());
+        }
+      }
+
+      // Crackdown 2's cascaded sun-shadow projection PS (bb174878770ad9fa_ps) uses fixed Xbox
+      // 1024x1024 Poisson PCF radii (g_C(9).xy = 3.0/1024, 1.5/1024) with 8 point-sampled shadow
+      // atlas fetches. At 2x/3x/4x shadow resolution, unscaled g_C(9).xy spreads 8 point taps
+      // across 12-24 texels causing blurry, banded/streaked shadows. Scale the PCF radius by
+      // g_ShadowPcfScale (1 / shadow_scale) and upgrade the 8 point fetches to 2x2 bilinear PCF.
+      if (actual_is_pixel && hlsl.find("g_C(32 + a0)") != std::string::npos) {
+        const std::string pcf_pat = "r0.z = select(r0.x > 0.0, g_C(9).y, g_C(9).x);";
+        const size_t pcf_pos = hlsl.find(pcf_pat);
+        if (pcf_pos != std::string::npos) {
+          hlsl.replace(pcf_pos, pcf_pat.size(),
+                       "r0.z = select(r0.x > 0.0, g_C(9).y, g_C(9).x) * g_ShadowPcfScale;");
+        }
+        const std::string fetch_start =
+            "r3.x = tfetch2D(s1_Texture2DDescriptorIndex, s1_SamplerDescriptorIndex, r3.xy, float2(0, 0)).x;";
+        const std::string cmp_end = "r3.xyzw = r4.zzzz > r3.xyzw;";
+        const size_t fs_pos = hlsl.find(fetch_start);
+        const size_t ce_pos = (fs_pos != std::string::npos) ? hlsl.find(cmp_end, fs_pos) : std::string::npos;
+        if (fs_pos != std::string::npos && ce_pos != std::string::npos) {
+          const std::string pcf_block =
+              "float4 _s3 = float4(\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r3.xy, r4.z),\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r6.yw, r4.z),\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r3.zw, r4.z),\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r6.xz, r4.z));\n"
+              "\t\tfloat4 _s1 = float4(\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r1.xw, r4.z),\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r1.zy, r4.z),\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r5.xy, r4.z),\n"
+              "\t\t\tshadowCmp2DRevZ(s1_Texture2DDescriptorIndex, r5.zw, r4.z));\n"
+              "\t\tr3 = _s3;\n"
+              "\t\tr1 = _s1;";
+          hlsl.replace(fs_pos, (ce_pos + cmp_end.size()) - fs_pos, pcf_block);
+        }
+      }
+
+      // Crackdown 2 Agent armor PS (49c0b2919c24389f / af7341880fcbc50e) adds the tiled s10
+      // "sparkle" detail normal map (BC1 UNORM, avg (0.5, 0.5, 1.0)) to the tangent-space normal
+      // for its iridescent sheen term. Without a [0,1] -> [-1,1] expansion the +0.5 tangent tilt
+      // flips direction across the mirrored-UV centerline (T.w = +-1), producing a hard bright /
+      // dark seam down the chest/back. Expand s10 to signed when the fetch isn't already biased.
+      if (actual_is_pixel && hlsl.find("s13_TextureCubeDescriptorIndex") != std::string::npos) {
+        const std::string s10_pat =
+            " = tfetch2D(s10_Texture2DDescriptorIndex, s10_SamplerDescriptorIndex, r1.zw, float2(0, 0)).";
+        const size_t sp = hlsl.find(s10_pat);
+        if (sp != std::string::npos) {
+          const size_t ls = hlsl.rfind('\n', sp);
+          const size_t le = hlsl.find('\n', sp);
+          if (ls != std::string::npos && le != std::string::npos) {
+            std::string dst = hlsl.substr(ls + 1, sp - (ls + 1));
+            const size_t ds = dst.find_first_not_of(" \t");
+            if (ds != std::string::npos) dst = dst.substr(ds);
+            if (!dst.empty() && dst.find(' ') == std::string::npos) {
+              hlsl.insert(le + 1, "\tif ((s10_SamplerDescriptorIndex & 0x80000000u) == 0u) " + dst +
+                                      " = " + dst + " * 2.0 - 1.0;\n");
+            }
+          }
         }
       }
 
@@ -1639,9 +2089,16 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
         }
       }
 
-      std::lock_guard<std::mutex> lock(mutex_);
-      EnsureDxcInitialized();
-      IDxcBlob* blob = dxc_->compiler.compile(hlsl, actual_is_pixel, false, false);
+      result->max_const_bytes = ComputeMaxConstBytesFromHlsl(hlsl, actual_is_pixel);
+
+      IDxcBlob* blob = nullptr;
+      if (external_dxc) {
+        blob = static_cast<DxcCompiler*>(external_dxc)->compile(hlsl, actual_is_pixel, false, false);
+      } else {
+        std::lock_guard<std::mutex> lock(dxc_mutex_);
+        EnsureDxcInitialized();
+        blob = dxc_->compiler.compile(hlsl, actual_is_pixel, false, false);
+      }
       if (blob) {
         const auto* ptr = static_cast<const uint8_t*>(blob->GetBufferPointer());
         result->dxil.assign(ptr, ptr + blob->GetBufferSize());
@@ -1660,7 +2117,9 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
             hofs.write(hlsl.data(), static_cast<std::streamsize>(hlsl.size()));
           }
         }
-      } else {
+      } else if (!external_dxc) {
+        std::lock_guard<std::mutex> lock(dxc_mutex_);
+        EnsureDxcInitialized();
         static int s_err_logged = 0;
         if (s_err_logged < 3) {
           ++s_err_logged;
@@ -1725,9 +2184,381 @@ std::shared_ptr<CompiledShader> ShaderCache::GetOrCompileXenosShader(const uint8
                 is_pixel ? "PS" : "VS", hash);
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(cache_mutex_);
   cache_[hash] = result;
   return result;
+}
+
+namespace {
+
+struct PrecompileJob {
+  std::vector<uint8_t> data;
+  bool is_pixel = false;
+  uint64_t hash = 0;
+};
+
+struct PrecompileUiState {
+  std::atomic<bool> cancelled{false};
+  HWND label = nullptr;
+  HWND bar = nullptr;
+  HWND cancel_btn = nullptr;
+};
+
+constexpr int kCancelBtnId = 1001;
+
+LRESULT CALLBACK PrecompileWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* st = reinterpret_cast<PrecompileUiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_COMMAND:
+      if (LOWORD(wp) == kCancelBtnId && st) {
+        st->cancelled.store(true, std::memory_order_release);
+        if (st->cancel_btn) EnableWindow(st->cancel_btn, FALSE);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      if (st) {
+        st->cancelled.store(true, std::memory_order_release);
+        if (st->cancel_btn) EnableWindow(st->cancel_btn, FALSE);
+      }
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ScanBufferForXenosShaders(const uint8_t* buf, size_t len,
+                               const std::unordered_set<uint64_t>& cached_ps_hashes,
+                               const std::unordered_set<uint64_t>& cached_vs_hashes,
+                               std::unordered_set<uint64_t>& seen_hashes,
+                               std::vector<PrecompileJob>& out_missing,
+                               uint32_t& out_already_cached) {
+  if (!buf || len < 36) return;
+  for (size_t i = 0; i + 32 <= len; i += 4) {
+    if (buf[i] != 0x10 || buf[i + 1] != 0x2A || buf[i + 2] != 0x11) continue;
+    const uint8_t kind = buf[i + 3];
+    if (kind != 0x00 && kind != 0x01) continue;
+    const bool is_pixel = (kind == 0x00);
+
+    uint32_t w_phys = 0, w_virt = 0, w_sh = 0;
+    std::memcpy(&w_phys, buf + i + 4, 4);
+    std::memcpy(&w_virt, buf + i + 8, 4);
+    std::memcpy(&w_sh, buf + i + 24, 4);
+    const uint32_t phys_sz = BSwap32Local(w_phys);
+    const uint32_t virt_sz = BSwap32Local(w_virt);
+    const uint32_t sh_off = BSwap32Local(w_sh);
+    const uint32_t total = phys_sz + virt_sz;
+    if (virt_sz < 32u || phys_sz < 12u || total > 256u * 1024u || i + total > len ||
+        sh_off == 0 || sh_off >= virt_sz) {
+      continue;
+    }
+
+    const uint8_t* sptr = buf + i;
+    bool uses_prog_vfetch = false;
+    if (!is_pixel) {
+      InspectVFetchSlots(sptr, total, nullptr, uses_prog_vfetch);
+    }
+    const uint64_t hash = XXH3_64bits(sptr, total) ^
+                          (is_pixel ? 0x50535F5245424C4Bull
+                                    : (uses_prog_vfetch ? 0x56535F5245425C49ull
+                                                        : 0x56535F5245424C47ull));
+    if (!seen_hashes.insert(hash).second) continue;
+
+    const auto& cached_set = is_pixel ? cached_ps_hashes : cached_vs_hashes;
+    if (cached_set.find(hash) != cached_set.end()) {
+      ++out_already_cached;
+    } else {
+      PrecompileJob job;
+      job.data.assign(sptr, sptr + total);
+      job.is_pixel = is_pixel;
+      job.hash = hash;
+      out_missing.push_back(std::move(job));
+    }
+  }
+}
+
+void ScanFileForXenosShaders(const std::filesystem::path& path,
+                             const std::unordered_set<uint64_t>& cached_ps_hashes,
+                             const std::unordered_set<uint64_t>& cached_vs_hashes,
+                             std::unordered_set<uint64_t>& seen_hashes,
+                             std::vector<PrecompileJob>& out_missing,
+                             uint32_t& out_already_cached) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) return;
+  const auto fsz = std::filesystem::file_size(path, ec);
+  if (ec || fsz < 36 || fsz > 64u * 1024u * 1024u) return;
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) return;
+  std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+  ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsz));
+  if (!ifs) return;
+  ScanBufferForXenosShaders(buf.data(), buf.size(), cached_ps_hashes, cached_vs_hashes,
+                            seen_hashes, out_missing, out_already_cached);
+}
+
+}  // namespace
+
+void ShaderCache::RunStartupPrecompilePrompt(void* parent_hwnd,
+                                             const std::filesystem::path& game_data_root,
+                                             const std::filesystem::path& user_data_root,
+                                             const uint8_t* xex_base,
+                                             uint32_t xex_size) {
+  std::vector<PrecompileJob> missing;
+  std::unordered_set<uint64_t> seen_hashes;
+  std::unordered_set<uint64_t> cached_ps_hashes;
+  std::unordered_set<uint64_t> cached_vs_hashes;
+  uint32_t already_cached = 0;
+
+  // Build an in-memory index of existing non-empty .dxil cache files in one directory pass
+  // instead of issuing thousands of per-shader stat/file_size syscalls during scanning.
+  if (!cache_dir_.empty()) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir_, ec)) {
+      if (!entry.is_regular_file(ec)) continue;
+      if (entry.file_size(ec) == 0 || ec) continue;
+      const std::string fname = entry.path().filename().string();
+      const bool is_ps = fname.size() == 24 && fname.ends_with("_ps.dxil");
+      const bool is_vs = fname.size() == 24 && fname.ends_with("_vs.dxil");
+      if (is_ps || is_vs) {
+        uint64_t h = 0;
+        bool ok = true;
+        for (size_t k = 0; k < 16; ++k) {
+          const char c = fname[k];
+          uint64_t d = 0;
+          if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+          else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+          else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+          else {
+            ok = false;
+            break;
+          }
+          h = (h << 4) | d;
+        }
+        if (ok) (is_ps ? cached_ps_hashes : cached_vs_hashes).insert(h);
+      }
+    }
+  }
+
+  // Load previously failed precompile hashes so we don't re-prompt for uncompilable shaders every launch.
+  const auto skip_path = cache_dir_.empty() ? std::filesystem::path() : (cache_dir_ / "precompile_skip.txt");
+  if (!skip_path.empty()) {
+    std::ifstream sifs(skip_path);
+    std::string line;
+    while (std::getline(sifs, line)) {
+      if (!line.empty()) {
+        try {
+          seen_hashes.insert(std::stoull(line, nullptr, 16));
+        } catch (...) {
+        }
+      }
+    }
+  }
+
+  if (!game_data_root.empty()) {
+    ScanFileForXenosShaders(game_data_root / "vfx_shaders.spk", cached_ps_hashes, cached_vs_hashes,
+                            seen_hashes, missing, already_cached);
+    ScanFileForXenosShaders(game_data_root / "ScreenRenderer" / "RTWUberShader.bin",
+                            cached_ps_hashes, cached_vs_hashes, seen_hashes, missing,
+                            already_cached);
+  }
+  if (!game_data_root.empty()) {
+    std::error_code ec;
+    auto gr = game_data_root.lexically_normal();
+    if (gr.filename().empty()) gr = gr.parent_path();
+    const auto local_dlc = gr.parent_path() / "dlc";
+    if (std::filesystem::is_directory(local_dlc, ec)) {
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(
+               local_dlc, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".spk") {
+          ScanFileForXenosShaders(entry.path(), cached_ps_hashes, cached_vs_hashes, seen_hashes,
+                                  missing, already_cached);
+        }
+      }
+    }
+  }
+  if (!user_data_root.empty()) {
+    std::error_code ec;
+    const auto dlc_root = user_data_root / "0000000000000000";
+    if (std::filesystem::is_directory(dlc_root, ec)) {
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(
+               dlc_root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".spk") {
+          ScanFileForXenosShaders(entry.path(), cached_ps_hashes, cached_vs_hashes, seen_hashes,
+                                  missing, already_cached);
+        }
+      }
+    }
+  }
+  if (xex_base && xex_size >= 64u) {
+    // Walk committed readable regions of the loaded guest XEX image safely.
+    size_t off = 0;
+    while (off < xex_size) {
+      MEMORY_BASIC_INFORMATION mbi{};
+      if (!VirtualQuery(xex_base + off, &mbi, sizeof(mbi)) || mbi.RegionSize == 0) break;
+      const size_t reg_end = static_cast<size_t>(
+          reinterpret_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize - xex_base);
+      const size_t chunk_end = std::min<size_t>(reg_end, xex_size);
+      const DWORD prot = mbi.Protect & 0xFFu;
+      const bool readable = (mbi.State == MEM_COMMIT) &&
+                            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                            (prot == PAGE_READONLY || prot == PAGE_READWRITE ||
+                             prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+                             prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_WRITECOPY);
+      if (readable && chunk_end > off) {
+        ScanBufferForXenosShaders(xex_base + off, chunk_end - off, cached_ps_hashes,
+                                  cached_vs_hashes, seen_hashes, missing, already_cached);
+      }
+      if (chunk_end <= off) break;
+      off = chunk_end;
+    }
+  }
+
+  REXLOG_INFO("ShaderCache: startup scan found {} uncompiled shaders ({} already cached)",
+              missing.size(), already_cached);
+  if (missing.empty()) return;
+
+  wchar_t prompt[320];
+  std::swprintf(
+      prompt, sizeof(prompt) / sizeof(prompt[0]),
+      L"Found %zu uncompiled shaders (%u already cached).\n\n"
+      L"Pre-compile shaders now to reduce gameplay stutter?\n"
+      L"(Takes a few seconds; you can skip or cancel at any time.)",
+      missing.size(), already_cached);
+  const int choice = MessageBoxW(
+      static_cast<HWND>(parent_hwnd), prompt, L"Crackdown 2 - Shader Pre-Compilation",
+      MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1 | MB_SETFOREGROUND);
+  if (choice != IDYES) {
+    REXLOG_INFO("ShaderCache: user skipped startup shader pre-compilation");
+    return;
+  }
+
+  INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
+  InitCommonControlsEx(&icc);
+
+  static const wchar_t* kWndClass = L"CD2ShaderPrecompileWnd";
+  HINSTANCE hinst = GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = PrecompileWndProc;
+  wc.hInstance = hinst;
+  wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+  wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+  wc.lpszClassName = kWndClass;
+  RegisterClassExW(&wc);
+
+  const int win_w = 460;
+  const int win_h = 155;
+  const int sx = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
+  const int sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
+  PrecompileUiState ui;
+  HWND hwnd = CreateWindowExW(
+      WS_EX_TOPMOST, kWndClass, L"Crackdown 2 - Pre-compiling Shaders",
+      WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, sx, sy, win_w, win_h,
+      static_cast<HWND>(parent_hwnd), nullptr, hinst, nullptr);
+
+  HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+  if (hwnd) {
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&ui));
+    ui.label = CreateWindowExW(0, L"STATIC", L"Preparing shader compiler...",
+                               WS_CHILD | WS_VISIBLE | SS_LEFT, 16, 16, win_w - 48, 22, hwnd,
+                               nullptr, hinst, nullptr);
+    ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
+                             16, 46, win_w - 48, 24, hwnd, nullptr, hinst, nullptr);
+    ui.cancel_btn = CreateWindowExW(0, L"BUTTON", L"Skip / Cancel",
+                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                    win_w - 136, 82, 104, 28, hwnd,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCancelBtnId)),
+                                    hinst, nullptr);
+    if (font) {
+      if (ui.label) SendMessageW(ui.label, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+      if (ui.cancel_btn) SendMessageW(ui.cancel_btn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    if (ui.bar) {
+      SendMessageW(ui.bar, PBM_SETRANGE32, 0, static_cast<LPARAM>(missing.size()));
+      SendMessageW(ui.bar, PBM_SETPOS, 0, 0);
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t total = missing.size();
+  std::atomic<size_t> next_idx{0};
+  std::atomic<size_t> done_count{0};
+  std::atomic<size_t> ok_count{0};
+  const unsigned int num_threads =
+      std::clamp<unsigned int>(std::thread::hardware_concurrency(), 1u, 8u);
+
+  std::vector<uint64_t> failed_hashes;
+  std::mutex failed_mutex;
+  std::vector<std::thread> workers;
+  workers.reserve(num_threads);
+  for (unsigned int ti = 0; ti < num_threads; ++ti) {
+    workers.emplace_back([&]() {
+      DxcCompiler local_dxc;
+      while (!ui.cancelled.load(std::memory_order_acquire)) {
+        const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= total) break;
+        const auto& job = missing[idx];
+        auto sh = CompileXenosShaderImpl(job.data.data(), static_cast<uint32_t>(job.data.size()),
+                                         job.is_pixel, &local_dxc);
+        if (sh && sh->valid()) {
+          ok_count.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          std::lock_guard<std::mutex> lock(failed_mutex);
+          failed_hashes.push_back(job.hash);
+        }
+        done_count.fetch_add(1, std::memory_order_release);
+      }
+    });
+  }
+
+  size_t last_shown = SIZE_MAX;
+  while (true) {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    const size_t done = done_count.load(std::memory_order_acquire);
+    if (done != last_shown && hwnd) {
+      last_shown = done;
+      const int pct = total ? static_cast<int>((done * 100u) / total) : 100;
+      wchar_t status[128];
+      std::swprintf(status, sizeof(status) / sizeof(status[0]),
+                    L"Pre-compiling shaders: %zu / %zu (%d%%) [%u threads]",
+                    done, total, pct, num_threads);
+      if (ui.label) SetWindowTextW(ui.label, status);
+      if (ui.bar) SendMessageW(ui.bar, PBM_SETPOS, static_cast<WPARAM>(done), 0);
+    }
+    if (done >= total || ui.cancelled.load(std::memory_order_acquire)) break;
+    Sleep(16);
+  }
+
+  for (auto& w : workers) {
+    if (w.joinable()) w.join();
+  }
+  if (!skip_path.empty() && !failed_hashes.empty()) {
+    std::ofstream sofs(skip_path, std::ios::app);
+    if (sofs.is_open()) {
+      for (uint64_t fh : failed_hashes) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx\n", static_cast<unsigned long long>(fh));
+        sofs << buf;
+      }
+    }
+  }
+  if (hwnd) {
+    DestroyWindow(hwnd);
+  }
+
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  REXLOG_INFO("ShaderCache: startup pre-compilation {} ({}/{} ok in {:.1f}s across {} threads)",
+              ui.cancelled.load() ? "cancelled" : "complete", ok_count.load(), total,
+              elapsed_ms / 1000.0, num_threads);
 }
 
 }  // namespace crackdown2::renderer

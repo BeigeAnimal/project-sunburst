@@ -6,6 +6,10 @@
 /game-tu/
 /dlc/
 /tu/
+/TU_*
+crackdown2/0000000000000000/
+/thirdparty/DLSS/
+/thirdparty/xess/
 *.iso
 *.xex
 *.xexp

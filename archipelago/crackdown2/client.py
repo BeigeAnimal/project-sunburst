@@ -23,7 +23,11 @@ def launch_client(*args: str) -> None:
         logger.error("Crackdown launcher not found at %s; set crackdown2_options.launcher_path in host.yaml",
                      launcher)
         return
-    uri = next((arg for arg in args if isinstance(arg, str) and arg.startswith("archipelago://")), None)
+    uri = next(
+        (arg for arg in args if isinstance(arg, str) and arg.startswith("archipelago://")
+         and not any(ord(ch) < 32 for ch in arg)),
+        None,
+    )
     command = [launcher, "--game", "crackdown2", *(["--connect", uri] if uri else [])]
     try:
         # env: drop the AP AppImage's bundled LD_LIBRARY_PATH on Linux.

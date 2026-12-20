@@ -2,7 +2,7 @@
 
 Usage: python -I setup_game.py <disc .iso or extracted disc folder> <title update package> [<DLC package> ...]
 
-Writes, next to this script (the package folder, where crackdown2.exe finds them with no arguments):
+Writes, next to this script (the package folder, where ProjectSunburst-Game.exe finds them with no arguments):
   game/            the disc (extracted from the ISO, or copied from the folder) + default.xexp + TU/
   tu/              the title update tree (update:\\)
 DLC packages are unpacked into the save folder (Documents\\crackdown2, or userdata\\ with portable.txt).
@@ -27,12 +27,33 @@ def sha256(path):
 
 def verify_disc(game):
     manifest = os.path.join(HERE, 'game-manifest.txt')
-    entries = [l.rstrip('\n').split('\t') for l in open(manifest, encoding='utf-8') if l.strip() and not l.startswith('#')]
+    if not os.path.isfile(manifest):
+        raise SystemExit(f'Missing manifest file: {manifest}')
+    entries = []
+    with open(manifest, encoding='utf-8') as f:
+        for line_no, raw in enumerate(f, 1):
+            line = raw.rstrip('\r\n')
+            if not line.strip() or line.startswith('#'):
+                continue
+            parts = line.split('\t')
+            if len(parts) != 3:
+                raise SystemExit(f'Malformed manifest line {line_no} in {manifest}')
+            rel, size_s, digest = parts
+            try:
+                expected_size = int(size_s)
+            except ValueError as exc:
+                raise SystemExit(f'Invalid byte count on manifest line {line_no}: {size_s!r}') from exc
+            if expected_size < 0 or rel.startswith(('/', '\\')) or '..' in rel.split('/'):
+                raise SystemExit(f'Unsafe manifest entry on line {line_no}: {rel!r}')
+            entries.append((rel, expected_size, digest))
+    real_game = os.path.realpath(game)
     bad = []
-    for i, (rel, size, digest) in enumerate(entries, 1):
-        path = os.path.join(game, *rel.split('/'))
+    for i, (rel, expected_size, digest) in enumerate(entries, 1):
+        path = os.path.realpath(os.path.join(real_game, *rel.split('/')))
+        if os.path.commonpath([real_game, path]) != real_game:
+            raise SystemExit(f'Manifest entry escapes game folder: {rel!r}')
         print(f'\rchecking disc files {i}/{len(entries)}', end='', flush=True)
-        if not os.path.isfile(path) or os.path.getsize(path) != int(size) or sha256(path) != digest:
+        if not os.path.isfile(path) or os.path.getsize(path) != expected_size or sha256(path) != digest:
             bad.append(rel)
     print()
     if bad:
@@ -59,31 +80,43 @@ def main(argv):
     if len(argv) < 2:
         raise SystemExit(__doc__)
     disc, update, dlcs = argv[0], argv[1], argv[2:]
+    if not os.path.exists(disc):
+        raise SystemExit(f'disc path not found: {disc}')
+    if not os.path.isfile(update):
+        raise SystemExit(f'title update file not found: {update}')
+    for package in dlcs:
+        if not os.path.isfile(package):
+            raise SystemExit(f'DLC package not found: {package}')
     game, tu = os.path.join(HERE, 'game'), os.path.join(HERE, 'tu')
     if os.path.exists(game) or os.path.exists(tu):
         raise SystemExit(f'{game} or {tu} already exists; move or delete it first')
     staging = os.path.join(HERE, 'game.installing')
-    shutil.rmtree(staging, ignore_errors=True)
-    if os.path.isdir(disc):
-        print(f'copying disc files from {disc}')
-        shutil.copytree(disc, staging, ignore=shutil.ignore_patterns('default.xexp', 'TU', '.verified'))
-    else:
-        print(f'extracting {disc}')
-        xiso_extract.main(disc, staging)
-    verify_disc(staging)
-
     tu_staging = os.path.join(HERE, 'tu.installing')
+    shutil.rmtree(staging, ignore_errors=True)
     shutil.rmtree(tu_staging, ignore_errors=True)
-    print(f'extracting title update {update}')
-    if stfs_extract.main(update, tu_staging):
-        raise SystemExit('the title update package has damaged blocks (SHA-1 mismatch); dump it again')
-    xexp = os.path.join(tu_staging, 'default.xexp')
-    if not os.path.isfile(xexp) or sha256(xexp) != TU_XEXP_SHA256:
-        raise SystemExit('this is not the supported Crackdown 2 title update (0.0.5.1)')
-    shutil.copy2(xexp, os.path.join(staging, 'default.xexp'))
-    shutil.copytree(tu_staging, os.path.join(staging, 'TU'))
-    os.replace(staging, game)
-    os.replace(tu_staging, tu)
+    try:
+        if os.path.isdir(disc):
+            print(f'copying disc files from {disc}')
+            shutil.copytree(disc, staging, ignore=shutil.ignore_patterns('default.xexp', 'TU', '.verified'))
+        else:
+            print(f'extracting {disc}')
+            xiso_extract.main(disc, staging)
+        verify_disc(staging)
+
+        print(f'extracting title update {update}')
+        if stfs_extract.main(update, tu_staging):
+            raise SystemExit('the title update package has damaged blocks (SHA-1 mismatch); dump it again')
+        xexp = os.path.join(tu_staging, 'default.xexp')
+        if not os.path.isfile(xexp) or sha256(xexp) != TU_XEXP_SHA256:
+            raise SystemExit('this is not the supported Crackdown 2 title update (0.0.5.1)')
+        shutil.copy2(xexp, os.path.join(staging, 'default.xexp'))
+        shutil.copytree(tu_staging, os.path.join(staging, 'TU'))
+        os.replace(staging, game)
+        os.replace(tu_staging, tu)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(tu_staging, ignore_errors=True)
+        raise
     print(f'game folder ready: {game}')
 
     if dlcs:
@@ -91,7 +124,7 @@ def main(argv):
         root = os.path.join(HERE, 'userdata') if portable else os.path.join(documents_folder(), 'crackdown2')
         for package in dlcs:
             install_dlc.install(root, package)
-    print('Done. Run crackdown2.exe.')
+    print('Done. Run ProjectSunburst-Game.exe.')
 
 
 if __name__ == '__main__':

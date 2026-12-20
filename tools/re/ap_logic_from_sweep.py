@@ -9,23 +9,31 @@ Usage: ap_logic_from_sweep.py crackdown2/ap/catalog.json out.csv sweep1.csv [swe
 import csv
 import json
 import math
+import os
 import sys
 from collections import defaultdict
+from pathlib import Path
 
 RADIUS = 75.0
 
 
 def main(catalog_path, out_path, sweeps):
-    cat = {p["ordinal"]: p for p in json.load(open(catalog_path))["pickups"]}
+    if not sweeps:
+        raise SystemExit(__doc__)
+    with open(catalog_path, encoding="utf-8") as cf:
+        cat = {p["ordinal"]: p for p in json.load(cf)["pickups"]}
     surface, points = {}, []
     for path in sweeps:
-        for r in csv.DictReader(open(path)):
-            x, y, z = float(r["x"]), float(r["y"]), float(r["z"])
-            points.append((x, y, z))
-            if r["what"] == "pickup":
-                o = int(r["ordinal"])
-                ty = float(r["ty"])
-                surface[o] = y if ty - y < 4.0 else ty  # fell far: the orb floats over nothing
+        with open(path, encoding="utf-8", newline="") as sf:
+            for r in csv.DictReader(sf):
+                x, y, z = float(r["x"]), float(r["y"]), float(r["z"])
+                points.append((x, y, z))
+                if r["what"] == "pickup":
+                    o = int(r["ordinal"])
+                    if o not in cat:
+                        raise SystemExit(f"{path}: pickup ordinal {o} not found in catalog")
+                    ty = float(r["ty"])
+                    surface[o] = y if ty - y < 4.0 else ty  # fell far: the orb floats over nothing
     rows = []
     for o, s in sorted(surface.items()):
         p = cat[o]
@@ -33,11 +41,19 @@ def main(catalog_path, out_path, sweeps):
         near = [y for x, y, z in points if math.hypot(x - px, z - pz) <= RADIUS]
         street = min(near) if near else s
         rows.append((o, p["kind"], p["type"], p["position"][1], s, street, s - street))
-    with open(out_path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["ordinal", "kind", "type", "orb_y", "surface", "street", "climb"])
-        for r in rows:
-            w.writerow([r[0], r[1], r[2], f"{r[3]:.1f}", f"{r[4]:.1f}", f"{r[5]:.1f}", f"{r[6]:.1f}"])
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["ordinal", "kind", "type", "orb_y", "surface", "street", "climb"])
+            for r in rows:
+                w.writerow([r[0], r[1], r[2], f"{r[3]:.1f}", f"{r[4]:.1f}", f"{r[5]:.1f}", f"{r[6]:.1f}"])
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     by = defaultdict(list)
     for r in rows:
         by[(r[1], r[2])].append(r[6])
@@ -49,4 +65,6 @@ def main(catalog_path, out_path, sweeps):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 4:
+        raise SystemExit(__doc__)
     main(sys.argv[1], sys.argv[2], sys.argv[3:])

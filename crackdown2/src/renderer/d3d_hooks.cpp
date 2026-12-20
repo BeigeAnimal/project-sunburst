@@ -6,9 +6,9 @@
 
 #include <atomic>
 #include <cstdint>
-#include <rex/logging/macros.h>
+#include "cd2_log.h"
 
-#include <rex/hook.h>
+#include <rex/ppc/hook.h>
 
 #include "host_tuning.h"
 #include "renderer/d3d_device.h"
@@ -46,8 +46,9 @@ void Hook_D3DDevice_Swap(uint32_t device_addr, uint32_t front_buffer_addr,
 // ---------------------------------------------------------------------------
 
 uint32_t Hook_D3DDevice_InsertFence(uint32_t device_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  return NativeD3DDevice::Instance().InsertFence(device_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  return dev.InsertFence(device_addr);
 }
 
 void Hook_D3DDevice_BlockOnFence(uint32_t fence) {
@@ -158,60 +159,71 @@ uint32_t Hook_Direct3D_CreatePixelShader(uint32_t func_addr) {
 
 void Hook_D3DDevice_SetRenderTarget(uint32_t device_addr, uint32_t index,
                                     uint32_t surface_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetRenderTarget(device_addr, index, surface_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetRenderTarget(device_addr, index, surface_addr);
 }
 
 void Hook_D3DDevice_SetDepthStencilSurface(uint32_t device_addr, uint32_t surface_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetDepthStencilSurface(device_addr, surface_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetDepthStencilSurface(device_addr, surface_addr);
 }
 
 void Hook_D3DDevice_SetViewport(uint32_t device_addr, uint32_t viewport_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetViewport(device_addr, viewport_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetViewport(device_addr, viewport_addr);
 }
 
 void Hook_D3DDevice_SetViewportInternal(uint32_t device_addr, float x, float y, float w, float h,
                                         float min_z, float max_z) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetViewportFloat(device_addr, x, y, w, h, min_z, max_z);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetViewportFloat(device_addr, x, y, w, h, min_z, max_z);
 }
 
 void Hook_D3DDevice_SetScissorRect(uint32_t device_addr, uint32_t rect_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetScissorRect(device_addr, rect_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetScissorRect(device_addr, rect_addr);
 }
 
 void Hook_D3DDevice_SetStreamSource(uint32_t device_addr, uint32_t stream, uint32_t vb_addr,
                                     uint32_t offset_bytes, uint32_t stride) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetStreamSource(device_addr, stream, vb_addr, offset_bytes, stride);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetStreamSource(device_addr, stream, vb_addr, offset_bytes, stride);
 }
 
 void Hook_D3DDevice_SetIndices(uint32_t device_addr, uint32_t ib_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetIndices(device_addr, ib_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetIndices(device_addr, ib_addr);
 }
 
 void Hook_D3DDevice_SetTexture(uint32_t device_addr, uint32_t sampler, uint32_t tex_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetTexture(device_addr, sampler, tex_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetTexture(device_addr, sampler, tex_addr);
 }
 
 void Hook_D3DDevice_SetVertexDeclaration(uint32_t device_addr, uint32_t decl_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetVertexDeclaration(device_addr, decl_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetVertexDeclaration(device_addr, decl_addr);
 }
 
 void Hook_D3DDevice_SetVertexShader(uint32_t device_addr, uint32_t shader_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetVertexShader(device_addr, shader_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetVertexShader(device_addr, shader_addr);
 }
 
 void Hook_D3DDevice_SetPixelShader(uint32_t device_addr, uint32_t shader_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetPixelShader(device_addr, shader_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetPixelShader(device_addr, shader_addr);
 }
 
 // ---------------------------------------------------------------------------
@@ -220,38 +232,44 @@ void Hook_D3DDevice_SetPixelShader(uint32_t device_addr, uint32_t shader_addr) {
 
 void Hook_D3DDevice_SetVertexShaderConstantF(uint32_t device_addr, uint32_t start_reg,
                                              uint32_t data_addr, uint32_t count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetVertexShaderConstantF(device_addr, start_reg, data_addr, count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetVertexShaderConstantF(device_addr, start_reg, data_addr, count);
 }
 
 void Hook_D3DDevice_SetPixelShaderConstantF(uint32_t device_addr, uint32_t start_reg,
                                             uint32_t data_addr, uint32_t count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetPixelShaderConstantF(device_addr, start_reg, data_addr, count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetPixelShaderConstantF(device_addr, start_reg, data_addr, count);
 }
 
 void Hook_D3DDevice_SetVertexShaderConstantB(uint32_t device_addr, uint32_t start_reg,
                                              uint32_t data_addr, uint32_t count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetVertexShaderConstantB(device_addr, start_reg, data_addr, count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetVertexShaderConstantB(device_addr, start_reg, data_addr, count);
 }
 
 void Hook_D3DDevice_SetPixelShaderConstantB(uint32_t device_addr, uint32_t start_reg,
                                             uint32_t data_addr, uint32_t count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetPixelShaderConstantB(device_addr, start_reg, data_addr, count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetPixelShaderConstantB(device_addr, start_reg, data_addr, count);
 }
 
 void Hook_D3DDevice_SetVertexShaderConstantI(uint32_t device_addr, uint32_t start_reg,
                                              uint32_t data_addr, uint32_t count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetVertexShaderConstantI(device_addr, start_reg, data_addr, count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetVertexShaderConstantI(device_addr, start_reg, data_addr, count);
 }
 
 void Hook_D3DDevice_SetPixelShaderConstantI(uint32_t device_addr, uint32_t start_reg,
                                             uint32_t data_addr, uint32_t count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().SetPixelShaderConstantI(device_addr, start_reg, data_addr, count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.SetPixelShaderConstantI(device_addr, start_reg, data_addr, count);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,28 +284,31 @@ void Hook_D3DDevice_SetPixelShaderConstantI(uint32_t device_addr, uint32_t start
 void Hook_D3DDevice_Clear(uint32_t device_addr, uint32_t count, uint32_t rects_addr,
                           uint32_t flags, uint32_t color, float z, uint32_t /*r8_pad*/,
                           uint32_t stencil) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().Clear(device_addr, count, rects_addr, flags, color, z, stencil);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.Clear(device_addr, count, rects_addr, flags, color, z, stencil);
 }
 
 void Hook_D3DDevice_ClearF(uint32_t device_addr, uint32_t flags, uint32_t rect_addr,
                            uint32_t color_addr, float z, uint32_t /*r7_pad*/, uint32_t stencil) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().ClearF(device_addr, flags, rect_addr, color_addr, z, stencil);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.ClearF(device_addr, flags, rect_addr, color_addr, z, stencil);
 }
 
 void Hook_D3DDevice_DrawVertices(uint32_t device_addr, uint32_t prim_type,
                                  uint32_t start_vertex, uint32_t vertex_count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().DrawVertices(device_addr, prim_type, start_vertex, vertex_count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.DrawVertices(device_addr, prim_type, start_vertex, vertex_count);
 }
 
 void Hook_D3DDevice_DrawIndexedVertices(uint32_t device_addr, uint32_t prim_type,
                                         int32_t base_vertex, uint32_t start_index,
                                         uint32_t index_count) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().DrawIndexedVertices(device_addr, prim_type, base_vertex,
-                                                  start_index, index_count);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.DrawIndexedVertices(device_addr, prim_type, base_vertex, start_index, index_count);
 }
 
 uint32_t Hook_D3DDevice_BeginVertices(uint32_t device_addr, uint32_t prim_type,
@@ -312,9 +333,9 @@ void Hook_D3DDevice_EndVertices(uint32_t device_addr) {
 
 void Hook_D3DDevice_DrawVerticesUP(uint32_t device_addr, uint32_t prim_type,
                                    uint32_t vertex_count, uint32_t data_addr, uint32_t stride) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().DrawVerticesUP(device_addr, prim_type, vertex_count, data_addr,
-                                             stride);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.DrawVerticesUP(device_addr, prim_type, vertex_count, data_addr, stride);
 }
 
 void Hook_D3DDevice_DrawIndexedVerticesUP(uint32_t device_addr, uint32_t prim_type,
@@ -322,10 +343,10 @@ void Hook_D3DDevice_DrawIndexedVerticesUP(uint32_t device_addr, uint32_t prim_ty
                                           uint32_t index_count, uint32_t index_data_addr,
                                           uint32_t index_format, uint32_t vertex_data_addr,
                                           uint32_t stride) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().DrawIndexedVerticesUP(device_addr, prim_type, min_vertex,
-                                                    num_vertices, index_count, index_data_addr,
-                                                    index_format, vertex_data_addr, stride);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.DrawIndexedVerticesUP(device_addr, prim_type, min_vertex, num_vertices, index_count,
+                            index_data_addr, index_format, vertex_data_addr, stride);
 }
 
 void Hook_D3DDevice_Resolve(uint32_t device_addr, uint32_t flags, uint32_t src_rect_addr,
@@ -333,10 +354,10 @@ void Hook_D3DDevice_Resolve(uint32_t device_addr, uint32_t flags, uint32_t src_r
                             uint32_t dest_level, uint32_t dest_slice,
                             uint32_t clear_color_addr, float clear_z, uint32_t /*stack0_pad*/,
                             uint32_t clear_stencil, uint32_t params_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().Resolve(device_addr, flags, src_rect_addr, dest_tex_addr,
-                                      dest_point_addr, dest_level, dest_slice, clear_color_addr,
-                                      clear_z, clear_stencil, params_addr);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.Resolve(device_addr, flags, src_rect_addr, dest_tex_addr, dest_point_addr, dest_level,
+              dest_slice, clear_color_addr, clear_z, clear_stencil, params_addr);
 }
 
 uint32_t Hook_D3DDevice_CreateQuery(uint32_t device_addr, uint32_t type) {
@@ -348,8 +369,9 @@ uint32_t Hook_D3DQuery_Release(uint32_t query_addr) {
 }
 
 void Hook_D3DQuery_Issue(uint32_t query_addr, uint32_t flags) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().QueryIssue(query_addr, flags);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.QueryIssue(query_addr, flags);
 }
 
 uint32_t Hook_D3DQuery_GetData(uint32_t query_addr, uint32_t data_addr) {
@@ -360,37 +382,44 @@ uint32_t Hook_D3DQuery_GetData(uint32_t query_addr, uint32_t data_addr) {
 void Hook_D3DDevice_BeginTiling(uint32_t device_addr, uint32_t flags, uint32_t count,
                                 uint32_t tile_rects_addr, uint32_t clear_color_addr,
                                 float clear_z, uint32_t /*r8_pad*/, uint32_t clear_stencil) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().BeginTiling(device_addr, flags, count, tile_rects_addr,
-                                          clear_color_addr, clear_z, clear_stencil);
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.BeginTiling(device_addr, flags, count, tile_rects_addr, clear_color_addr, clear_z,
+                  clear_stencil);
 }
 
 void Hook_D3DDevice_EndTiling(uint32_t device_addr, uint32_t resolve_flags,
                               uint32_t resolve_rects_addr, uint32_t dest_tex_addr,
                               uint32_t clear_color_addr, float clear_z, uint32_t /*r8_pad*/,
                               uint32_t clear_stencil, uint32_t params_addr) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
-  NativeD3DDevice::Instance().pred_mask_ = 0;
-  NativeD3DDevice::Instance().tiling_count_ = 0;
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
+  dev.pred_mask_ = 0;
+  dev.tiling_count_ = 0;
   if (dest_tex_addr) {
-    NativeD3DDevice::Instance().Resolve(device_addr, resolve_flags, resolve_rects_addr,
-                                        dest_tex_addr, 0, 0, 0, clear_color_addr, clear_z,
-                                        clear_stencil, params_addr);
+    dev.Resolve(device_addr, resolve_flags, resolve_rects_addr, dest_tex_addr, 0, 0, 0,
+                clear_color_addr, clear_z, clear_stencil, params_addr);
   }
 }
 
 void Hook_D3DDevice_SetPredication(uint32_t /*device_addr*/, uint32_t mask) {
-  NativeD3DDevice::Instance().FlushPendingBeginVertices();
+  auto& dev = NativeD3DDevice::Instance();
+  dev.FlushPendingBeginVertices();
   // Predicated tiling is unnecessary on native D3D12 (we render the whole frame in one pass).
   // DIAG: log the first calls and every distinct mask so we can see how the game tiles.
   static std::atomic<uint32_t> s_calls{0};
   static std::atomic<uint32_t> s_seen{0};
-  NativeD3DDevice::Instance().pred_mask_ = mask;
-  const uint32_t n = s_calls.fetch_add(1);
+  dev.pred_mask_ = mask;
   const uint32_t bit = 1u << (mask & 31u);
-  const bool is_new = (s_seen.fetch_or(bit) & bit) == 0;
-  if (is_new || n < 40) {
-    REXLOG_INFO("SetPredication#{}: mask=0x{:X}{}", n, mask, is_new ? " (new)" : "");
+  const bool need_seen = (s_seen.load(std::memory_order_relaxed) & bit) == 0;
+  const uint32_t cur_calls = s_calls.load(std::memory_order_relaxed);
+  if (need_seen || cur_calls < 40) {
+    const uint32_t n = (cur_calls < 40) ? s_calls.fetch_add(1, std::memory_order_relaxed)
+                                        : cur_calls;
+    const bool is_new = need_seen && ((s_seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0);
+    if (is_new || n < 40) {
+      REXLOG_INFO("SetPredication#{}: mask=0x{:X}{}", n, mask, is_new ? " (new)" : "");
+    }
   }
 }
 
@@ -407,9 +436,9 @@ uint32_t Hook_CDevice_FlushRingBuffer(uint32_t device_addr) {
   const uint32_t ring = dev.dummy_ring_addr();
   if (device_addr && base && ring) {
     WriteBE32(base, device_addr + CDeviceOffset::kRingPtr, ring);
-    WriteBE32(base, device_addr + 52u, ring + 60 * 1024);
+    WriteBE32(base, device_addr + CDeviceOffset::kRingWriteLimit, ring + 60 * 1024);
     WriteBE32(base, device_addr + CDeviceOffset::kRingLimit, ring + 60 * 1024);
-    WriteBE32(base, device_addr + 13580u, ring);
+    WriteBE32(base, device_addr + CDeviceOffset::kRingAltPtr, ring);
   }
   return ring;
 }

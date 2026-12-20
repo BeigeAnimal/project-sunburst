@@ -20,15 +20,14 @@
 #include <utility>
 #include <vector>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging/macros.h>
-#include <rex/memory/utils.h>
+#include "cd2_log.h"
+#include <rex/kernel/heap.h>
+#include <rex/kernel/object/event_object.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/memory/endian.h>
 #include <rex/ppc/context.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xevent.h>
-#include <rex/ui/keybinds.h>
-#include <rex/ui/ui_event.h>
+#include <rex/ppc/hook.h>
 #include <rexglue_guide/guide.h>
 
 extern "C" {
@@ -51,21 +50,42 @@ constexpr uint32_t kStatusPending = 0x00000103;  // STATUS_PENDING in WSAOVERLAP
 thread_local uint32_t t_wsa_override_error = 0;
 
 inline uint8_t* GuestAt(uint32_t addr) {
-  auto* mem = REX_KERNEL_MEMORY();
-  return (addr && mem) ? mem->TranslateVirtual(addr) : nullptr;
+  auto* rt = REX_RUNTIME();
+  return (addr && rt) ? rt->GetMembase().TranslateVirtual(addr) : nullptr;
 }
 
 inline uint32_t Load32(const uint8_t* p) { return rex::memory::load_and_swap<uint32_t>(p); }
 inline uint16_t Load16(const uint8_t* p) { return rex::memory::load_and_swap<uint16_t>(p); }
 inline void Store32(uint8_t* p, uint32_t v) { rex::memory::store_and_swap<uint32_t>(p, v); }
 inline void Store64(uint8_t* p, uint64_t v) { rex::memory::store_and_swap<uint64_t>(p, v); }
+inline uint32_t Load32Acquire(const uint8_t* p) {
+  uint32_t be = 0;
+  if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+    be = std::atomic_ref<const uint32_t>(*reinterpret_cast<const uint32_t*>(p))
+             .load(std::memory_order_acquire);
+  } else {
+    std::memcpy(&be, p, 4);
+    std::atomic_thread_fence(std::memory_order_acquire);
+  }
+  return rex::memory::load_and_swap<uint32_t>(&be);
+}
+inline void Store32Release(uint8_t* p, uint32_t v) {
+  uint32_t be = 0;
+  rex::memory::store_and_swap<uint32_t>(&be, v);
+  if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(p)).store(be, std::memory_order_release);
+  } else {
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memcpy(p, &be, 4);
+  }
+}
 
 void SignalWsaEvent(uint32_t handle, bool set) {
   if (!handle) return;
-  auto* objs = REX_KERNEL_OBJECTS();
-  if (!objs) return;
-  if (auto ev = objs->LookupObject<rex::system::XEvent>(handle)) {
-    if (set) ev->Set(0, false);
+  auto* rt = REX_RUNTIME();
+  if (!rt) return;
+  if (auto ev = rt->GetObjectTable().Get<rex::kernel::IGuestEvent>(handle)) {
+    if (set) ev->Set();
     else ev->Reset();
   }
 }
@@ -77,21 +97,34 @@ void CompleteWsaOverlapped(uint32_t ov_addr, uint32_t status, uint32_t bytes) {
   Store32(ov + 4, bytes);
   Store32(ov + 0xC, 0);
   const uint32_t ev = Load32(ov + 0x10);
-  std::atomic_thread_fence(std::memory_order_release);
-  Store32(ov + 0, status);
+  Store32Release(ov + 0, status);
   SignalWsaEvent(ev, true);
+}
+
+void SetWsaOverlappedPending(uint32_t ov_addr) {
+  if (uint8_t* ov_mem = GuestAt(ov_addr)) {
+    Store32Release(ov_mem + 0, kStatusPending);
+    Store32(ov_mem + 4, 0);
+    Store32(ov_mem + 0xC, 0);
+    SignalWsaEvent(Load32(ov_mem + 0x10), false);
+  }
 }
 
 void OpenGuideFromTitle() {
   if (rexglue_guide::IsOpen()) return;
-  const std::string bind_name = rex::cvar::Query<std::string>("bind_guide");
-  const auto vk = rex::ui::ParseVirtualKey(bind_name.empty() ? "F10" : bind_name);
-  if (vk == rex::ui::VirtualKey::kNone) return;
-  rex::ui::KeyEvent ev(nullptr, vk, 1, false, false, false, false, false);
-  rex::ui::ProcessKeyEvent(ev);
+  static std::atomic<uint64_t> s_guide_press_gen{0};
+  const uint64_t gen = s_guide_press_gen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+  rexglue_guide::SetKeyboardPad(0, 0x0400, 0.0f, 0.0f);
+  std::thread([gen] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (s_guide_press_gen.load(std::memory_order_acquire) == gen) {
+      rexglue_guide::ClearKeyboardPad();
+    }
+  }).detach();
 }
 
 struct PendingRecv {
+  uint64_t id = 0;
   uint32_t sock = 0;
   uint32_t ov = 0;
   uint32_t from_ptr = 0;
@@ -102,25 +135,36 @@ struct PendingRecv {
 std::mutex g_pending_mutex;
 std::condition_variable g_pending_cv;
 std::deque<PendingRecv> g_pending;
+uint64_t g_next_pending_id = 1;
 bool g_poll_started = false;
 
 // Calls unmodified RexLiveless's NetDll_recvfrom into guest memory.
 // Returns bytes received (>= 0), or -1 with *out_err set.
 int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
-  auto* mem = REX_KERNEL_MEMORY();
-  if (!mem) {
+  auto* rt = REX_RUNTIME();
+  if (!rt) {
     *out_err = kWsaEInval;
     return -1;
   }
-  uint8_t* base = mem->virtual_membase();
+  uint8_t* base = rt->GetMembase().GetBase();
   uint32_t total = 0;
-  for (const auto& b : op.buffers) total += b.second;
+  for (const auto& b : op.buffers) {
+    if (b.second > UINT32_MAX - total) {
+      *out_err = kWsaEInval;
+      return -1;
+    }
+    total += b.second;
+  }
   uint32_t recv_buf = 0;
   uint32_t heap_buf = 0;
   if (op.buffers.size() == 1) {
     recv_buf = op.buffers[0].first;
   } else if (total > 0) {
-    heap_buf = mem->SystemHeapAlloc(total);
+    heap_buf = rt->GetGuestHeap().SystemHeapAlloc(total);
+    if (!heap_buf) {
+      *out_err = kWsaEInval;
+      return -1;
+    }
     recv_buf = heap_buf;
   }
 
@@ -145,7 +189,7 @@ int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
     // self-broadcast datagram was dropped and nothing else is queued; treat as empty.
     if (const uint8_t* from = GuestAt(op.from_ptr)) {
       if (Load16(from + 2) == 0 && Load32(from + 4) == 0) {
-        if (heap_buf) mem->SystemHeapFree(heap_buf);
+        if (heap_buf) rt->GetGuestHeap().SystemHeapFree(heap_buf);
         *out_err = kWsaEWouldBlock;
         return -1;
       }
@@ -154,6 +198,7 @@ int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
     const uint8_t* src = GuestAt(heap_buf);
     uint32_t at = 0;
     for (const auto& b : op.buffers) {
+      if (at >= uint32_t(n)) break;
       const uint32_t c = std::min(b.second, uint32_t(n) - at);
       if (c && src) {
         if (uint8_t* dst = GuestAt(b.first)) std::memcpy(dst, src + at, c);
@@ -161,12 +206,15 @@ int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
       at += c;
     }
   }
-  if (heap_buf) mem->SystemHeapFree(heap_buf);
+  if (heap_buf) rt->GetGuestHeap().SystemHeapFree(heap_buf);
   *out_err = err;
   return n;
 }
 
 void PendingRecvThread() {
+  std::vector<uint32_t> blocked_socks;
+  std::vector<uint64_t> seen_ids;
+  PendingRecv op;
   std::unique_lock lock(g_pending_mutex);
   for (;;) {
     if (g_pending.empty()) {
@@ -174,21 +222,42 @@ void PendingRecvThread() {
       continue;
     }
     bool progressed = false;
-    for (size_t i = 0; i < g_pending.size();) {
-      PendingRecv op = g_pending[i];
+    blocked_socks.clear();
+    seen_ids.clear();
+    for (;;) {
+      size_t pick = g_pending.size();
+      for (size_t i = 0; i < g_pending.size(); ++i) {
+        const auto& cand = g_pending[i];
+        if (std::find(seen_ids.begin(), seen_ids.end(), cand.id) != seen_ids.end()) continue;
+        // Preserve per-socket FIFO order: do not poll a later recv after an earlier one blocked.
+        if (std::find(blocked_socks.begin(), blocked_socks.end(), cand.sock) !=
+            blocked_socks.end()) {
+          continue;
+        }
+        pick = i;
+        break;
+      }
+      if (pick >= g_pending.size()) break;
+      op.id = g_pending[pick].id;
+      op.sock = g_pending[pick].sock;
+      op.ov = g_pending[pick].ov;
+      op.from_ptr = g_pending[pick].from_ptr;
+      op.fromlen_ptr = g_pending[pick].fromlen_ptr;
+      op.buffers = g_pending[pick].buffers;
+      seen_ids.push_back(op.id);
       lock.unlock();
       uint32_t err = 0;
       const int n = TryRecvFromLiveless(op, &err);
       lock.lock();
-      // Re-verify the entry wasn't cancelled by closesocket while unlocked.
+      // Re-verify the exact request generation wasn't cancelled or re-armed while unlocked.
       auto it = std::find_if(g_pending.begin(), g_pending.end(),
-                             [&](const PendingRecv& p) { return p.sock == op.sock && p.ov == op.ov; });
+                             [&](const PendingRecv& p) { return p.id == op.id; });
       if (it == g_pending.end()) {
         progressed = true;
         break;
       }
       if (n < 0 && err == kWsaEWouldBlock) {
-        ++i;
+        blocked_socks.push_back(op.sock);
         continue;
       }
       const uint32_t status = n < 0 ? (err ? err : kWsaOperationAborted) : 0;
@@ -237,8 +306,8 @@ extern "C" REX_FUNC(__imp__XamShowAchievementsUI) {
 }
 
 extern "C" REX_FUNC(__imp__XNetLogonGetTitleID) {
-  auto* ks = REX_KERNEL_STATE();
-  ctx.r3.u64 = ks ? ks->title_id() : 0;
+  auto* rt = REX_RUNTIME();
+  ctx.r3.u64 = rt ? rt->GetTitleID() : 0;
 }
 
 // XMsgStartIORequestEx(app, message, overlapped, buffer, length, extra):
@@ -265,10 +334,12 @@ extern "C" REX_FUNC(__imp__NetDll_XNetCreateKey) {
     return;
   }
   thread_local std::random_device rd;
-  for (int i = 0; i < 8; ++i) id[i] = uint8_t(rd());
+  uint32_t words[6];
+  for (uint32_t& w : words) w = rd();
+  std::memcpy(id, words, 8);
   id[0] &= 0x0F;
   id[7] |= 0x01;
-  for (int i = 0; i < 16; ++i) key[i] = uint8_t(rd());
+  std::memcpy(key, words + 2, 16);
   ctx.r3.u64 = 0;
 }
 
@@ -335,8 +406,17 @@ REX_HOOK_RAW(sub_82B82EB8) {
   op.from_ptr = ctx.r8.u32;
   op.fromlen_ptr = ctx.r9.u32;
   const uint8_t* bufs = GuestAt(ctx.r4.u32);
-  for (uint32_t i = 0; bufs && i < ctx.r5.u32; ++i) {
-    op.buffers.push_back({Load32(bufs + i * 8 + 4), Load32(bufs + i * 8)});
+  constexpr uint32_t kMaxWsaBufs = 1024;
+  if (bufs && ctx.r5.u32 > kMaxWsaBufs) {
+    t_wsa_override_error = kWsaEInval;
+    ctx.r3.u64 = kSocketError;
+    return;
+  }
+  if (bufs && ctx.r5.u32 > 0) {
+    op.buffers.reserve(ctx.r5.u32);
+    for (uint32_t i = 0; i < ctx.r5.u32; ++i) {
+      op.buffers.push_back({Load32(bufs + i * 8 + 4), Load32(bufs + i * 8)});
+    }
   }
   const uint32_t received_ptr = ctx.r6.u32;
   const uint32_t flags_ptr = ctx.r7.u32;
@@ -345,16 +425,12 @@ REX_HOOK_RAW(sub_82B82EB8) {
     std::lock_guard lock(g_pending_mutex);
     for (auto& existing : g_pending) {
       if (existing.sock == op.sock && existing.ov == op.ov) {
+        existing.id = g_next_pending_id++;
         existing.from_ptr = op.from_ptr;
         existing.fromlen_ptr = op.fromlen_ptr;
         existing.buffers = std::move(op.buffers);
         if (uint8_t* fl = GuestAt(flags_ptr)) Store32(fl, 0);
-        if (uint8_t* ov_mem = GuestAt(ov)) {
-          Store32(ov_mem + 0, kStatusPending);
-          Store32(ov_mem + 4, 0);
-          Store32(ov_mem + 0xC, 0);
-          SignalWsaEvent(Load32(ov_mem + 0x10), false);
-        }
+        SetWsaOverlappedPending(ov);
         t_wsa_override_error = kWsaIoPending;
         ctx.r3.u64 = kSocketError;
         return;
@@ -377,12 +453,8 @@ REX_HOOK_RAW(sub_82B82EB8) {
       }
     }
     if (uint8_t* fl = GuestAt(flags_ptr)) Store32(fl, 0);
-    if (uint8_t* ov_mem = GuestAt(ov)) {
-      Store32(ov_mem + 0, kStatusPending);
-      Store32(ov_mem + 4, 0);
-      Store32(ov_mem + 0xC, 0);
-      SignalWsaEvent(Load32(ov_mem + 0x10), false);
-    }
+    SetWsaOverlappedPending(ov);
+    op.id = g_next_pending_id++;
     g_pending.push_back(std::move(op));
     EnsurePendingThreadLocked();
   }
@@ -401,18 +473,18 @@ REX_HOOK_RAW(sub_82B82E60) {
     return;
   }
   const bool wait = ctx.r6.u32 != 0;
-  while (Load32(ov) == kStatusPending) {
+  uint32_t status = Load32Acquire(ov);
+  while (status == kStatusPending) {
     if (!wait) {
       t_wsa_override_error = kWsaIoIncomplete;
       ctx.r3.u64 = 0;
       return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    status = Load32Acquire(ov);
   }
-  std::atomic_thread_fence(std::memory_order_acquire);
   if (uint8_t* bytes = GuestAt(ctx.r5.u32)) Store32(bytes, Load32(ov + 4));
   if (uint8_t* flags = GuestAt(ctx.r7.u32)) Store32(flags, Load32(ov + 0xC));
-  const uint32_t status = Load32(ov);
   if (status != 0) {
     t_wsa_override_error = status;
     ctx.r3.u64 = 0;
@@ -431,6 +503,85 @@ REX_HOOK_RAW(sub_82B82FA8) {
   __imp__sub_82B82FA8(ctx, base);
 }
 
+// sub_82955050: Crackdown 2's XDK wrapper for XamContentCreateEx(user, root_name, content_data, ...).
+// Two unpatched-SDK bugs fixed here without modifying sdk/:
+// 1. RexGlue's XamContentCreateEx captures root_name as a std::string_view into guest memory and
+//    runs the mount lambda 100 ms later on the Dispatch thread, after Crackdown 2 has reused its
+//    stack buffer! That caused both:
+//      - dlc0:/dlc1:/dlc2: mounting as "" -> "DLC needs a more recent Title Update" on the main menu
+//      - garbage non-UTF-8 stack bytes -> Dispatch thread fatal 'Invalid UTF-8' crash.
+//    Copying root_name into a persistent guest ring buffer keeps the string_view valid forever.
+// 2. Also sanitize XCONTENT_DATA.file_name[42] and root_name to valid ASCII/UTF-8.
+REX_HOOK_RAW(sub_82955050) {
+  auto IsValidUtf8 = [](const uint8_t* s, size_t max_len) -> bool {
+    size_t i = 0;
+    while (i < max_len && s[i] != 0) {
+      const uint8_t c = s[i];
+      if (c < 0x80) {
+        ++i;
+      } else if ((c & 0xE0) == 0xC0) {
+        if (i + 1 >= max_len || (s[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
+        i += 2;
+      } else if ((c & 0xF0) == 0xE0) {
+        if (i + 2 >= max_len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+        i += 3;
+      } else if ((c & 0xF8) == 0xF0) {
+        if (i + 3 >= max_len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 ||
+            (s[i + 3] & 0xC0) != 0x80 || c > 0xF4) return false;
+        i += 4;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto SanitizeAscii = [&](uint8_t* s, size_t max_len, const char* label) {
+    if (!s || IsValidUtf8(s, max_len)) return;
+    REXLOG_WARN("hooks_live: sanitizing invalid UTF-8 in XamContentCreateEx {}", label);
+    for (size_t i = 0; i < max_len && s[i] != 0; ++i) {
+      if (s[i] >= 0x80) s[i] = '_';
+    }
+  };
+
+  if (uint8_t* root = GuestAt(ctx.r4.u32)) {
+    SanitizeAscii(root, 64, "root_name");
+    // Copy root_name into a persistent guest ring buffer so RexGlue's deferred
+    // overlapped lambda (which captures root_name as std::string_view) never reads
+    // reclaimed guest stack memory.
+    static std::mutex s_root_mtx;
+    static uint32_t s_root_ring_guest = 0;
+    static uint32_t s_root_ring_idx = 0;
+    constexpr uint32_t kRootRingSlots = 64;
+    constexpr uint32_t kRootRingSlotSize = 64;
+    std::lock_guard<std::mutex> lock(s_root_mtx);
+    if (!s_root_ring_guest) {
+      if (auto* rt = REX_RUNTIME()) {
+        s_root_ring_guest = rt->GetGuestHeap().SystemHeapAlloc(kRootRingSlots * kRootRingSlotSize);
+      }
+    }
+    if (s_root_ring_guest) {
+      const uint32_t slot_guest =
+          s_root_ring_guest + (s_root_ring_idx++ % kRootRingSlots) * kRootRingSlotSize;
+      if (uint8_t* dst = GuestAt(slot_guest)) {
+        size_t len = 0;
+        while (len + 1 < kRootRingSlotSize && root[len] != 0) {
+          dst[len] = root[len];
+          ++len;
+        }
+        dst[len] = 0;
+        ctx.r4.u64 = slot_guest;
+      }
+    }
+  }
+  if (uint8_t* cdata = GuestAt(ctx.r5.u32)) {
+    // XCONTENT_DATA: +0 device_id, +4 content_type, +8 display_name[128] (256B), +264 file_name[42]
+    SanitizeAscii(cdata + 264, 42, "file_name");
+    cdata[306] = 0;
+    cdata[307] = 0;
+  }
+  __imp__sub_82955050(ctx, base);
+}
+
 // sub_82B82D90: Crackdown 2's XDK closesocket(s)
 REX_HOOK_RAW(sub_82B82D90) {
   t_wsa_override_error = 0;
@@ -447,4 +598,98 @@ REX_HOOK_RAW(sub_82B82D90) {
     }
   }
   __imp__sub_82B82D90(ctx, base);
+}
+
+namespace {
+bool IsBenignDrivelessProbeSlice(const char* p, size_t len) {
+  if (!p || len < 3) return false;
+  // Crackdown 2's Scaleform/Bink asset loader probes loose dev folders ("HUD\", "UI\", "dUI\",
+  // "Video\") without a drive prefix (no ':') before falling back to game:\UI\*.pack.
+  // Short-circuiting these guaranteed-to-fail probes eliminates [error] [fs] ResolvePath spam.
+  auto starts_icase = [&](const char* prefix) {
+    size_t i = 0;
+    while (prefix[i]) {
+      if (i >= len) return false;
+      char ca = (p[i] >= 'A' && p[i] <= 'Z') ? static_cast<char>(p[i] + 32) : p[i];
+      char cb = (prefix[i] >= 'A' && prefix[i] <= 'Z') ? static_cast<char>(prefix[i] + 32) : prefix[i];
+      if (ca == '/') ca = '\\';
+      if (ca != cb) return false;
+      ++i;
+    }
+    return true;
+  };
+  return starts_icase("hud\\") || starts_icase("ui\\") || starts_icase("dui\\") ||
+         starts_icase("video\\");
+}
+
+bool IsBenignDrivelessProbe(uint32_t path_addr) {
+  const char* p = reinterpret_cast<const char*>(GuestAt(path_addr));
+  if (!p) return false;
+  size_t len = 0;
+  while (len < 16 && p[len] != 0) ++len;
+  return IsBenignDrivelessProbeSlice(p, len);
+}
+}  // namespace
+
+// sub_82959B90: XDK FindFirstFileA directory-open helper (r3 = POBJECT_ATTRIBUTES).
+// Strips "HUD\foo.swf" -> "HUD\" and calls NtOpenFile; short-circuit benign driveless probes.
+REX_HOOK_RAW(sub_82959B90) {
+  if (const uint8_t* oa = GuestAt(ctx.r3.u32)) {
+    const uint32_t root_dir = Load32(oa + 0);
+    const uint32_t name_ptr = Load32(oa + 4);
+    if ((root_dir == 0u || root_dir == 0xFFFFFFFDu) && name_ptr) {
+      if (const uint8_t* ansi = GuestAt(name_ptr)) {
+        const uint16_t len = Load16(ansi + 0);
+        const uint32_t buf = Load32(ansi + 4);
+        if (len >= 3 && buf) {
+          if (const char* s = reinterpret_cast<const char*>(GuestAt(buf))) {
+            if (IsBenignDrivelessProbeSlice(s, len)) {
+              ctx.r3.u64 = 0xFFFFFFFFC000000Full;  // STATUS_NO_SUCH_FILE
+              return;
+            }
+          }
+        }
+      }
+    }
+  }
+  __imp__sub_82959B90(ctx, base);
+}
+
+// sub_82F388F0: XDK directory probe (NtOpenFile with FILE_DIRECTORY_FILE).
+REX_HOOK_RAW(sub_82F388F0) {
+  if (IsBenignDrivelessProbe(ctx.r3.u32)) {
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = 3u;  // ERROR_PATH_NOT_FOUND
+    sub_82959EA0(ctx, base);
+    ctx.lr = saved_lr;
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  __imp__sub_82F388F0(ctx, base);
+}
+
+// sub_829560E8: XDK CreateDirectoryA / directory existence probe.
+REX_HOOK_RAW(sub_829560E8) {
+  if (IsBenignDrivelessProbe(ctx.r3.u32)) {
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = 0xC000000Fu;  // STATUS_NO_SUCH_FILE
+    sub_829589D8(ctx, base);
+    ctx.lr = saved_lr;
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  __imp__sub_829560E8(ctx, base);
+}
+
+// sub_82F392F0: XDK GetFileAttributesExA / file existence probe.
+REX_HOOK_RAW(sub_82F392F0) {
+  if (IsBenignDrivelessProbe(ctx.r3.u32)) {
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = 0xC000000Fu;  // STATUS_NO_SUCH_FILE
+    sub_82959EA8(ctx, base);
+    ctx.lr = saved_lr;
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  __imp__sub_82F392F0(ctx, base);
 }

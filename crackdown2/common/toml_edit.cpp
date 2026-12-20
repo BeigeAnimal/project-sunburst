@@ -8,6 +8,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -89,24 +90,28 @@ void ConfigTemp::replace(const fs::path& target, const std::string& text) {
 toml::table read_config(const fs::path& path) {
   if (!fs::exists(path)) return {};
   std::ifstream in(path, std::ios::binary); if (!in) throw std::runtime_error("Cannot read settings");
-  std::stringstream s; s << in.rdbuf(); if (in.bad() || s.bad()) throw std::runtime_error("Cannot read settings"); return toml::parse(s.str());
+  std::ostringstream s; s << in.rdbuf(); if (in.bad() || s.bad()) throw std::runtime_error("Cannot read settings"); return toml::parse(std::move(s).str());
 }
-const toml::node* setting(const toml::table& t, const std::string& key) {
+const toml::node* setting_sv(const toml::table& t, std::string_view key) {
   if (auto node=t.get(key)) return node;
   for (const auto& [k,v] : t) if (v.is_table()) {
-    std::string prefix=std::string(k.str())+"_";
-    if (key.starts_with(prefix)) if (auto n=setting(*v.as_table(),key.substr(prefix.size()))) return n;
+    const auto ksv=k.str();
+    if (key.size()>ksv.size() && key.starts_with(ksv) && key[ksv.size()]=='_')
+      if (auto n=setting_sv(*v.as_table(),key.substr(ksv.size()+1))) return n;
   }
   return nullptr;
 }
+const toml::node* setting(const toml::table& t, const std::string& key) {
+  return setting_sv(t, key);
+}
 std::string toml_string(const std::string& text) {
   toml::table t; t.insert("v",text); std::ostringstream out; out << toml::toml_formatter(t);
-  auto s=out.str(); return s.substr(s.find('=')+2);
+  auto s=std::move(out).str(); return s.substr(s.find('=')+2);
 }
 void update_config(const fs::path& path, const Changes& changes) {
   if (changes.empty()) return;
   std::string text;
-  if (fs::exists(path)) { std::ifstream in(path, std::ios::binary); if (!in) throw std::runtime_error("Cannot read settings"); std::stringstream s; s<<in.rdbuf(); if (in.bad() || s.bad()) throw std::runtime_error("Cannot read settings"); text=s.str(); }
+  if (fs::exists(path)) { std::ifstream in(path, std::ios::binary); if (!in) throw std::runtime_error("Cannot read settings"); std::ostringstream s; s<<in.rdbuf(); if (in.bad() || s.bad()) throw std::runtime_error("Cannot read settings"); text=std::move(s).str(); }
   auto table=toml::parse(text);
   auto offset=[&](toml::source_position p) {
     size_t i=0; for (unsigned line=1; line<p.line; ++line) { i=text.find('\n',i); if(i==text.npos) throw std::runtime_error("Invalid TOML source position"); ++i; }
@@ -114,7 +119,9 @@ void update_config(const fs::path& path, const Changes& changes) {
     for (unsigned col=1; col<p.column; ++col) {
       if (i>=text.size()) throw std::runtime_error("Invalid TOML source column");
       unsigned char c=static_cast<unsigned char>(text[i]);
-      i += c<0x80?1:c<0xE0?2:c<0xF0?3:4;
+      const size_t step = c<0x80?1:(c<0xC0?1:(c<0xE0?2:(c<0xF0?3:4)));
+      if (step > text.size() - i) throw std::runtime_error("Invalid TOML source column");
+      i += step;
     }
     return i;
   };
@@ -128,6 +135,7 @@ void update_config(const fs::path& path, const Changes& changes) {
       if(!found.insert(name).second) throw std::runtime_error("Ambiguous TOML setting: " + name);
       auto src=value.source();
       size_t begin=offset(it->second ? src.begin : key.source().begin), end=offset(src.end);
+      if(begin>end || end>text.size()) throw std::runtime_error("Invalid TOML source span");
       if(!it->second) {
         // A removed setting that had its line to itself takes the line with it
         // (an inline comment keeps the line).

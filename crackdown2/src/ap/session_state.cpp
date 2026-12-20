@@ -19,7 +19,14 @@ template <class T> T Value(const toml::table& t, const char* key) {
 }
 void ValidateItem(const NetworkItem& item, const Contract& contract) {
   bool supported = contract.filler_item != 0 && item.item == contract.filler_item;
-  for (const auto& [index, skill] : contract.skills) supported |= item.item == skill.item;
+  if (!supported) {
+    for (const auto& [index, skill] : contract.skills) {
+      if (item.item == skill.item) {
+        supported = true;
+        break;
+      }
+    }
+  }
   Require(supported && Id(item.location) && item.player >= 0 && item.flags >= 0 && item.flags <= 7,
           "Unsupported AP item");
 }
@@ -65,10 +72,13 @@ Contract ParseContract(const toml::table& t) {
   return c;
 }
 std::string ReadFile(const std::filesystem::path& path) {
-  Require(std::filesystem::file_size(path) <= kMaxBytes, "AP sidecar is too large");
+  const auto size = std::filesystem::file_size(path);
+  Require(size <= kMaxBytes, "AP sidecar is too large");
   std::ifstream in(path, std::ios::binary);
   Require(bool(in), "Cannot read AP sidecar");
-  std::string text{std::istreambuf_iterator<char>(in), {}};
+  std::string text;
+  text.reserve(static_cast<size_t>(size));
+  text.assign(std::istreambuf_iterator<char>(in), {});
   Require(!in.bad(), "Cannot read AP sidecar");
   return text;
 }
@@ -227,7 +237,7 @@ std::string SessionState::Encode(const State& s) const {
   t.insert("inventory", std::move(items));
   std::ostringstream out;
   out << toml::toml_formatter{t};
-  return out.str();
+  return std::move(out).str();
 }
 SessionState::State SessionState::Decode(const std::string& text) const {
   auto t = toml::parse(text);
@@ -239,7 +249,7 @@ SessionState::State SessionState::Decode(const std::string& text) const {
   Require(saves && saves->size() <= kMaxSaves, "Invalid persisted native save list");
   for (const auto& node : *saves) {
     auto hash = node.value<std::string>();
-    Require(hash && Sha256(*hash) && s.saves.insert(*hash).second, "Invalid persisted native save");
+    Require(hash && Sha256(*hash) && s.saves.insert(std::move(*hash)).second, "Invalid persisted native save");
   }
   s.inventory_known = Value<bool>(t, "inventory_known");
   s.observed = ReadIds(t, "observed");
@@ -248,6 +258,7 @@ SessionState::State SessionState::Decode(const std::string& text) const {
     for (auto id : *ids) Require(contract_.locations.contains(id), "Invalid persisted AP location");
   auto items = t["inventory"].as_array();
   Require(items && items->size() <= kMaxItems, "Invalid persisted AP inventory");
+  s.inventory.reserve(items->size());
   for (const auto& node : *items) {
     auto item = node.as_table();
     Require(item != nullptr, "Invalid persisted AP item");

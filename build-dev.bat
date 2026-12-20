@@ -1,5 +1,5 @@
 @echo off
-rem Like build-cd2.bat, but into out\build\dev so a running crackdown2.exe in the release folder is never touched.
+rem Like build-cd2.bat, but into out\build\dev so a running ProjectSunburst-Game.exe in the release folder is never touched.
 setlocal
 cd /d "%~dp0crackdown2"
 for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"

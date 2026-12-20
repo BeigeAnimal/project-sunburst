@@ -7,6 +7,8 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
+#include <rex/memory/mapped_ptr.h>
+
 namespace crackdown2::renderer {
 
 inline uint16_t BSwap16(uint16_t v) { return static_cast<uint16_t>((v >> 8) | (v << 8)); }
@@ -22,9 +24,10 @@ inline float BSwapFloat(uint32_t raw_be) {
 }
 
 inline uint32_t GuestVirtOffset(uint32_t guest_addr) {
-  // Matches rex::memory::detail::PhysicalHostOffset on Windows (64KB granularity):
-  // 0xE0000000..0xFFFFFFFF heap has a +0x1000 host address offset.
-  return (guest_addr >= 0xE0000000u) ? 0x1000u : 0u;
+  // Delegate to SDK's PhysicalHostOffset: in SDK v0.14.0 Windows maps the 0xE0000000
+  // +0x1000 offset directly via placeholders (REX_PHYSICAL_OFFSET_IN_CODE=0), whereas
+  // >4KB page hosts (e.g. macOS arm64) apply +0x1000 in code.
+  return rex::memory::detail::PhysicalHostOffset(guest_addr);
 }
 
 inline const uint8_t* GuestVirtPtr(const uint8_t* guest_base, uint32_t guest_addr) {
@@ -206,22 +209,71 @@ constexpr uint32_t D3DRESOLVE_CLEARDEPTHSTENCIL = 0x00000200u;
 namespace CDeviceOffset {
 constexpr uint32_t kSize = 24448;
 constexpr uint32_t kRingPtr = 48;
+constexpr uint32_t kRingWriteLimit = 52;
 constexpr uint32_t kRingLimit = 56;
 constexpr uint32_t kRefCount = 60;
-constexpr uint32_t kVsConstants = 120 * 16;   // 256 float4s
-constexpr uint32_t kPsConstants = 376 * 16;   // 224 float4s
-constexpr uint32_t kRbColorControl = 10552;
+constexpr uint32_t kRenderStateSetters = 64;      // 101 entries
+constexpr uint32_t kSamplerStateSetters = 468;    // 20 entries
+constexpr uint32_t kRenderStateGetters = 548;     // 101 entries
+constexpr uint32_t kSamplerStateGetters = 952;    // 20 entries
+constexpr uint32_t kFetchConstants = 1152;        // 20 slots x 24 bytes
+constexpr uint32_t kVsConstants = 120 * 16;       // 256 float4s
+constexpr uint32_t kPsConstants = 376 * 16;       // 224 float4s
+constexpr uint32_t kVsBoolConstants = 10112;      // 4 uint32s (bools 0..127)
+constexpr uint32_t kPsBoolConstants = 10128;      // 4 uint32s (bools 128..255)
+constexpr uint32_t kRbColorMask = 10460;
+constexpr uint32_t kRbBlendRed = 10464;
+constexpr uint32_t kRbBlendGreen = 10468;
+constexpr uint32_t kRbBlendBlue = 10472;
+constexpr uint32_t kRbBlendAlpha = 10476;
+constexpr uint32_t kRbStencilRefMaskBf = 10492;
+constexpr uint32_t kRbStencilRefMask = 10496;
+constexpr uint32_t kRbAlphaRef = 10500;
+constexpr uint32_t kRbDepthControl = 10548;
+constexpr uint32_t kRbColorControl = 10552;       // legacy alias for kRbBlendControl0
+constexpr uint32_t kRbBlendControl0 = 10552;
+constexpr uint32_t kRbColorControlReg = 10556;    // actual RB_COLORCONTROL (alpha test)
+constexpr uint32_t kPaSuScModeCntl = 10568;
+constexpr uint32_t kPaClVteCntl = 10572;          // bit 0 = viewport transform enable
+constexpr uint32_t kRbBlendControl1 = 10584;
+constexpr uint32_t kRbBlendControl2 = 10588;
+constexpr uint32_t kRbBlendControl3 = 10592;
+constexpr uint32_t kPaSuPolyOffsetFrontScale = 10696;
+constexpr uint32_t kPaSuPolyOffsetFrontOffset = 10700;
+constexpr uint32_t kPaSuPolyOffsetFrontClamp = 10712;
+constexpr uint32_t kCompletedFencePtr = 10896;
 constexpr uint32_t kPendingFence = 10908;
 constexpr uint32_t kVertexDecl = 11992;
 constexpr uint32_t kBlendControl = 12024;
 constexpr uint32_t kAlphaBlendEnable = 12028;
+constexpr uint32_t kScissorTestEnable = 12032;
+constexpr uint32_t kColorWriteEnable0 = 12036;
+constexpr uint32_t kColorWriteEnable1 = 12040;
+constexpr uint32_t kColorWriteEnable2 = 12044;
+constexpr uint32_t kColorWriteEnable3 = 12048;
 constexpr uint32_t kIndexBuffer = 12612;
 constexpr uint32_t kRenderTarget0 = 12616;
 constexpr uint32_t kDepthStencil = 12632;
 constexpr uint32_t kStreamSource0 = 12636;
 constexpr uint32_t kTexture0 = 12720;
+constexpr uint32_t kViewportX = 12824;
+constexpr uint32_t kViewportY = 12828;
+constexpr uint32_t kViewportWidth = 12832;
+constexpr uint32_t kViewportHeight = 12836;
+constexpr uint32_t kViewportMinZ = 12840;
+constexpr uint32_t kViewportMaxZ = 12844;
+constexpr uint32_t kScissorLeft = 12852;
+constexpr uint32_t kScissorTop = 12856;
+constexpr uint32_t kScissorRight = 12860;
+constexpr uint32_t kScissorBottom = 12864;
 constexpr uint32_t kPixelShader = 12868;
 constexpr uint32_t kVertexShader = 12872;
+constexpr uint32_t kTileCount = 12924;
+constexpr uint32_t kTileUnionWidth = 13356;
+constexpr uint32_t kTileUnionHeight = 13360;
+constexpr uint32_t kRingAltPtr = 13580;
+constexpr uint32_t kRingAltLimit = 13584;
+constexpr uint32_t kRingAltBase = 13652;
 }  // namespace CDeviceOffset
 
 struct VertexElementDesc {
@@ -401,6 +453,11 @@ inline bool XenosDeclTypeNeedsIntToFloatExpand(uint32_t decl_type, uint8_t usage
     const uint32_t w_swz = (decl_type >> 19) & 7u;
     if (is_signed || is_int || w_swz == 5u || w_swz == 4u) return true;
   }
+  // Xbox 360 HEND3N/UHEND3N (10_11_11, Z10_Y11_X11) and DHEN3N/UDHEN3N (11_11_10, Z11_Y11_X10)
+  // are fixed-point normalized integer formats, NOT IEEE R11G11B10_FLOAT — expand to float4 on CPU.
+  if (fmt == GPUTEXTUREFORMAT_10_11_11 || fmt == GPUTEXTUREFORMAT_11_11_10) {
+    return true;
+  }
   if (!is_int) return false;
   return fmt == GPUTEXTUREFORMAT_16_16 || fmt == GPUTEXTUREFORMAT_16_16_16_16 ||
          fmt == GPUTEXTUREFORMAT_8_8_8_8;
@@ -480,7 +537,7 @@ inline DXGI_FORMAT XenosDeclTypeToDXGI(uint32_t decl_type, uint8_t usage = 0) {
     }
     case GPUTEXTUREFORMAT_10_11_11:
     case GPUTEXTUREFORMAT_11_11_10:
-      return DXGI_FORMAT_R11G11B10_FLOAT;
+      return DXGI_FORMAT_R32G32B32A32_FLOAT;
     default:
       return DXGI_FORMAT_R32G32B32A32_FLOAT;
   }

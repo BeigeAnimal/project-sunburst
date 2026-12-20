@@ -1,25 +1,26 @@
 // crackdown2 - host-side defaults the SDK leaves off
 #pragma once
 
-#include <rex/ui/overlay/debug_overlay.h>
+#include <cstdint>
 
-namespace rex { class Runtime; struct PathConfig; }
+namespace rex {
+class SettingsRegistry;
+namespace kernel {
+class TitleRuntime;
+}
+}  // namespace rex
 
 namespace crackdown2 {
-// Sets SDK flags the game wants unless the user set them (command line, config, environment).
-// Call from OnPreLaunchModule: GPU plugin flags only exist once the plugin has loaded.
-void ApplyGameDefaults();
-// gpu_plugin=xenos unless set; portable mode and game folder discovery (host_tuning.cpp).
-void ApplyGpuPluginDefault();
-void ApplyStartupDefaults(rex::PathConfig& paths);
-// --input_all_pads_user0: every controller drives user 0, the only signed-in user.
-void ApplyInputDefaults(rex::Runtime* runtime);
-// --dump_image: writes the loaded guest image to a file.
-void DumpGuestImage(rex::Runtime* runtime);
-// Guest frame rate for the F3 overlay, and --frame_log flushing (hooks_frametime.cpp).
-rex::ui::FrameStats GuestFrameStats();
+// Sets SDK defaults (portable mode, game/update folder discovery, shared_pads, vsync) at kTitle layer.
+void ApplyStartupDefaults(rex::SettingsRegistry& settings);
+// --crackdown2.dump_image: writes the loaded guest image to a file.
+void DumpGuestImage(rex::kernel::TitleRuntime& runtime);
+// --crackdown2.frame_log flushing (hooks_frametime.cpp).
 void FlushFrameLog();
 void OnGuestFramePresent(uint8_t* base);
-// --sim_game_clock: measures this frame (hooks_framerate.cpp); called from the per-frame hook.
+// Live FPS / refresh-rate cap override (0 = defer to --crackdown2.fps_cap).
+void SetLiveFpsCap(int32_t fps);
+int32_t GetLiveFpsCap();
+// --crackdown2.sim_game_clock: measures this frame (hooks_framerate.cpp); called from the per-frame hook.
 void UpdateSimClock();
 }  // namespace crackdown2

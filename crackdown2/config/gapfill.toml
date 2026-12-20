@@ -828,7 +828,6 @@
 0x82F1AFB0 = {}  # gap 8 bytes
 0x82F1B190 = {}  # gap 8 bytes
 0x82F1C8B8 = {}  # gap 8 bytes
-0x82F22400 = {}  # gap 1424 bytes
 0x82F28CC8 = {}  # gap 8 bytes
 0x82F2F308 = {}  # gap 8 bytes
 0x82F2F5D0 = {}  # gap 32 bytes
@@ -1073,7 +1072,6 @@
 0x82EEEB40 = {}  # gap 32 bytes
 0x82EFBC20 = {}  # gap 32 bytes
 0x82EFD550 = {}  # gap 32 bytes
-0x82F22470 = {}  # gap 1312 bytes
 0x821FBFC0 = {}  # gap 32 bytes
 0x8221A890 = {}  # gap 48 bytes
 0x82234EE4 = {}  # gap 12 bytes
@@ -1212,7 +1210,6 @@
 0x82EEEB48 = {}  # gap 24 bytes
 0x82EFBC28 = {}  # gap 24 bytes
 0x82EFD558 = {}  # gap 24 bytes
-0x82F224F4 = {}  # gap 1180 bytes
 0x8221A8A4 = {}  # gap 28 bytes
 0x82260820 = {}  # gap 20 bytes
 0x82260884 = {}  # gap 20 bytes
@@ -1309,7 +1306,6 @@
 0x82EEEB50 = {}  # gap 16 bytes
 0x82EFBC30 = {}  # gap 16 bytes
 0x82EFD560 = {}  # gap 16 bytes
-0x82F226F8 = {}  # gap 664 bytes
 0x8221A874 = {}  # gap 28 bytes
 0x82260810 = {}  # gap 16 bytes
 0x822C2744 = {}  # gap 36 bytes
@@ -1384,7 +1380,6 @@
 0x82EEEB58 = {}  # gap 8 bytes
 0x82EFBC38 = {}  # gap 8 bytes
 0x82EFD568 = {}  # gap 8 bytes
-0x82F2278C = {}  # gap 516 bytes
 0x8221A888 = {}  # gap 8 bytes
 0x822C2720 = {}  # gap 36 bytes
 0x822C2750 = {}  # gap 24 bytes

@@ -17,11 +17,25 @@
 #include <windows.h>
 #include <wrl/client.h>
 
-namespace rex::ui {
-class ImGuiDrawer;
+namespace rex {
+class IOverlayRenderer;
+namespace gpu {
+class IGraphicsSystem;
 }
+namespace ui {
+class IUISystem;
+}
+}  // namespace rex
 
 namespace crackdown2::renderer {
+
+class D3D12ImmediateDrawer;
+
+enum class DisplayMode : uint32_t {
+  kFullscreen = 0,
+  kBorderless = 1,
+  kWindowed = 2,
+};
 
 using Microsoft::WRL::ComPtr;
 
@@ -40,6 +54,22 @@ struct DescriptorHandle {
   bool valid() const { return index != UINT32_MAX; }
 };
 
+struct MonitorInfo {
+  int32_t left = 0;
+  int32_t top = 0;
+  int32_t right = 0;
+  int32_t bottom = 0;
+  int32_t work_left = 0;
+  int32_t work_top = 0;
+  int32_t work_right = 0;
+  int32_t work_bottom = 0;
+  uint32_t width = 1280;
+  uint32_t height = 720;
+  uint32_t refresh_hz = 60;
+  bool is_primary = false;
+  wchar_t device_name[32]{};
+};
+
 class D3D12Backend {
  public:
   static constexpr uint32_t kFrameCount = 3;
@@ -55,12 +85,26 @@ class D3D12Backend {
   bool Initialize(HWND hwnd, uint32_t width, uint32_t height);
   void Shutdown();
 
+  void SetUISystem(rex::ui::IUISystem* ui) { ui_system_ = ui; }
+  void SetGraphicsSystem(rex::gpu::IGraphicsSystem* gfx) { graphics_system_ = gfx; }
+  void SetWindowClosing() { window_closing_.store(true, std::memory_order_release); }
+  bool IsWindowFullscreen() const;
   void SetPendingWindow(HWND hwnd, uint32_t width, uint32_t height);
   bool EnsureInitialized();
   bool IsInitialized() const { return initialized_.load(std::memory_order_acquire); }
 
   void RequestResize(uint32_t width, uint32_t height);
-  void SetImGuiDrawer(rex::ui::ImGuiDrawer* drawer) { imgui_drawer_ = drawer; }
+  void SetDisplayMode(DisplayMode mode);
+  void RefreshMonitors();
+  uint32_t GetMonitorCount() const;
+  bool GetMonitorInfo(uint32_t index, MonitorInfo& out) const;
+  bool GetTargetMonitorMode(uint32_t& out_w, uint32_t& out_h, uint32_t& out_hz) const;
+  void SetTargetMonitor(uint32_t index);
+  uint32_t GetTargetMonitor() const;
+  void OnWindowFocusGained();
+  void SetOverlayRenderer(rex::IOverlayRenderer* renderer) { overlay_renderer_ = renderer; }
+  void SetCursorDrawer(D3D12ImmediateDrawer* drawer) { cursor_drawer_ = drawer; }
+  HWND hwnd() const { return hwnd_; }
 
   // Frame lifecycle (called on guest render thread)
   bool BeginFrame();
@@ -115,7 +159,13 @@ class D3D12Backend {
 
   bool CreateSwapChainResources();
   void ReleaseSwapChainResources();
+  bool ResizeSwapChainBuffers(uint32_t width, uint32_t height);
   bool CreateXenosRootSignature();
+  void EnsureMonitorsLocked() const;
+  bool GetTargetMonitorInfo(MonitorInfo& out, uint32_t target_idx) const;
+  void DispatchWindowFullscreenState(DisplayMode desired, uint32_t target_mon, uint64_t gen);
+  void EnterDxgiExclusiveFullscreen(uint32_t target_mon);
+  void ApplyPendingDisplayMode();
   void ApplyPendingResize();
   void WaitForFrame(uint32_t frame_idx);
 
@@ -123,7 +173,13 @@ class D3D12Backend {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> upload_buffer;
     uint8_t* upload_cpu_ptr = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS upload_gpu_base = 0;
     uint32_t upload_offset = 0;
+    ID3D12Resource* overflow_buffer = nullptr;  // owned by transient_resources
+    uint8_t* overflow_cpu_ptr = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS overflow_gpu_base = 0;
+    uint32_t overflow_offset = 0;
+    uint32_t overflow_capacity = 0;
     uint64_t fence_value = 0;
     ComPtr<ID3D12QueryHeap> occ_query_heap;
     ComPtr<ID3D12Resource> occ_readback;
@@ -135,15 +191,33 @@ class D3D12Backend {
   std::mutex mutex_;
   std::atomic<bool> initialized_{false};
   std::atomic<bool> shutting_down_{false};
+  std::atomic<bool> window_closing_{false};
+  rex::ui::IUISystem* ui_system_ = nullptr;
+  rex::gpu::IGraphicsSystem* graphics_system_ = nullptr;
   HWND hwnd_ = nullptr;
   uint32_t width_ = 1280;
   uint32_t height_ = 720;
+  bool allow_tearing_ = false;
   std::atomic<uint32_t> pending_width_{0};
   std::atomic<uint32_t> pending_height_{0};
-  rex::ui::ImGuiDrawer* imgui_drawer_ = nullptr;
+  mutable std::mutex monitors_mutex_;
+  mutable std::vector<MonitorInfo> monitors_;
+  std::atomic<uint32_t> desired_monitor_index_{0};
+  uint32_t applied_monitor_index_ = 0;
+  std::atomic<uint32_t> desired_display_mode_{static_cast<uint32_t>(DisplayMode::kWindowed)};
+  std::atomic<uint64_t> display_mode_request_gen_{0};
+  std::atomic<uint64_t> ui_window_applied_gen_{0};
+  std::atomic<bool> reenter_fullscreen_requested_{false};
+  uint64_t ui_dispatched_gen_ = 0;
+  uint64_t applied_display_mode_gen_ = 0;
+  DisplayMode applied_display_mode_ = DisplayMode::kWindowed;
+  bool dxgi_exclusive_active_ = false;
+  rex::IOverlayRenderer* overlay_renderer_ = nullptr;
+  D3D12ImmediateDrawer* cursor_drawer_ = nullptr;
 
   ComPtr<IDXGIFactory4> factory_;
   ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12InfoQueue> info_queue_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<IDXGISwapChain3> swapchain_;
   ComPtr<ID3D12GraphicsCommandList> cmd_list_;
@@ -152,6 +226,8 @@ class D3D12Backend {
   ComPtr<ID3D12Fence> fence_;
   HANDLE fence_event_ = nullptr;
   uint64_t next_fence_value_ = 1;
+  mutable std::atomic<uint64_t> last_completed_fence_{0};
+  uint64_t GetCompletedFenceValue(uint64_t min_needed) const;
 
   std::array<FrameContext, kFrameCount> frames_{};
   std::array<ComPtr<ID3D12Resource>, kFrameCount> backbuffers_{};
@@ -168,6 +244,12 @@ class D3D12Backend {
   uint32_t sampler_stride_ = 0;
   uint32_t rtv_stride_ = 0;
   uint32_t dsv_stride_ = 0;
+  D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_start_{};
+  D3D12_CPU_DESCRIPTOR_HANDLE sampler_cpu_start_{};
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv_cpu_start_{};
+  D3D12_CPU_DESCRIPTOR_HANDLE dsv_cpu_start_{};
+  D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_start_{};
+  D3D12_GPU_DESCRIPTOR_HANDLE sampler_gpu_start_{};
 
   uint32_t next_srv_index_ = 0;
   std::vector<uint32_t> free_srv_indices_;

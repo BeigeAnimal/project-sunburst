@@ -1,207 +1,177 @@
-<div align="center">
+# Project Sunburst
 
-# Crackdown 2 Recomp
+An unofficial native Windows PC (x64) version of **Crackdown 2** (Xbox 360, 2010), built by static recompilation.
 
-**Crackdown 2 (Xbox 360, 2010), recompiled to run natively on Windows PC.**
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-60 fps · up to 4K · controller-friendly launcher · DLC · Archipelago
+## 1. Overview
 
-[![Latest release](https://img.shields.io/github/v/release/pacific-city-recompiled/crackdown-2-recomp?label=release&color=2ea44f)](https://github.com/pacific-city-recompiled/crackdown-2-recomp/releases/latest)
-[![License](https://img.shields.io/github/license/pacific-city-recompiled/crackdown-2-recomp?color=lightgrey)](https://github.com/pacific-city-recompiled/crackdown-2-recomp/blob/main/LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)](#requirements)
+- **Original Game & Platform:** *Crackdown 2* (Xbox 360, 2010)
+- **Target Platform & Architecture:** Windows 10 / 11 (x64)
+- **Approach:** Ahead-of-time static recompilation built on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) (`sdk/`, v0.15.0) with a native DirectX 12 renderer (`XenosRecomp` shader translation + custom D3D12 backend) — not a runtime emulator.
+- **Status:** Playable V0.0.1 (active development)
+- **Main Goals & Key Features:**
+  - **High-resolution DirectX 12 rendering:** Auto (matches selected monitor), 480p, 720p, 1080p, 1440p, and 4K internal resolution; Monitor selection; Display Mode (Fullscreen, Borderless, Windowed); Aspect Ratio presets (Auto, 4:3, 16:9, 16:10, 21:9, 32:9); and FOV scaling (90%–130%).
+  - **High frame rate with original simulation timing:** Auto (matches selected monitor), 30 / 60 / 90 / 120 / 144 / 165 / 240 FPS, or Uncapped, plus VSync toggle — backed by a measured simulation clock (`sim_game_clock`) that keeps gameplay, physics, and distant crowd/NPC movement at original 30 Hz speed.
+  - **Visual enhancements:** Pre-HUD temporal Anti-Aliasing (**DLAA** on NVIDIA RTX GPUs, **XeSS AA** via Intel XeSS SDK, and **FSRAA**, preventing HUD ghosting) plus **FXAA** and **SMAA**; AMD FidelityFX RCAS **Sharpness**; Ambient Occlusion (**SSAO**, **CACAO**, **HBAO+**); configurable shadow resolution, shadow distance (1x–4x), anisotropic filtering (up to 16x), and increased render distance (1x–8x, including agility/hidden/renegade orbs, races, and stunt jumps).
+  - **Modern input:** Full Xbox/PlayStation controller support alongside native **Keyboard & Mouse** controls (raw mouse input, mouse smoothing, aim acceleration toggle, X/Y inversion, aim/crouch hold-or-toggle, controller Y inversion, and a custom in-game cursor for menus and map navigation).
+  - **Controller-friendly launcher & extras:** Standalone launcher (`ProjectSunburst.exe`) with guided game/TU/DLC setup (including ZIP and recursive subfolder DLC import), in-launcher GitHub updates, RecompLauncher integration (`recomplauncher.json`), save profiles, and experimental [Archipelago](https://archipelago.gg) multiworld randomizer support.
 
-**[Download 1.0.1](https://github.com/pacific-city-recompiled/crackdown-2-recomp/releases/latest)** ·
-**[Report a problem](https://github.com/pacific-city-recompiled/crackdown-2-recomp/issues)** ·
-**[Crackdown 1](https://github.com/pacific-city-recompiled/crackdown-recomp)**
+---
 
-<img src="https://raw.githubusercontent.com/pacific-city-recompiled/crackdown-2-recomp/main/docs/images/hero.jpg" alt="An agent in Pacific City at night" width="100%">
+## 2. Legal / Game Files
 
-</div>
+> **Important:** Project Sunburst is an unofficial fan project and is not affiliated with or endorsed by Microsoft, Xbox Game Studios, or Ruffian Games. **No copyrighted game files, assets, or generated code are included in this repository.** You must supply your own legally obtained copy of the game, title update, and optional DLC.
 
-Crackdown 2 Recomp is an unofficial native PC port of Crackdown 2. It is not an emulator: the game's
-Xbox 360 code is translated ahead of time (static recompilation) into a Windows program, then fixed and
-extended for modern PCs. It shares its engine work with [Crackdown Recomp](https://github.com/pacific-city-recompiled/crackdown-recomp).
-A launcher installs the game, its title update and DLC from **your own** files, checks every file,
-and works fully with a controller.
+### Supported Game Files & Checksums
 
-> [!IMPORTANT]
-> No game files are included. You need your own dump of the **Crackdown 2 World multi-language disc**
-> and **title update 0.0.5.1**. DLC is optional.
+All recompilation addresses target the **Title Update 0.0.5.1** patched binary (the update is a full rebuild, so disc-only addresses differ). The title update is required to run.
 
-## Install
+| Item                                  | Format / Region                                                                                     | Expected File / Checksum                                                                                                       |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Base Game**                         | World multi-language disc ISO (XGD2, 99 files)                                                      | `default.xex` SHA-256: `8959c449e382661d29b8ea479c685f506cd5bd3eca40b3d73a51cc10f281069f`                                      |
+| **Title Update 0.0.5.1** *(required)* | STFS package (`TU_16L625S_...` from `Content\0000000000000000\4D5308BC\000B0000`, media `18B6CD67`) | `default.xexp` SHA-256: `a5e49fc1ff7f6f65e6f95a7b5c4b9392bb9e38674d1237ac0e2f0149d05929d7` (patches XEX `0.0.0.1` → `0.0.5.1`) |
+| **DLC** *(optional)*                  | Xbox 360 STFS packages (Title ID `4D5308BC`, content type `00000002`)                               | Toy Box Pack (`toyboxpack`), Deluge Pack (`delugepack`), Pre-Order Armor (`preorderarmor`)                                     |
 
-### With Quiver Launcher
+---
 
-Find **Crackdown 2** in [Quiver](https://quiverlauncher.com), press **Get**, then **Play**. Quiver
-downloads and updates the game; it opens the Crackdown 2 launcher, which walks you through the first run.
+## 3. Requirements & Dependencies
 
-### From the release ZIP
+### Running the Game (Windows)
 
-| Download | Use it if |
-|---|---|
-| `Crackdown2-Windows-1.0.1.zip` | You want just Crackdown 2. Run `Crackdown2Recomp.exe`; the game sits in `cd2\` next to it. This is the package Quiver installs. Extract over 1.0.0 to update; your game files and saves stay. |
-| `Crackdown2Recomp-1.0.1.zip` | You play from the combined [Crackdown launcher](https://github.com/pacific-city-recompiled/crackdown-recomp/releases/latest). You don't need to download this by hand: pick **CRACKDOWN 2** in its header and choose **Download runtime**, and it updates itself after that. |
-| `crackdown2.apworld`, `Crackdown2.yaml` | Archipelago world and a sample player file (see below). |
+- **OS:** Windows 10 or Windows 11 (64-bit)
+- **CPU:** x64 processor with AVX2 and FMA3 support
+- **GPU:** DirectX 12 capable GPU (NVIDIA RTX GPU required for DLAA; Shader Model 6.4 capable GPU required for Intel XeSS AA; other GPUs fall back to SMAA or can use FSRAA / FXAA / SMAA)
+- **Runtime:** [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
 
-Get them from the [latest release](https://github.com/pacific-city-recompiled/crackdown-2-recomp/releases/latest)
-and extract the **whole** ZIP into a folder you can write to (for example `Documents\Crackdown2`, not `Program Files`).
+### Building from Source (Windows)
 
-## First run
+- **OS:** Windows 10 / 11 (x64) with **Developer Mode** enabled (required for SDK symlinks)
+- **Toolchain:** Visual Studio 2022+ (x64 C++23 build tools), LLVM/Clang (Clang 20+ / Visual Studio LLVM toolset), CMake 3.25+, Ninja
+- **Scripting:** Python 3.11+ (for `tools/` extraction, manifest generation, and setup scripts)
+- **Bundled / Submodule Dependencies:**
+  - `sdk/` — [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) (v0.15.0, with local patches in `patches/sdk/`)
+  - `thirdparty/XenosRecomp/` — Xbox 360 Xenos shader recompiler
+  - `thirdparty/rexglue_guide/` — [RexLiveless](https://github.com/SolarCookies/RexLiveless) Guide overlay submodule
+  - `thirdparty/DLSS/` — NVIDIA DLSS / NGX SDK headers
+  - `thirdparty/xess/` — Intel XeSS SDK headers and `libxess.dll` (optional at runtime; dynamically loaded)
 
-A short guided setup takes you through three steps:
+`[TODO: Document Linux/macOS support and verified build prerequisites if non-Windows targets are added.]`
 
-1. **INSTALL GAME:** pick your disc image or an extracted game folder. The launcher extracts it and checks every
-   file against the supported version.
-2. **INSTALL TITLE UPDATE:** pick the title update 0.0.5.1 package (`TU_16L625S_...`, from a console's
-   `Content\0000000000000000\4D5308BC\000B0000`). Crackdown 2 needs it to run.
-3. **INSTALL DLC** (optional): the Toy Box Pack, Deluge Pack and Pre-Order Armor packages (from
-   `...\4D5308BC\00000002`, keep the original file names). Every save profile can use them.
+---
 
-When the status reads **Ready to play**, press **PLAY**.
+## 4. Building from Source
 
-<img src="https://raw.githubusercontent.com/pacific-city-recompiled/crackdown-2-recomp/main/docs/images/launcher-home.png" alt="The launcher's home page: PLAY, the save profile and a status card" width="100%">
+1. **Clone the repository with submodules:**
 
-## Controller shortcuts
+   ```bash
+   git clone --recursive https://github.com/BeigeAnimal/project-sunburst.git
+   cd project-sunburst
+   ```
 
-The whole launcher works with a controller, so it is comfortable from the couch, in Big Picture or in Quiver.
+2. **Apply SDK patches and build/install the ReXGlue SDK:**
 
-| Button | Does |
-|---|---|
-| **Start** | Play (from the home page) |
-| **X** | Open Settings |
-| **Y** | Pick the save profile |
-| **LB / RB** | Previous / next page |
-| **D-pad / left stick** | Move; **left / right** changes a setting in place |
-| **A / B** | Select / back |
-| **LT + RT** (or F11) | Switch the launcher between fullscreen and a window |
+   ```bash
+   tools/apply-sdk-patches.sh
+   ```
 
-**A** on a text box opens an on-screen keyboard (X deletes, Y types a space, Start finishes). Under
-**Gameplay → Advanced** you can open the launcher fullscreen and start the game right away after a
-3-second countdown (any button stops it). The launcher hides while you play and comes back when the game closes.
+   Then build and install `sdk/` (see `build-sdk.bat` and `docs/playbook.md`).
 
-## Settings
+3. **Configure and build Crackdown 2 (Release):**
 
-Settings save on their own and apply the next time you press Play. The launcher's aspect ratio, camera speed and
-120 / 144 fps options don't affect Crackdown 2 1.0.1 yet; they are still in development for the game. Rare and debug options sit under each
-page's **Show advanced settings**.
+   Using the helper script:
 
-| Page | What's there |
-|---|---|
-| **Display** | Fullscreen, resolution (720p up to 4K), frame rate (60 fps default, 30 fps for the original timing), anti-aliasing |
-| **Gameplay** | Language, skip intro logos, mouse and keyboard |
-| **Saves & Archipelago** | Save profiles, the saves folder (`Documents\crackdown2`), portable mode, Archipelago connection |
-| **About** | Versions, verify game files, logs folder, copy system info |
+   ```bat
+   build-cd2.bat
+   ```
 
-<table>
-  <tr>
-    <td width="50%"><img src="https://raw.githubusercontent.com/pacific-city-recompiled/crackdown-2-recomp/main/docs/images/launcher-display.png" alt="The Display settings page"></td>
-    <td width="50%"><img src="https://raw.githubusercontent.com/pacific-city-recompiled/crackdown-2-recomp/main/docs/images/launcher-archipelago.png" alt="The Saves and Archipelago settings page"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Display</sub></td>
-    <td align="center"><sub>Saves & Archipelago</sub></td>
-  </tr>
-</table>
+   Or manually from `crackdown2/` in a Visual Studio x64 Developer Command Prompt (with LLVM/Clang on `PATH`):
 
-## Archipelago randomizer (experimental)
+   ```bat
+   cd crackdown2
+   cmake --preset win-amd64-release -DCMAKE_PREFIX_PATH="%CD%\..\sdk\out\install\win-amd64"
+   cmake --build --preset win-amd64-release
+   ```
 
-Join an [Archipelago](https://archipelago.gg) multiworld (Archipelago 0.6.8 or newer). Agility orbs, and
-optionally hidden orbs and audio logs, are checks. Your Progressive skills (Agility, Driving, Explosives,
-Strength, Firearms) come from the multiworld instead of orbs and experience. **Goal:** reach the top level
-in all five skills.
+   The compiled binary is written to:
+   `crackdown2/out/build/win-amd64-release/ProjectSunburst-Game.exe`
 
-1. **Player file:** double-click `crackdown2.apworld` (or copy it into Archipelago's `custom_worlds` folder),
-   then make your YAML with the **Options Creator** or edit `Crackdown2.yaml`. Whoever generates the seed
-   needs the apworld too.
-2. **Profile:** on **Saves & Archipelago**, create a save profile for the seed (one profile per seed; a save is
-   bound to the first seed it connects to). With a controller, **Create a profile for this seed** opens the keyboard.
-3. **Connect:** turn on **Connect when this profile plays**. Keep **archipelago.gg** and type just the **port**
-   from your room page (the number after `archipelago.gg:`, for example `38281`), or pick **Custom address** for
-   any other `host:port`. Enter your slot name and password (if any).
-4. Press **PLAY** and start a new game. The game connects by itself; there is no separate client window.
+   
 
-More detail: [setup guide](https://github.com/pacific-city-recompiled/crackdown-2-recomp/blob/main/archipelago/crackdown2/docs/setup_en.md).
+## 5. Setup & Running
 
-## Screenshots
+### Option A: Using the Standalone Release Package & Launcher (Recommended)
 
-<img src="https://raw.githubusercontent.com/pacific-city-recompiled/crackdown-2-recomp/main/docs/images/tutorial.jpg" alt="An agent in the Agency training room" width="100%">
+1. Download `ProjectSunburst-Windows-V0.0.1.zip` from the [Releases](https://github.com/BeigeAnimal/project-sunburst/releases) page and extract the **entire** archive into a writable folder (e.g., `Documents\Crackdown2`, not `Program Files`).
+2. Run `ProjectSunburst.exe` (the game executable lives in `cd2\ProjectSunburst-Game.exe` next to it).
+3. Complete the guided first-run setup:
+   - **Install Game:** Select your Crackdown 2 World ISO or extracted game folder.
+   - **Install Title Update:** Select your Title Update 0.0.5.1 STFS package (`TU_16L625S_...`).
+   - **Install DLC (optional):** Select your DLC folder or ZIP archive (subfolders are searched automatically). DLCs are stored in `<game_folder>\dlc\` as `delugepack`, `preorderarmor`, and `toyboxpack` and synced automatically on launch.
+4. Once status shows **Ready to play**, press **PLAY**.
 
-## Requirements
+### Option B: Manual Game Extraction & Direct CLI Launch
 
-| | |
-|---|---|
-| OS | Windows 10 or 11, 64-bit |
-| CPU | x64 with AVX2 and FMA3 (most Intel since 2013, AMD since 2015) |
-| GPU | DirectX 12 |
-| Runtime | [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
-| Game | Your own Crackdown 2 World multi-language disc and title update 0.0.5.1; DLC optional |
+From the repository root:
 
-## Troubleshooting
-
-- **Crash right after the Xbox 360 logo at a resolution above 720p:** fixed in 1.0.1. Update (Quiver does this
-  for you, or extract the new ZIP over your install); 1440p and 4K now work.
-- **"Title update needed":** Crackdown 2 doesn't start without title update 0.0.5.1. Use **INSTALL TITLE UPDATE**
-  on the home page.
-- **"Windows protected your PC" (SmartScreen):** the files aren't code-signed. Click **More info → Run anyway**.
-- **"This app can't run on your PC" / `0xc0e90002`:** Windows Smart App Control blocks unsigned programs and has no
-  per-app exception. The only way past it is turning Smart App Control off.
-- **The launcher says a file doesn't match:** only the World multi-language disc is supported (see the hashes below).
-- **Something else:** on **About**, use **Open logs folder** and **Copy system info**, and open an
-  [issue](https://github.com/pacific-city-recompiled/crackdown-2-recomp/issues) with the newest `crackdown2_NNN.log`.
-
-## For developers
-
-<details>
-<summary>Supported files, building from source, repository layout</summary>
-
-The code is built on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) (`sdk/`, pinned to v0.10.0) and
-reuses the Crackdown 1 pipeline. **No game data and no generated code is in this repository.**
-
-| Item | Detail |
-|---|---|
-| Disc | World multi-language ISO (XGD2), 99 files. `default.xex` sha256 `8959c449e382661d29b8ea479c685f506cd5bd3eca40b3d73a51cc10f281069f` |
-| Title update | `default.xexp` (STFS package, media 18B6CD67), sha256 `a5e49fc1ff7f6f65e6f95a7b5c4b9392bb9e38674d1237ac0e2f0149d05929d7`. The SDK applies it to the XEX: 0.0.0.1 -> 0.0.5.1 |
-| DLC | Toy Box Pack, Deluge Pack, Pre-Order Armor (title 4D5308BC, type 2) |
-
-All addresses target the **title-update-patched** binary (the update is a full rebuild, so disc-only addresses
-differ). The recomp always runs with the update applied.
-
-**Prepare a game folder by hand** (the launcher does this for players):
-
-```
-python -I tools/xiso_extract.py "<disc>.iso" game          # XDVDFS extractor, no extra tools
-python -I tools/stfs_extract.py "<title update package>" tu  # checks every block SHA-1
-copy tu\default.xexp game\                                   # SDK picks the sibling .xexp
-xcopy /E tu game\TU\                                         # the game also reads D:\TU\...
-python -I tools/install_dlc.py "%USERPROFILE%\Documents\crackdown2" "<DLC package>" ...
+```bat
+python -I tools/xiso_extract.py "<disc>.iso" game
+python -I tools/stfs_extract.py "<title update package>" tu
+copy tu\default.xexp game\
+xcopy /E tu game\TU\
 ```
 
-**Build and run (Windows):**
+Optional DLC installation: place your DLC packages in `cd2\dlc\` (`delugepack`, `preorderarmor`, `toyboxpack`) or install via `tools/install_dlc.py`.
 
-1. VS 2022 (x64 tools), LLVM/Clang 20, CMake, Ninja. Developer Mode on (SDK dependencies use symlinks).
-2. Build and install the SDK with `patches/sdk/*.patch` applied (`tools/apply-sdk-patches.sh`, see `docs/playbook.md`).
-3. `build-cd2.bat [sdk-install-dir]` runs codegen and builds `crackdown2/out/build/win-amd64-release/crackdown2.exe`.
-4. Run from that folder: `crackdown2.exe --game_data_root=<game> --update_data_root=<tu> --gpu_plugin=xenos`.
+Launch from `crackdown2/out/build/win-amd64-release/`:
 
-| Path | What's there |
-|---|---|
-| `crackdown2/` | Game hooks and runtime fixes |
-| `patches/sdk/` | SDK fixes |
-| `thirdparty/rexglue_guide/` | Unmodified [RexLiveless](https://github.com/SolarCookies/RexLiveless) Guide submodule (pull upstream updates with `tools/update-rexglue-guide.ps1` or `.sh`; Crackdown 2 hooks live in `crackdown2/src/hooks_live.cpp`) |
-| `archipelago/crackdown2/` | The Archipelago world |
-| `docs/` | `re-notes.md` (reverse-engineering notes), `playbook.md`, plans and handoffs |
+```bat
+ProjectSunburst-Game.exe --title.game_root=<path-to-game> --title.update_root=<path-to-tu>
+```
 
-The launcher lives in its own repository,
-[pacific-city-recompiled-launcher](https://github.com/pacific-city-recompiled/pacific-city-recompiled-launcher).
+Writable data (saves, `graphics.ini`, `kbm_settings.ini`, and shader cache) defaults to `Documents\crackdown2`, or `userdata\` next to the exe when `portable.txt` is present. When launched via RecompLauncher, `RECOMPLAUNCHER_DATA` takes precedence over both.
 
-</details>
+### Configuring Graphics, Audio & Controls
 
-## Legal
+- **In-Game Display Menu:** Monitor (Monitor 1–4), Display Mode (Fullscreen / Borderless / Windowed), Resolution (Auto / 480p / 720p / 1080p / 1440p / 4K), Aspect Ratio (Auto / 4:3 / 16:9 / 16:10 / 21:9 / 32:9), FOV (90%–130%), Refresh Rate (Auto / 30 / 60 / 90 / 120 / 144 / 165 / 240 / Uncapped), VSync (Off / On), Gamma, and HUD Opacity.
+- **In-Game Graphics Menu:** Draw Distance (Default 1x / 2x / 4x / 6x / 8x), Shadow Resolution (Default / Xbox 1x / 2x / 3x / 4x), Shadow Distance (Default 1x / 1.5x / 2x / 3x / 4x), Ambient Occlusion (Off / SSAO / CACAO / HBAO+), Anisotropic Filtering (Xbox / 2x / 4x / 8x / 16x), Anti-Aliasing (Off / FXAA / SMAA / DLAA / FSRAA / XeSS AA), and Sharpness (Off / 20%–100%).
+- **In-Game Controls Menu:** Opens a submenu with separate **Controller** (including Y inversion) and **Keyboard & Mouse** settings (raw mouse input, mouse smoothing, aim acceleration toggle, X/Y inversion, and Hold/Toggle modes for Aim and Crouch).
+- **Audio & Saves:** In-game audio options are available through the standard pause/options menu. Save profiles and Archipelago multiworld settings (`archipelago/crackdown2/docs/setup_en.md`) are managed through the launcher.
 
-Crackdown 2 Recomp is an unofficial fan project. It is not affiliated with or endorsed by Microsoft, Xbox Game
-Studios or Ruffian Games. Crackdown 2 and all related names and assets belong to their owners. No game data is
-distributed; you must own the game and supply your own disc, title update and DLC.
+---
 
-The source code is released under the license in
-[LICENSE](https://github.com/pacific-city-recompiled/crackdown-2-recomp/blob/main/LICENSE). Third-party code
-keeps its own notices.
+## 6. Known Issues & Roadmap
+
+### Known Issues
+
+- **Visual edge cases:** Minor shading differences vs. Xbox 360 hardware remain in some areas (e.g., certain ledge shadows and distant shadow cascade transitions).
+- **Keyboard & Mouse button prompts:** Kenney CC0 outline prompts are in progress; some HUD/menu/world contexts still show Xbox bumper/face button icons (`LB`/`RB`, `X`/`Y`/`B`).
+
+### Roadmap
+
+- Finish native Keyboard & Mouse button prompt replacement and alignment across all HUD, menu, and world contexts.
+- Continued visual parity fixes and CPU/GPU performance optimizations.
+- `[TODO: Add planned milestones (e.g., multiplayer support, Linux builds, next release target).]`
+
+---
+
+## 7. Credits & License
+
+### License
+
+This project's source code is licensed under the **BSD 3-Clause License** — see [LICENSE](LICENSE) for details (`Copyright (c) 2026, Jerrod (Unowa001)`). Third-party submodules and SDK components retain their respective licenses.
+
+### Credits
+
+- **Original Game:** Ruffian Games / Microsoft Game Studios (*Crackdown 2*, 2010).
+
+- **Upstream Crackdown 2 Recomp & Crackdown Recomp:** Jerrod (`Unowa001`) and `pacific-city-recompiled` contributors.
+
+- **Tooling & Libraries:**
+
+  - [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) & Xenia
+  - `XenosRecomp` (shader recompilation)
+  - [RexLiveless](https://github.com/SolarCookies/RexLiveless) (`thirdparty/rexglue_guide/`)
+  - NVIDIA DLSS / NGX SDK (`thirdparty/DLSS/`)
+  - Intel XeSS SDK (`thirdparty/xess/`)
+  - Kenney Input Prompts (CC0 1.0, `crackdown2/assets/prompts/kbm/LICENSE_KENNEY_CC0.txt`)

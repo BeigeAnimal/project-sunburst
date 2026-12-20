@@ -32,22 +32,18 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging/macros.h>
+#include <rex/ppc/hook.h>
 
-REXCVAR_DEFINE_BOOL(sim_game_clock, false, "Crackdown2",
-                    "Feed the measured frame time to the game update, the step query and the 16 fixed 33 ms "
-                    "timers, so game speed doesn't follow frame rate (for --fps_cap above 30)");
-REXCVAR_DEFINE_INT32(sim_game_clock_sites, 0xFFFF, "Crackdown2",
-                     "Bitmask of the 33 ms timer sites --sim_game_clock rewrites (order as in "
-                     "config/midasm_hooks.toml); for bisecting");
-REXCVAR_DEFINE_INT32(sim_frame_fixes, 0xFF, "Crackdown2",
-                     "With --sim_game_clock: bitmask of the frame-locked step fixes (frame counter, crowd "
-                     "animation, timers, stairs ground snap; list in hooks_framerate.cpp); for bisecting");
-REXCVAR_DEFINE_BOOL(diag_sim_sites, false, "Crackdown2",
-                    "Diagnostic: log how often each --sim_frame_fixes site runs (every 5 s)");
+#include "cd2_log.h"
+#include "cd2_settings.h"
+#include "kbm_input.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -56,10 +52,10 @@ constexpr double kMinStep = 1.0 / 240.0;
 constexpr double kMaxStep = 1.0 / 20.0;
 
 struct SimFlags {
-  bool game_clock = REXCVAR_GET(sim_game_clock);
-  int32_t sites = REXCVAR_GET(sim_game_clock_sites);
-  int32_t fixes = REXCVAR_GET(sim_frame_fixes);
-  bool diag = REXCVAR_GET(diag_sim_sites);
+  bool game_clock = crackdown2::GetSettings().sim_game_clock.Get();
+  int32_t sites = crackdown2::GetSettings().sim_game_clock_sites.Get();
+  int32_t fixes = crackdown2::GetSettings().sim_frame_fixes.Get();
+  bool diag = crackdown2::GetSettings().diag_sim_sites.Get();
 };
 const SimFlags& Sim() {
   static const SimFlags flags = [] {
@@ -111,16 +107,23 @@ void UpdateSimClock() {
     const uint32_t ms = uint32_t(std::floor(g_ms_carry));  // >= 4 since dt >= 1/240 s
     g_ms_carry -= ms;
     g_frame_ms.store(ms, std::memory_order_relaxed);
-    g_step_scale.store(float(ms) / 1000.0f * 30.0f, std::memory_order_relaxed);
+    // Use unquantized measured dt for continuous simulation/physics/camera scaling so 90/120 FPS
+    // never suffers 9-12.5% frame-to-frame integer-ms step jitter while staying locked to 30 Hz speed.
+    g_step_scale.store(static_cast<float>(dt * 30.0), std::memory_order_relaxed);
   }
   g_last_frame = now;
 }
 }  // namespace crackdown2
 
-#define CD2_DEFINE_FRAME_MS(bit, addr)                    \
-  void Cd2FrameMs_##addr(PPCRegister& r) {                \
-    if (Sim().game_clock && (Sim().sites & (1 << (bit)))) \
-      r.u64 = g_frame_ms.load(std::memory_order_relaxed); \
+#define CD2_DEFINE_FRAME_MS(bit, addr)                                      \
+  void Cd2FrameMs_##addr(PPCRegister& r) {                                  \
+    if constexpr (0x##addr##u == 0x82240290u || 0x##addr##u == 0x82250438u) \
+      if (!crackdown2::KbmInput::Instance().IsAimAcceleration()) {          \
+        r.u64 = 0;                                                          \
+        return;                                                             \
+      }                                                                     \
+    if (Sim().game_clock && (Sim().sites & (1 << (bit))))                   \
+      r.u64 = g_frame_ms.load(std::memory_order_relaxed);                   \
   }
 CD2_FRAME_MS_SITES(CD2_DEFINE_FRAME_MS)
 #undef CD2_DEFINE_FRAME_MS
@@ -172,6 +175,10 @@ void Cd2FrameCounterTick(PPCRegister& r) {
 // Scaling by dt * 30 gives it the 30 fps velocity. Frames of 1/32 s or longer (30 fps) are left alone.
 REX_HOOK_RAW(sub_82208998) {
   const uint32_t out = ctx.r5.u32;
+  if (!out) {
+    __imp__sub_82208998(ctx, base);
+    return;
+  }
   const float dt = float(ctx.f1.f64);
   const uint32_t before = REX_LOAD_U32(out + 4);
   __imp__sub_82208998(ctx, base);
@@ -181,4 +188,74 @@ REX_HOOK_RAW(sub_82208998) {
   if (Fix(7) && dt > 0.0f && dt < 1.0f / 32.0f) {
     REX_STORE_U32(out + 4, std::bit_cast<uint32_t>(std::bit_cast<float>(after) * dt * 30.0f));
   }
+}
+
+// Distant/crowd NPC movement speed at >30 FPS (gated by Fix(1), crowd clock bit):
+// These six crowd/pedestrian movement functions read the pooled 1/30 s literal at 0x82114994
+// to compute per-frame step distances ([npc+72] = speed * 1/30) and spline-edge progress
+// (sub_825E70E8: u16 step along sidewalk edge), causing distant NPCs to move 2x..4x fast at
+// 60..120 FPS. Temporarily scale 0x82114994 by StepScale() for the duration of these game-thread
+// calls (depth-guarded so nested calls like sub_82293230 -> sub_822902E8/sub_82292300 don't
+// double-scale). None of their callees read 0x82114994 through an already-hooked site.
+namespace {
+constexpr uint32_t kStepLiteralAddr = 0x82114994u;
+thread_local int g_step_literal_depth = 0;
+
+struct ScopedScaleStepLiteral {
+  uint8_t* base = nullptr;
+  uint32_t orig_bits = 0;
+  bool entered = false;
+  bool active = false;
+
+  explicit ScopedScaleStepLiteral(uint8_t* mem_base) : base(mem_base) {
+    if (!base || !Fix(1)) return;
+    entered = true;
+    if (g_step_literal_depth++ == 0) {
+#if defined(_WIN32)
+      static const bool s_writable = [mem_base] {
+        DWORD old_prot = 0;
+        VirtualProtect(mem_base + kStepLiteralAddr, sizeof(uint32_t), PAGE_READWRITE, &old_prot);
+        return true;
+      }();
+      (void)s_writable;
+#endif
+      orig_bits = REX_LOAD_U32(kStepLiteralAddr);
+      const float scaled = std::bit_cast<float>(orig_bits) * StepScale();
+      REX_STORE_U32(kStepLiteralAddr, std::bit_cast<uint32_t>(scaled));
+      active = true;
+    }
+  }
+  ~ScopedScaleStepLiteral() {
+    if (!entered) return;
+    if (active) {
+      REX_STORE_U32(kStepLiteralAddr, orig_bits);
+    }
+    --g_step_literal_depth;
+  }
+};
+}  // namespace
+
+REX_HOOK_RAW(sub_825E70E8) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_825E70E8(ctx, base);
+}
+REX_HOOK_RAW(sub_825E3CC8) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_825E3CC8(ctx, base);
+}
+REX_HOOK_RAW(sub_825E46E0) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_825E46E0(ctx, base);
+}
+REX_HOOK_RAW(sub_82292300) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_82292300(ctx, base);
+}
+REX_HOOK_RAW(sub_822902E8) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_822902E8(ctx, base);
+}
+REX_HOOK_RAW(sub_82293230) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_82293230(ctx, base);
 }

@@ -1,47 +1,92 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
-#include <rex/ui/immediate_drawer.h>
+#include <imgui.h>
+#include <rex/overlay_renderer.h>
 
+#include "prompt_glyphs.h"
 #include "renderer/d3d12_backend.h"
 
 namespace crackdown2::renderer {
 
-// Detached-mode ImmediateDrawer for ReXGlue's ImGui overlays on top of native D3D12.
-class D3D12ImmediateDrawer final : public rex::ui::ImmediateDrawer {
+// Native D3D12 overlay renderer implementing rex::IOverlayRenderer for ImGui overlays and RexLiveless Guide.
+class D3D12ImmediateDrawer final : public rex::IOverlayRenderer {
  public:
   D3D12ImmediateDrawer() = default;
   ~D3D12ImmediateDrawer() override;
 
-  std::unique_ptr<rex::ui::ImmediateTexture> CreateTexture(
-      uint32_t width, uint32_t height, rex::ui::ImmediateTextureFilter filter,
-      bool is_repeated, const uint8_t* data) override;
+  // rex::IOverlayRenderer: called on the present thread inside D3D12Backend::EndFrameAndPresent().
+  void RenderOverlays(ImDrawData& draw_data) override;
 
-  void Begin(rex::ui::UIDrawContext& ui_draw_context, float coordinate_space_width,
-             float coordinate_space_height) override;
-  void BeginDrawBatch(const rex::ui::ImmediateDrawBatch& batch) override;
-  void Draw(const rex::ui::ImmediateDraw& draw) override;
-  void EndDrawBatch() override;
-  void End() override;
+  // Renders Kenney KB&M outline button prompts when KB&M input is active.
+  // Returns true if UI pipeline state, root signature, descriptor heaps, viewport, scissor,
+  // constants, and sampler remain bound on the command list.
+  bool RenderPromptGlyphs();
+
+  // Renders Crackdown 2's custom Agency HUD cursor directly onto the backbuffer.
+  void RenderCustomCursor(bool state_already_bound = false);
+
+  // Thread-safe texture API for RexLiveless Guide (callable from UI thread or render thread).
+  ImTextureID CreateTexture(uint32_t width, uint32_t height, const uint8_t* rgba);
+  void DestroyTexture(ImTextureID texture);
 
  private:
+  struct OverlayTexture {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    ComPtr<ID3D12Resource> resource;
+    DescriptorHandle srv{};
+    std::vector<uint8_t> pending_rgba;  // Uploaded on next RenderOverlays()
+    bool uploaded = false;
+  };
+
+  struct RetiredTexture {
+    uint64_t retire_frame = 0;
+    std::unique_ptr<OverlayTexture> tex;
+  };
+
   bool EnsurePipeline();
+  void UploadTextureOnRenderThread(OverlayTexture& tex);
+  void ProcessPendingTextureOps();
+  void ProcessImGuiTextureUpdates(ImDrawData& draw_data);
 
   ComPtr<ID3D12RootSignature> root_sig_;
   ComPtr<ID3D12PipelineState> pso_triangles_;
-  ComPtr<ID3D12PipelineState> pso_lines_;
   DescriptorHandle default_white_srv_{};
   ComPtr<ID3D12Resource> default_white_tex_;
   DescriptorHandle sampler_linear_clamp_{};
-  DescriptorHandle sampler_linear_wrap_{};
-  DescriptorHandle sampler_point_clamp_{};
-  DescriptorHandle sampler_point_wrap_{};
 
-  bool batch_has_indices_ = false;
+  std::mutex tex_mutex_;
+  uint64_t next_tex_id_ = 1;
+  std::unordered_map<ImTextureID, std::unique_ptr<OverlayTexture>> textures_;
+  std::vector<ImTextureID> pending_upload_ids_;
+  std::vector<ImTextureID> pending_destroy_ids_;
+  std::deque<RetiredTexture> retired_textures_;
+
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+  std::unordered_map<std::string, ImTextureID, TransparentStringHash, std::equal_to<>>
+      glyph_tex_cache_;
+  std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> glyph_missing_cache_;
+  std::vector<crackdown2::PromptRenderQuad> prompt_quads_;
+  std::vector<ImTextureID> prompt_tex_ids_;
+
   bool pipeline_ready_ = false;
-  float proj_scale_x_ = 0.0f;
-  float proj_scale_y_ = 0.0f;
+  uint64_t overlay_frame_ = 0;
 };
 
 }  // namespace crackdown2::renderer

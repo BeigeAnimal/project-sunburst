@@ -1,12 +1,12 @@
 # Builds the standalone Crackdown 2 beta ZIP from the current release build (same checks as Crackdown 1's
-# tools/package-beta.ps1, without the launcher). Usage: powershell -File tools/package-beta.ps1 -Version 0.5.0
+# tools/package-beta.ps1, without the launcher). Usage: powershell -File tools/package-beta.ps1 -Version V0.0.1
 # Build first: build-sdk.bat, then build-cd2.bat. This script does not publish anything.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$')][string]$Version,
     # Single-game launcher build folder (crackdown-recomp launcher, LAUNCHER_GAME=cd2). Also builds the app-launcher
-    # ZIP Crackdown2-Windows-<version>.zip (Quiver): the launcher at the top, this package in cd2\. Its name must not
-    # start with Crackdown2Recomp-: the combined launcher refuses a release with two ZIPs of its prefix.
+    # ZIP ProjectSunburst-Windows-<version>.zip (Quiver): the launcher at the top, this package in cd2\. Its name must not
+    # start with ProjectSunburstRuntime-: the combined launcher refuses a release with two ZIPs of its prefix.
     [string]$Launcher,
     # A full release (tag v<version>): no "beta" in the ZIP name or VERSION.txt.
     [switch]$Stable
@@ -16,7 +16,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 $sdk = Join-Path $repo 'sdk'
 $output = Join-Path $repo 'out/packages'
 $channel = if ($Stable) { '' } else { 'beta' }
-$packageName = "Crackdown2Recomp-$channel$Version"
+$packageName = "ProjectSunburstRuntime-$channel$Version"
 $stage = Join-Path $output $packageName
 $zip = Join-Path $output "$packageName.zip"
 
@@ -43,8 +43,11 @@ function Assert-ReleaseTree {
     try {
         $env:GIT_INDEX_FILE = $scratch
         Invoke-Checked git @('-c','core.excludesFile=','-C',$sdk,'read-tree','HEAD')
-        foreach ($patch in Get-ChildItem (Join-Path $repo 'patches/sdk') -Filter '*.patch' | Sort-Object Name) {
-            Invoke-Checked git @('-c','core.excludesFile=','-C',$sdk,'apply','--unidiff-zero','--cached',$patch.FullName)
+        $patchDir = Join-Path $repo 'patches/sdk'
+        if (Test-Path -LiteralPath $patchDir -PathType Container) {
+            foreach ($patch in Get-ChildItem -LiteralPath $patchDir -Filter '*.patch' | Sort-Object Name) {
+                Invoke-Checked git @('-c','core.excludesFile=','-C',$sdk,'apply','--unidiff-zero','--cached',$patch.FullName)
+            }
         }
         Invoke-Checked git @('-c','core.excludesFile=','-C',$sdk,'diff','--exit-code','--stat','--ignore-submodules=dirty')
     } finally {
@@ -62,17 +65,17 @@ $bin = Join-Path $sdk 'out/install/win-amd64/bin'
 $cache = Get-Content (Join-Path $gameBuild 'CMakeCache.txt') -Raw
 if ($cache -notmatch '(?m)^CMAKE_BUILD_TYPE:STRING=Release\r?$') { throw 'Game build is not Release' }
 # The exe must be newer than every source file and SDK DLL, or the package would ship a stale build.
-$exe = Get-Item (Join-Path $gameBuild 'crackdown2.exe')
+$exe = Get-Item (Join-Path $gameBuild 'ProjectSunburst-Game.exe')
 foreach ($dll in 'rexruntime.dll','rexgpu-xenos.dll') {
     if ((Get-FileHash (Join-Path $bin $dll)).Hash -ne (Get-FileHash (Join-Path $gameBuild $dll)).Hash) { throw "$dll in the game build differs from the SDK install; rebuild" }
 }
 $newer = Get-ChildItem (Join-Path $repo 'crackdown2/src'), (Join-Path $repo 'crackdown2/config') -Recurse -File | Where-Object LastWriteTime -gt $exe.LastWriteTime
-if ($newer) { throw "Sources are newer than crackdown2.exe; run build-cd2.bat:`n$($newer.FullName -join "`n")" }
+if ($newer) { throw "Sources are newer than ProjectSunburst-Game.exe; run build-cd2.bat:`n$($newer.FullName -join "`n")" }
 
 New-Item -ItemType Directory -Path $stage | Out-Null
 # Fixed allowlist: never copy a build directory, game dump, generated sources or config.
 foreach ($file in @(
-    (Join-Path $gameBuild 'crackdown2.exe'),
+    (Join-Path $gameBuild 'ProjectSunburst-Game.exe'),
     (Join-Path $bin 'rexruntime.dll'),
     (Join-Path $bin 'rexgpu-xenos.dll'),
     (Join-Path $repo 'tools/game-manifest.txt'),
@@ -104,7 +107,7 @@ foreach ($relative in @('libmspack/libmspack/COPYING.LIB','disruptorplus/LICENSE
 $sdkVersion = Git-Text $sdk @('describe','--tags','--always')
 $repoVersion = Git-Text $repo @('describe','--tags','--always')
 $patchList = Get-ChildItem (Join-Path $repo 'patches/sdk') -Filter '*.patch' | Sort-Object Name | ForEach-Object { "$($_.Name) SHA256=$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" }
-@(("Crackdown 2 Recomp $channel $Version" -replace '  ',' '), "Repo: $repoVersion", "SDK: $sdkVersion", 'Applied patches:', $patchList) | Set-Content (Join-Path $stage 'VERSION.txt') -Encoding UTF8
+@(("Project Sunburst $channel $Version" -replace '  ',' '), "Repo: $repoVersion", "SDK: $sdkVersion", 'Applied patches:', $patchList) | Set-Content (Join-Path $stage 'VERSION.txt') -Encoding UTF8
 
 # Every non-system import of the exe and DLLs must be in the package (Windows CRT is a documented prerequisite).
 $llvm = Join-Path $env:ProgramFiles 'LLVM/bin/llvm-readobj.exe'
@@ -130,13 +133,18 @@ foreach ($file in Get-ChildItem $stage -Recurse -File) {
 # writes '\').
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 function New-PackageZip([string]$Folder, [string]$Name, [string]$Path) {
+    $ok = $false
     $archive = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in Get-ChildItem $Folder -Recurse -File | Sort-Object FullName) {
+        foreach ($file in Get-ChildItem -LiteralPath $Folder -Recurse -File | Sort-Object FullName) {
             $entry = $Name + '/' + $file.FullName.Substring($Folder.Length + 1).Replace('\', '/')
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
         }
-    } finally { $archive.Dispose() }
+        $ok = $true
+    } finally {
+        $archive.Dispose()
+        if (-not $ok) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+    }
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $(Split-Path $Path -Leaf)" | Set-Content -LiteralPath "$Path.sha256" -Encoding ASCII
 }
@@ -144,22 +152,25 @@ New-PackageZip $stage $packageName $zip
 Write-Output "Created local beta package: $zip"
 
 if ($Launcher) {
-    $windowsName = "Crackdown2-Windows-$Version"
+    $windowsName = "ProjectSunburst-Windows-$Version"
     $windowsStage = Join-Path $output $windowsName
     $windowsZip = Join-Path $output "$windowsName.zip"
     if ((Test-Path -LiteralPath $windowsStage) -or (Test-Path -LiteralPath $windowsZip)) { throw 'This Windows package version already exists' }
-    $launcherExe = Join-Path $Launcher 'Crackdown2Recomp.exe'
-    if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) { throw "No Crackdown2Recomp.exe in $Launcher (build the launcher with -DLAUNCHER_GAME=cd2)" }
+    $launcherExe = Join-Path $Launcher 'ProjectSunburst.exe'
+    if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) { throw "No ProjectSunburst.exe in $Launcher (build the launcher with -DLAUNCHER_GAME=cd2)" }
     New-Item -ItemType Directory -Path $windowsStage | Out-Null
     # Exactly one exe at the top: app launchers start the only one there.
     Copy-Item -LiteralPath $launcherExe -Destination $windowsStage
     Copy-Item -LiteralPath (Join-Path $Launcher 'assets') -Destination $windowsStage -Recurse
     Copy-Item -LiteralPath (Join-Path $Launcher 'LICENSES') -Destination $windowsStage -Recurse
     Copy-Item -LiteralPath (Join-Path $repo 'tools/windows-README.txt') -Destination (Join-Path $windowsStage 'README.txt')
+    if (Test-Path -LiteralPath (Join-Path $repo 'recomplauncher.json') -PathType Leaf) {
+        Copy-Item -LiteralPath (Join-Path $repo 'recomplauncher.json') -Destination (Join-Path $windowsStage 'recomplauncher.json')
+    }
     # The game in cd2\, the layout the combined launcher installs, without the Python setup (the launcher installs).
     $cd2 = Join-Path $windowsStage 'cd2'
     New-Item -ItemType Directory -Path $cd2 | Out-Null
-    foreach ($name in 'crackdown2.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'game-manifest.txt', 'VERSION.txt') {
+    foreach ($name in 'ProjectSunburst-Game.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'game-manifest.txt', 'VERSION.txt') {
         Copy-Item -LiteralPath (Join-Path $stage $name) -Destination $cd2
     }
     Copy-Item -LiteralPath $licenses -Destination $cd2 -Recurse

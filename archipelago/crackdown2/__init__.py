@@ -1,6 +1,6 @@
 """Crackdown 2: agility, hidden and (optionally) audio-log pickups are checks; skills are items.
 
-The game client is built into the Crackdown 2 Recomp executable. data/catalog.json is the same file the
+The game client is built into the Project Sunburst executable. data/catalog.json is the same file the
 executable embeds (crackdown2/ap/catalog.json), so item and location IDs cannot drift. First-version logic is
 one region; each pickup's "agility" field (native Agility level it needs, from tools/re/make_ap_catalog.py) is the
 rule, so playtest corrections go into the shared catalog.
@@ -15,7 +15,10 @@ from worlds.LauncherComponents import Component, Type, components
 from .client import launch_client
 from .options import AgilityLogic, Crackdown2Options, option_groups
 
-CATALOG = json.loads(pkgutil.get_data(__name__, "data/catalog.json"))
+_CATALOG_BYTES = pkgutil.get_data(__name__, "data/catalog.json")
+if _CATALOG_BYTES is None:
+    raise FileNotFoundError("Missing bundled archipelago/crackdown2/data/catalog.json")
+CATALOG = json.loads(_CATALOG_BYTES)
 SKILLS = {f"Progressive {s['name']}": s for s in CATALOG["skills"]}
 FILLER = "Agency Commendation"
 GAME = "Crackdown 2"
@@ -64,7 +67,7 @@ class Crackdown2Web(WebWorld):
     option_groups = option_groups
     tutorials = [Tutorial(
         "Multiworld Setup Guide",
-        "Install Crackdown 2 Recomp and connect it to an Archipelago room.",
+        "Install Project Sunburst and connect it to an Archipelago room.",
         "English", "setup_en.md", "setup/en", ["Jerrod"],
     )]
 

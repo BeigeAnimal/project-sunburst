@@ -1,5 +1,7 @@
 # Next steps
 
+> **Note:** Archived October 2026 planning note retained for historical context. Most items below are superseded — see [README.md](../README.md) for current Project Sunburst status, features, and setup instructions.
+
 1. **Press Start and into the city.** Replay Crackdown 1's runtime-gap checklist (playbook "Runtime gaps"): inline event resets, `XMountUtilityDrive` HDD cache, XAudio mix barrier, NaN `vrsqrtefp` (patch 0002 is in the stack). Find the CD2 addresses by instruction pattern; every hook cites guest address, disassembly and a Xenia trace or screenshot.
 2. **Port quality**, in the Crackdown 1 order: render correctness (readback_resolve, occlusion), 60 fps (frame-cap global, sim clock, ground snap), PC options.
 3. **Launcher: one launcher with a game selector.** Decision (default, 2026-10-18): extend the existing Crackdown 1 launcher with one tab per game instead of a second launcher. The launcher core is already game-agnostic where it matters: ISO verification (`core.cpp` Image/verify, manifest lines), profiles, TOML edits, update check. Per-game data: game name, expected XEX hash, `game-manifest.txt`, exe name, user folder, art source (XZP entries), and a title-update step (CD2 needs the TU extracted next to the game and `--update_data_root`; the launcher's STFS code from `dlc.cpp` can read the update package). Work items: (a) `GameProfile` struct and a selector row on HOME, (b) per-game manifest and hashes, (c) TU/DLC install step for CD2, (d) CD2 art extraction.

@@ -40,8 +40,9 @@ std::string Catalog::LocationName(int64_t id) const {
 }
 
 const Pickup* Catalog::ByLocation(int64_t id) const {
-  for (const auto& [ordinal, p] : pickups)
-    if (p.id == id) return &p;
+  if (auto oid = pickup_ordinal_by_id.find(id); oid != pickup_ordinal_by_id.end()) {
+    if (auto it = pickups.find(oid->second); it != pickups.end()) return &it->second;
+  }
   return nullptr;
 }
 
@@ -84,6 +85,7 @@ Catalog ParseCatalog(std::string_view text) {
                 std::all_of(p.position.begin(), p.position.end(), [](float v) { return std::isfinite(v); }) &&
                 c.pickups.emplace(p.ordinal, p).second,
             "Invalid AP catalog pickup");
+    c.pickup_ordinal_by_id.emplace(p.id, p.ordinal);
   }
   Require(c.pickups.size() == kRegistrySize, "Incomplete AP catalog");
   for (const auto& o : j.at("races")) {
@@ -96,6 +98,7 @@ Catalog ParseCatalog(std::string_view text) {
     const auto& pos = o.at("position");
     r.position = {pos.at(0).get<float>(), pos.at(1).get<float>(), pos.at(2).get<float>()};
     Require((r.kind == "road" || r.kind == "rooftop") && r.ordinal < kRaceCount && r.guid.size() == 32 &&
+                std::all_of(r.position.begin(), r.position.end(), [](float v) { return std::isfinite(v); }) &&
                 !items.contains(r.id) && ids.insert(r.id).second && c.races.emplace(r.ordinal, r).second,
             "Invalid AP catalog race");
   }
@@ -104,10 +107,14 @@ Catalog ParseCatalog(std::string_view text) {
     Objective x;
     x.id = o.at("id").get<int64_t>();
     x.index = o.at("index").get<uint32_t>();
-    x.iface_vt = static_cast<uint32_t>(std::stoul(o.at("iface_vt").get<std::string>(), nullptr, 16));
+    const auto vt_str = o.at("iface_vt").get<std::string>();
+    size_t consumed = 0;
+    const unsigned long vt_val = std::stoul(vt_str, &consumed, 16);
+    x.iface_vt = static_cast<uint32_t>(vt_val);
     x.kind = o.at("kind").get<std::string>();
     x.name = o.at("name").get<std::string>();
-    Require((x.kind == "tactical" || x.kind == "absorption" || x.kind == "breach") && x.index < kCampaignSize &&
+    Require(consumed == vt_str.size() && x.iface_vt != 0 &&
+                (x.kind == "tactical" || x.kind == "absorption" || x.kind == "breach") && x.index < kCampaignSize &&
                 !items.contains(x.id) && ids.insert(x.id).second && c.objectives.emplace(x.index, x).second,
             "Invalid AP catalog objective");
   }
@@ -152,9 +159,13 @@ void ValidateStoredContract(const Catalog& catalog, const Contract& c) {
               c.filler_item == catalog.filler_item && c.goal == "max_skills",
           "Stored catalog/skills differ from the embedded catalog");
   bool any_option = false;
-  for (int bits = 0; bits < 64; ++bits)
-    any_option |= c.locations == catalog.Locations({bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8),
-                                                    bool(bits & 16), bool(bits & 32)});
+  for (int bits = 0; bits < 64; ++bits) {
+    if (c.locations == catalog.Locations({bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8),
+                                          bool(bits & 16), bool(bits & 32)})) {
+      any_option = true;
+      break;
+    }
+  }
   Require(any_option, "Stored locations differ from the embedded catalog");
 }
 }  // namespace crackdown2::ap

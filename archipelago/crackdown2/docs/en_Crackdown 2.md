@@ -2,7 +2,8 @@
 
 ## What does randomization do to this game?
 
-Checks are sent when you collect agility orbs, hidden orbs (optional) and audio logs (optional). Your Progressive
+Checks are sent when you collect agility orbs (500), and optionally hidden orbs (300), audio logs (52), road and
+rooftop races (30), tactical locations (27), absorption units (27), and freak breaches (25). Your Progressive
 Skills (Agility, Driving, Explosives, Strength, Firearms) come from the multiworld instead of from orbs and
 experience: gameplay XP is turned off on a randomized save.
 
@@ -17,5 +18,5 @@ straight away.
 
 ## Which version of the game is supported?
 
-Only the Crackdown 2 Recomp PC port with title update 0.0.5.1, installed from your own dump. Original hardware
+Only the Project Sunburst PC port with title update 0.0.5.1, installed from your own dump. Original hardware
 and emulators are not supported.

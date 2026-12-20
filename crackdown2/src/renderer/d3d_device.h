@@ -5,9 +5,12 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "renderer/aa_pass.h"
+#include "renderer/ao_pass.h"
 #include "renderer/d3d12_backend.h"
 #include "renderer/d3d_types.h"
 #include "renderer/shader_cache.h"
@@ -69,6 +72,11 @@ struct GuestSurface {
   uint32_t guest_obj = 0;
   uint32_t width = 1280;
   uint32_t height = 720;
+  uint32_t phys_width = 1280;
+  uint32_t phys_height = 720;
+  float scale_x = 1.0f;
+  float scale_y = 1.0f;
+  bool scaled = false;
   uint32_t tile_height = 0;  // Original per-tile height (e.g. 242) when upgraded to full half-res (360)
   uint32_t xenos_format = GPUTEXTUREFORMAT_8_8_8_8;
   DXGI_FORMAT dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -89,6 +97,14 @@ struct GuestVertexDecl {
   uint32_t expanded_stride = 0;
   bool has_int_elements = false;
   uint64_t hash = 0;
+  // Precomputed 16-bit pair swap masks (CopySwap32 swaps adjacent 16-bit lanes).
+  uint32_t sw_pos = 0;
+  uint32_t sw_tc = 0;
+  uint32_t sw_nrm = 0;
+  uint32_t sw_bin = 0;
+  uint32_t sw_tan = 0;
+  uint32_t sw_bw = 0;
+  uint32_t sint_tc = 0;
 };
 
 struct GuestShader {
@@ -246,6 +262,116 @@ class NativeD3DDevice {
 
   void LogStats(const char* reason);
 
+  // Live display mode presets: 0=FULLSCREEN, 1=BORDERLESS, 2=WINDOWED.
+  static constexpr uint32_t kDisplayModePresetCount = 3;
+  // Maximum selectable monitors in the in-game graphics menu.
+  static constexpr uint32_t kMaxMonitorPresets = 8;
+  // Live internal rendering resolution presets: 0=AUTO, 1=480p, 2=720p, 3=1080p, 4=1440p, 5=4K.
+  static constexpr uint32_t kResolutionPresetCount = 6;
+  // Live aspect ratio presets: 0=AUTO (window), 1=4:3, 2=16:9, 3=16:10, 4=21:9, 5=32:9.
+  static constexpr uint32_t kAspectRatioPresetCount = 6;
+  // Live FOV presets: 0=90%, 1=95%, 2=DEFAULT (100%), 3=105%, 4=110%, 5=115%, 6=120%, 7=130%.
+  static constexpr uint32_t kFovPresetCount = 8;
+  // Live render distance presets: 0=DEFAULT (1x), 1=2X, 2=4X, 3=6X, 4=8X.
+  static constexpr uint32_t kRenderDistancePresetCount = 5;
+  // Live shadow resolution presets: 0=DEFAULT (matches internal res), 1=XBOX (1x), 2=2X, 3=3X, 4=4X.
+  static constexpr uint32_t kShadowResPresetCount = 5;
+  // Live shadow distance presets: 0=DEFAULT (1x), 1=1.5X, 2=2X, 3=3X, 4=4X.
+  static constexpr uint32_t kShadowDistPresetCount = 5;
+  // Live anisotropic filtering presets: 0=XBOX, 1=2X, 2=4X, 3=8X, 4=16X.
+  static constexpr uint32_t kAnisoPresetCount = 5;
+  // Live anti-aliasing presets: 0=OFF, 1=FXAA, 2=SMAA, 3=DLAA (NVIDIA RTX DLAA), 4=FSRAA,
+  // 5=XESS AA (Intel XeSS Native AA).
+  static constexpr uint32_t kAntiAliasingPresetCount = 6;
+  // Live RCAS sharpness presets: 0=OFF, 1=20%, 2=40%, 3=60%, 4=80%, 5=100%.
+  static constexpr uint32_t kSharpnessPresetCount = 6;
+  // Live ambient occlusion presets: 0=OFF, 1=SSAO, 2=CACAO, 3=HBAO+.
+  static constexpr uint32_t kAoPresetCount = 4;
+  // Live refresh rate presets: 0=AUTO, 1=30, 2=60, 3=90, 4=120, 5=144, 6=165, 7=240, 8=UNCAPPED.
+  static constexpr uint32_t kRefreshRatePresetCount = 9;
+  // Live VSync presets: 0=OFF, 1=ON.
+  static constexpr uint32_t kVsyncPresetCount = 2;
+  void LoadGraphicsSettings(const std::filesystem::path& user_data_root);
+  void SetDisplayModePreset(uint32_t preset);
+  uint32_t GetDisplayModePreset() const {
+    return display_mode_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetDisplayModePresetName(uint32_t preset);
+  void SetMonitorPreset(uint32_t preset);
+  uint32_t GetMonitorPreset() const {
+    return pending_monitor_preset_.load(std::memory_order_acquire);
+  }
+  uint32_t GetMonitorCount() const;
+  std::string GetMonitorPresetLabel(uint32_t preset) const;
+  void SetResolutionPreset(uint32_t preset);
+  uint32_t GetResolutionPreset() const {
+    return pending_res_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetResolutionPresetName(uint32_t preset);
+  void SetAspectRatioPreset(uint32_t preset);
+  uint32_t GetAspectRatioPreset() const {
+    return pending_aspect_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetAspectRatioPresetName(uint32_t preset);
+  void SetFovPreset(uint32_t preset);
+  uint32_t GetFovPreset() const {
+    return fov_preset_.load(std::memory_order_acquire);
+  }
+  float GetFovMultiplier() const;
+  static const char* GetFovPresetName(uint32_t preset);
+  float GetEffectiveAspectRatio() const;
+  void GetPresentViewportRect(uint32_t bw, uint32_t bh, float& dst_x, float& dst_y,
+                              float& dst_w, float& dst_h) const;
+  void SetRenderDistancePreset(uint32_t preset);
+  uint32_t GetRenderDistancePreset() const {
+    return render_distance_preset_.load(std::memory_order_acquire);
+  }
+  float GetRenderDistanceMultiplier() const;
+  static const char* GetRenderDistancePresetName(uint32_t preset);
+  void SetShadowResPreset(uint32_t preset);
+  uint32_t GetShadowResPreset() const {
+    return pending_shadow_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetShadowResPresetName(uint32_t preset);
+  void SetShadowDistPreset(uint32_t preset);
+  uint32_t GetShadowDistPreset() const {
+    return shadow_dist_preset_.load(std::memory_order_acquire);
+  }
+  float GetShadowDistMultiplier() const;
+  static const char* GetShadowDistPresetName(uint32_t preset);
+  void SetAnisoPreset(uint32_t preset);
+  uint32_t GetAnisoPreset() const {
+    return aniso_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetAnisoPresetName(uint32_t preset);
+  void SetAntiAliasingPreset(uint32_t preset);
+  uint32_t GetAntiAliasingPreset() const {
+    return aa_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetAntiAliasingPresetName(uint32_t preset);
+  void SetSharpnessPreset(uint32_t preset);
+  uint32_t GetSharpnessPreset() const {
+    return sharpness_preset_.load(std::memory_order_acquire);
+  }
+  float GetSharpnessAmount() const;
+  static const char* GetSharpnessPresetName(uint32_t preset);
+  void SetAoPreset(uint32_t preset);
+  uint32_t GetAoPreset() const {
+    return ao_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetAoPresetName(uint32_t preset);
+  void SetRefreshRatePreset(uint32_t preset);
+  uint32_t GetRefreshRatePreset() const {
+    return refresh_rate_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetRefreshRatePresetName(uint32_t preset);
+  static int32_t GetRefreshRatePresetHz(uint32_t preset);
+  void SetVsyncPreset(uint32_t preset);
+  uint32_t GetVsyncPreset() const {
+    return vsync_preset_.load(std::memory_order_acquire);
+  }
+  static const char* GetVsyncPresetName(uint32_t preset);
+
  private:
   NativeD3DDevice() = default;
 
@@ -260,8 +386,23 @@ class NativeD3DDevice {
   ID3D12PipelineState* GetOrCreatePso(const CompiledShader& vs, const CompiledShader* ps,
                                       const GuestVertexDecl* decl, uint32_t prim_type,
                                       const DXGI_FORMAT rt_formats[4], uint32_t num_rts,
-                                      DXGI_FORMAT ds_format);
-  void BindRenderTargetsAndViewport();
+                                      DXGI_FORMAT ds_format,
+                                      const GuestSurface* ds_surf = nullptr);
+  void EnsurePsoLibraryInitialized();
+  void FlushPsoLibrary();
+  bool ShouldScaleSurface(uint32_t w, uint32_t h) const;
+  bool IsShadowMapSurface(uint32_t w, uint32_t h, bool is_depth) const;
+  float EffectiveShadowScale() const;
+  static uint32_t ScaleDim(uint32_t v, float s);
+  uint32_t ScaleX(uint32_t v) const;
+  uint32_t ScaleY(uint32_t v) const;
+  void ApplyPendingResolutionChange();
+  void SaveGraphicsSettings() const;
+  void BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[4], GuestSurface* ds_surf);
+  bool AllocateStaticBuffer(ID3D12GraphicsCommandList* cmd, uint32_t alloc_bytes,
+                            ID3D12Resource* src_upload_buf, uint64_t src_upload_off,
+                            uint32_t copy_bytes, ComPtr<ID3D12Resource>& out_owned,
+                            D3D12_GPU_VIRTUAL_ADDRESS& out_gpu_addr);
   void EnsureDefaultSamplers();
   void BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd, const CompiledShader& vs,
                               const GuestVertexDecl* decl, uint32_t min_vtx_span,
@@ -313,6 +454,25 @@ class NativeD3DDevice {
   uint32_t completed_fence_addr_ = 0;
   uint32_t guest_width_ = 1280;
   uint32_t guest_height_ = 720;
+  std::filesystem::path graphics_ini_path_;
+  uint32_t monitor_preset_ = 0;
+  std::atomic<uint32_t> pending_monitor_preset_{0};
+  uint32_t res_preset_ = 0;  // 0=AUTO, 1=480p, 2=720p, 3=1080p, 4=1440p, 5=4K
+  std::atomic<uint32_t> pending_res_preset_{0};
+  uint32_t last_auto_mon_w_ = 0;
+  uint32_t last_auto_mon_h_ = 0;
+  uint32_t aspect_preset_ = 0;  // 0=AUTO, 1=4:3, 2=16:9, 3=16:10, 4=21:9, 5=32:9
+  std::atomic<uint32_t> pending_aspect_preset_{0};
+  uint32_t last_observed_win_w_ = 0;
+  uint32_t last_observed_win_h_ = 0;
+  uint64_t last_win_resize_swap_ = 0;
+  std::atomic<uint32_t> render_distance_preset_{0};  // 0=DEFAULT, 1=2X, 2=4X, 3=6X, 4=8X
+  uint32_t shadow_preset_ = 0;  // 0=DEFAULT, 1=XBOX, 2=2X, 3=3X, 4=4X
+  std::atomic<uint32_t> pending_shadow_preset_{0};
+  std::atomic<uint32_t> shadow_dist_preset_{0};  // 0=DEFAULT, 1=1.5X, 2=2X, 3=3X, 4=4X
+  std::atomic<uint32_t> aniso_preset_{0};  // 0=XBOX, 1=2X, 2=4X, 3=8X, 4=16X
+  float render_scale_x_ = 1.0f;
+  float render_scale_y_ = 1.0f;
   uint32_t next_fence_ = 1;
   uint32_t last_resolved_tex_ = 0;
 
@@ -330,22 +490,68 @@ class NativeD3DDevice {
   std::unordered_map<uint32_t, GuestVertexDecl> vertex_decls_;
   std::unordered_map<uint32_t, GuestShader> shaders_;
   std::unordered_map<uint32_t, GuestQuery> queries_;
+  std::vector<uint8_t> pso_library_blob_;  // must outlive pso_library_
+  ComPtr<ID3D12PipelineLibrary> pso_library_;
+  bool pso_library_init_tried_ = false;
+  bool pso_library_dirty_ = false;
+  uint64_t pso_library_dirty_swap_ = 0;
+  uint64_t stat_pso_lib_hits_ = 0;
+  uint64_t stat_pso_lib_misses_ = 0;
   std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pso_cache_;
+  struct HotPsoEntry {
+    uint64_t key_words[16]{};
+    size_t key_size = 0;
+    ID3D12PipelineState* pso = nullptr;
+  };
+  static constexpr size_t kHotPsoSlots = 8;
+  HotPsoEntry hot_pso_cache_[kHotPsoSlots]{};
+
+  struct StaticBufferArena {
+    ComPtr<ID3D12Resource> resource;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_base = 0;
+    uint32_t capacity = 0;
+    uint32_t cursor = 0;
+  };
+  std::vector<StaticBufferArena> static_buffer_arenas_;
 
   struct CachedGpuBuffer {
-    ComPtr<ID3D12Resource> resource;
+    ComPtr<ID3D12Resource> resource;  // non-null only for oversized (>4 MB) dedicated buffers
     D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
     uint32_t data_addr = 0;
     uint32_t capacity = 0;
     uint32_t hashed_src_bytes = 0;
     uint64_t content_hash = 0;
+    uint64_t created_frame = UINT64_MAX;
     uint64_t last_checked_frame = UINT64_MAX;
     uint64_t last_changed_frame = UINT64_MAX;
+    uint32_t unchanged_frames = 0;
     bool is_dynamic = false;
-    std::unordered_map<uint64_t, uint32_t> max_vtx_cache;
+    std::unordered_map<uint64_t, uint64_t> max_vtx_cache;
   };
   std::unordered_map<uint64_t, CachedGpuBuffer> static_ib_cache_;
   std::unordered_map<uint64_t, CachedGpuBuffer> static_vb_cache_;
+  struct HotBufSlot {
+    uint64_t key = UINT64_MAX;
+    CachedGpuBuffer* entry = nullptr;
+  };
+  std::array<HotBufSlot, 64> hot_ib_cache_{};
+  std::array<HotBufSlot, 64> hot_vb_cache_{};
+  CachedGpuBuffer* LookupStaticIb(uint64_t key) {
+    auto& slot = hot_ib_cache_[(key ^ (key >> 6) ^ (key >> 12)) & 63u];
+    if (slot.entry && slot.key == key) return slot.entry;
+    CachedGpuBuffer* ptr = &static_ib_cache_[key];
+    slot.key = key;
+    slot.entry = ptr;
+    return ptr;
+  }
+  CachedGpuBuffer* LookupStaticVb(uint64_t key) {
+    auto& slot = hot_vb_cache_[(key ^ (key >> 6) ^ (key >> 12)) & 63u];
+    if (slot.entry && slot.key == key) return slot.entry;
+    CachedGpuBuffer* ptr = &static_vb_cache_[key];
+    slot.key = key;
+    slot.entry = ptr;
+    return ptr;
+  }
   std::unordered_map<uint32_t, std::vector<uint64_t>> static_ib_keys_by_addr_;
   std::unordered_map<uint32_t, std::vector<uint64_t>> static_vb_keys_by_addr_;
   std::unordered_map<uint32_t, uint32_t> buffer_lock_counts_;
@@ -384,11 +590,11 @@ class NativeD3DDevice {
   DescriptorHandle default_sampler_{};
   DescriptorHandle point_sampler_{};
   // Per-fetch-constant samplers (address modes + filters from CDevice texture fetch constants).
-  std::unordered_map<uint32_t, DescriptorHandle> sampler_cache_;
-  std::array<uint32_t, 20> last_sampler_key_{};
+  std::unordered_map<uint64_t, DescriptorHandle> sampler_cache_;
+  std::array<uint64_t, 20> last_sampler_key_{};
   std::array<uint32_t, 20> last_sampler_idx_{};
   std::array<bool, 20> last_sampler_valid_{};
-  uint32_t GetFetchSamplerIndex(uint32_t fetch_slot);
+  uint32_t GetFetchSamplerIndex(uint32_t fetch_slot, uint32_t aniso_preset_override = UINT32_MAX);
   DescriptorHandle default_null_srv_{};
   DescriptorHandle default_null_srv_3d_{};
   DescriptorHandle default_null_srv_cube_{};
@@ -403,14 +609,51 @@ class NativeD3DDevice {
   std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> blit_psos_;
   bool blit_ready_ = false;
 
+  // Live post-process Ambient Occlusion (SSAO / CACAO / HBAO+) & Anti-Aliasing (FXAA / SMAA / DLAA / FSRAA / XeSS AA)
+  AOPass ao_pass_;
+  std::atomic<uint32_t> ao_preset_{0u};  // 0=OFF, 1=SSAO, 2=CACAO, 3=HBAO+
+  std::atomic<uint32_t> display_mode_preset_{2u};  // 0=FULLSCREEN, 1=BORDERLESS, 2=WINDOWED
+  std::atomic<uint32_t> refresh_rate_preset_{0u};  // 0=AUTO, 1=30..7=240, 8=UNCAPPED
+  std::atomic<uint32_t> vsync_preset_{0u};         // 0=OFF, 1=ON
+  std::atomic<uint32_t> fov_preset_{2u};           // 2=DEFAULT (1.0x)
+  AAPass aa_pass_;
+  std::atomic<uint32_t> aa_preset_{0u};  // 0=OFF, 1=FXAA, 2=SMAA, 3=DLAA, 4=FSRAA, 5=XESS AA
+  std::atomic<uint32_t> sharpness_preset_{0u};  // 0=OFF, 1=20%..5=100%
+  std::atomic<bool> aa_reset_history_{true};
+  bool dlaa_jitter_active_ = false;
+  float dlaa_jitter_x_ = 0.0f;
+  float dlaa_jitter_y_ = 0.0f;
+  uint32_t cur_frame_depth_surf_ = 0;
+  bool cur_frame_ao_applied_ = false;
+  bool cur_frame_aa_applied_ = false;
+  bool cur_frame_sharp_applied_ = false;
+  bool cur_frame_has_vp_ = false;
+  bool prev_frame_has_vp_ = false;
+  float cur_frame_vp_[16]{};
+  float prev_frame_vp_[16]{};
+
   // Per-frame constant-buffer deduplication cache (avoids redundant 8.5 KB uploads per draw)
   uint64_t cb_cache_frame_ = UINT64_MAX;
   std::array<uint8_t, 256 * 16> last_vs_cb_raw_{};
   std::array<uint8_t, 224 * 16> last_ps_cb_raw_{};
   std::array<uint32_t, 128> last_sh_cb_raw_{};
+  std::array<uint32_t, 64> last_vfetch_cb_raw_{};
   D3D12_GPU_VIRTUAL_ADDRESS last_vs_cb_gpu_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS last_ps_cb_gpu_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS last_sh_cb_gpu_ = 0;
+  D3D12_GPU_VIRTUAL_ADDRESS last_vfetch_cb_gpu_ = 0;
+  uint32_t last_vs_cb_bytes_ = 0;
+  uint32_t last_ps_cb_bytes_ = 0;
+  // 1-slot hot lookup caches (invalidated on ResourceRelease) to cut per-draw map lookups.
+  uint32_t hot_vs_addr_ = 0;
+  GuestShader* hot_vs_ptr_ = nullptr;
+  uint32_t hot_ps_addr_ = 0;
+  GuestShader* hot_ps_ptr_ = nullptr;
+  uint32_t hot_decl_addr_ = 0;
+  const GuestVertexDecl* hot_decl_ptr_ = nullptr;
+  // Reusable scratch buffers for DrawVerticesUP(D3DPT_RECTLIST) to avoid per-draw heap allocs.
+  std::vector<uint8_t> rectlist_swap_scratch_;
+  std::vector<uint8_t> rectlist_v3_scratch_;
   uint64_t xenos_state_frame_ = UINT64_MAX;
   bool xenos_state_bound_ = false;
   uint64_t rt_state_frame_ = UINT64_MAX;
@@ -427,6 +670,31 @@ class NativeD3DDevice {
   D3D12_GPU_VIRTUAL_ADDRESS last_bound_vs_cb_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS last_bound_ps_cb_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS last_bound_sh_cb_ = 0;
+  D3D12_GPU_VIRTUAL_ADDRESS last_vf_cb_ = 0;
+  std::array<D3D12_GPU_VIRTUAL_ADDRESS, 4> last_vf_srv_{};
+  D3D12_INDEX_BUFFER_VIEW last_ibv_{};
+  std::array<D3D12_VERTEX_BUFFER_VIEW, 4> last_vbv_{};
+  inline void BindVbvIfChanged(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+                               const D3D12_VERTEX_BUFFER_VIEW& vbv) {
+    if (slot < 4u) {
+      auto& cur = last_vbv_[slot];
+      if (cur.BufferLocation == vbv.BufferLocation && cur.SizeInBytes == vbv.SizeInBytes &&
+          cur.StrideInBytes == vbv.StrideInBytes) {
+        return;
+      }
+      cur = vbv;
+    }
+    cmd->IASetVertexBuffers(slot, 1, &vbv);
+  }
+  inline void BindIbvIfChanged(ID3D12GraphicsCommandList* cmd,
+                               const D3D12_INDEX_BUFFER_VIEW& ibv) {
+    if (last_ibv_.BufferLocation == ibv.BufferLocation &&
+        last_ibv_.SizeInBytes == ibv.SizeInBytes && last_ibv_.Format == ibv.Format) {
+      return;
+    }
+    last_ibv_ = ibv;
+    cmd->IASetIndexBuffer(&ibv);
+  }
 
   struct TexSlotCache {
     uint32_t addr = 0;
@@ -448,7 +716,7 @@ class NativeD3DDevice {
     uint64_t sample_hash = 0;
   };
   uint64_t frame_vfetch_vb_frame_ = UINT64_MAX;
-  std::unordered_map<uint64_t, FrameVFetchVb> frame_vfetch_vb_cache_;
+  std::unordered_map<uint32_t, FrameVFetchVb> frame_vfetch_vb_cache_;
 
   // Diagnostic counters
   uint64_t stat_swaps_ = 0;

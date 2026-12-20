@@ -1,165 +1,137 @@
 // crackdown2 - host-side defaults the SDK leaves off
 //
-// vsync=false + fps_cap=30 (2026-10-18): the game steps its simulation a fixed 1/30 s per frame (dt = [0x832B60F8] *
-// 1/30 at 0x82114994, sub_82369AA0), so it must run at exactly 30 frames a second. With vsync on, the guest's vblank
-// waits hold that, but the SDK also sleeps on PM4 WAIT_REG_MEM polls (patch 0027 removes that) and New Game loaded
-// ~3x slower. With vsync off the game has no limiter of its own and ran too fast (Austin, PC). So vsync is off
-// and the host pacer in hooks_frametime.cpp holds 30 fps. City, 150GS save, last 30 s (PC runs crackdown2_055/056):
-// vsync on 33.33 ms avg / 35.7 ms 1% low; vsync off + fps_cap=30 33.33 / 34.1; uncapped 16.75 / 30.7 (59.7 fps).
-// An explicit --vsync=true keeps the stock path (and no cap); an explicit --fps_cap wins.
-// 60 fps default (2026-10-20): fps_cap=60 + sim_game_clock (hooks_framerate.cpp: measured step, the 16 ms sites and
-// --sim_frame_fixes). Austin's launcher playtest at 60 fps: speech, crowd anims, stairs, driving all fine.
-// --vsync=true still gives the stock 30 fps path; --fps_cap=30 keeps the clock at a 1/30 step.
-// clear_memory_page_state=false: Crackdown 1's measured fix (2026-10-17: re-uploaded ~20 MB/frame otherwise).
+// vsync=false + fps_cap=60 + sim_game_clock=true: the game steps its simulation a fixed 1/30 s per
+// frame by default; hooks_framerate.cpp drives the clock from measured frame time while
+// hooks_frametime.cpp paces frames cleanly.
 
 #include "host_tuning.h"
 
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
-#include <string_view>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/input/device_assignment.h>
-#include <rex/input/input_system.h>
-#include <rex/logging/macros.h>
-#include <rex/rex_app.h>
-#include <rex/memory/utils.h>
-#include <rex/runtime.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/user_module.h>
-#include <rex/system/xex_module.h>
-#include <rex/system/xmemory.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/platform/file.h>
+#include <rex/ppc/image.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
+
+#include "cd2_log.h"
+#include "cd2_settings.h"
 
 namespace crackdown2 {
 
-void ApplyGameDefaults() {
-  struct Default {
-    const char* name;
-    const char* value;
-  };
-  static constexpr Default kDefaults[] = {
-      {"vsync", "false"},
-      {"fps_cap", "60"},
-      {"sim_game_clock", "true"},
-      {"clear_memory_page_state", "false"},
-      // SDK patch 0027: yield instead of sleeping on PM4 WAIT_REG_MEM polls, so loads run at the vsync-off
-      // speed while vsync keeps the frame rate.
-      {"wait_reg_mem_sleep", "false"},
-      // The SDK reads every memexport draw's output back to the CPU and waits for the GPU each time (Xenia's
-      // d3d12_readback_memexport defaults to false). City spawn, uncapped, PC 2026-10-19: the GPU command
-      // thread sat in CheckSubmissionFence under IssueDraw_MemexportReadbackFullPath in 13 of 30 cdb samples;
-      // off: 69.0 -> 146.5 fps avg, 1% low 17.0 -> 8.7 ms (runs 068/071). Same image at 30 fps (072/073).
-      {"readback_memexport", "false"},
-  };
-  const bool stock_vsync = rex::cvar::GetFlagSource("vsync") != rex::cvar::Source::kDefault &&
-                           rex::cvar::Query<bool>("vsync");
-  for (const Default& d : kDefaults) {
-    const std::string_view name = d.name;
-    if (stock_vsync && (name == "vsync" || name == "fps_cap" || name == "sim_game_clock")) continue;
-    // Only where nothing else set it. GetFlagSource also reports kDefault for an unregistered flag.
-    if (rex::cvar::GetFlagSource(d.name) != rex::cvar::Source::kDefault) continue;
-    if (rex::cvar::SetFlagByName(d.name, d.value)) {
-      REXLOG_INFO("crackdown2 default: --{}={}", d.name, d.value);
-    } else {
-      REXLOG_WARN("crackdown2 default: could not set --{}={}", d.name, d.value);
-    }
-  }
-}
-
-}  // namespace crackdown2
-
-// Every physical pad drives guest user 0 (2026-10-26). The SDK gives each pad its own user index in connection order,
-// but only user 0 has a signed-in profile (xam_user.cpp). Austin's PC lists a PS4 pad first and his Xbox One S pad
-// second (cd2 log crackdown2_001), so his Start arrived as user 1 and the Press Start screen never moved on.
-// Crackdown 2 has no split screen (co-op is one player per PC), so nothing needs users 1-3.
-// --input_all_pads_user0=false gives the SDK's one-user-per-pad routing back.
-REXCVAR_DEFINE_BOOL(input_all_pads_user0, true, "Crackdown2", "Route every controller to player 1 (user 0)");
-
-namespace crackdown2 {
-
-void ApplyInputDefaults(rex::Runtime* runtime) {
-  if (!REXCVAR_GET(input_all_pads_user0) || !runtime || !runtime->input_system()) return;
-  // InputSystem is the only IInputSystem implementation (sdk input_system.h).
-  static_cast<rex::input::InputSystem*>(runtime->input_system())
-      ->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
-  REXLOG_INFO("crackdown2 default: every controller drives user 0 (--input_all_pads_user0)");
-}
-
-}  // namespace crackdown2
-
-// --dump_image=<file>: write the loaded (title-update-patched) guest image for offline analysis (string and
-// data references). Same as Crackdown 1's helper.
-REXCVAR_DEFINE_STRING(dump_image, "", "Crackdown2", "Write the loaded guest image to this file at startup");
-
-namespace crackdown2 {
-
-void DumpGuestImage(rex::Runtime* runtime) {
-  const std::string& path = REXCVAR_GET(dump_image);
-  if (path.empty() || !runtime || !runtime->kernel_state()) return;
-  auto module = runtime->kernel_state()->GetExecutableModule();
-  if (!module || !module->xex_module()) {
-    REXLOG_WARN("dump_image: no executable module");
-    return;
-  }
-  const uint32_t base = module->xex_module()->base_address();
-  const uint32_t size = module->xex_module()->image_size();
-  std::ofstream out(path, std::ios::binary);
-  out.write(reinterpret_cast<const char*>(runtime->memory()->TranslateVirtual<uint8_t*>(base)), size);
-  REXLOG_INFO("dump_image: {:08X}..{:08X} ({} bytes) -> {}", base, base + size, size, path);
-}
-
-}  // namespace crackdown2
-
-REXCVAR_DECLARE(std::string, gpu_plugin);  // SDK rex_app.cpp
-
-namespace crackdown2 {
-
-// Runs from OnPostInitLogging: after the config file has loaded (a gpu_plugin set there wins) and before the
-// plugin is chosen. Without it a start with no --gpu_plugin (the launcher's) has no GPU and stays black
-// (Austin, launcher test package 2026-10-19: "VdInitializeRingBuffer: no GPU emulation loaded"). Same as
-// Crackdown 1.
-void ApplyGpuPluginDefault() {
-  if (rex::cvar::GetFlagSource("gpu_plugin") == rex::cvar::Source::kDefault && REXCVAR_GET(gpu_plugin).empty()) {
-    rex::cvar::SetFlagByName("gpu_plugin", "xenos");
-    REXLOG_INFO("crackdown2 default: --gpu_plugin=xenos");
-  }
-}
-
-// Portable mode: a portable.txt next to the exe keeps saves and the shader cache in userdata/ beside it (the
-// launcher creates the marker and also passes the roots). A start without --game_data_root finds game/ next to
-// the exe or in a parent folder (the dev build under crackdown2/out/build/<preset>/).
-void ApplyStartupDefaults(rex::PathConfig& paths) {
-  const std::filesystem::path exe_dir = rex::filesystem::GetExecutableFolder();
+void ApplyStartupDefaults(rex::SettingsRegistry& settings) {
+  const std::filesystem::path exe_dir = rex::platform::GetExecutableFolder();
   std::error_code ec;
-  if (std::filesystem::is_regular_file(exe_dir / "portable.txt", ec)) {
-    if (rex::cvar::Query<std::string>("user_data_root").empty()) paths.user_data_root = exe_dir / "userdata";
-    if (rex::cvar::Query<std::string>("cache_root").empty()) paths.cache_root = exe_dir / "userdata" / "cache";
+
+  // Game & runtime defaults at kTitle layer (user config file / env / CLI always win).
+  (void)settings.SetText(rex::SettingLayer::kTitle, "graphics.vsync", "false");
+  // Disable the 480 MiB title memory cap introduced in SDK v0.14.0 (Crackdown 2 reserves large
+  // virtual + physical pools at boot; 0 = uncapped, matching v0.10.0 behavior).
+  (void)settings.SetText(rex::SettingLayer::kTitle, "runtime.title_memory_mb", "0");
+  if (GetSettings().input_all_pads_user0.Get()) {
+    (void)settings.SetText(rex::SettingLayer::kTitle, "hid.shared_pads", "true");
   }
-  if (paths.game_data_root.empty()) {
-    std::filesystem::path dir = exe_dir;
-    for (int depth = 0; depth < 6 && !dir.empty(); ++depth, dir = dir.parent_path()) {
-      if (std::filesystem::is_regular_file(dir / "game" / "default.xex", ec)) {
-        paths.game_data_root = dir / "game";
-        REXLOG_INFO("crackdown2 default: --game_data_root={}", paths.game_data_root.string());
-        break;
-      }
+
+  // RecompLauncher integration: when RECOMPLAUNCHER_DATA is set, keep all writable data
+  // (saves, settings, caches, logs) inside {data} so backups, cloud saves, and uninstall work.
+  // RECOMPLAUNCHER_DATA wins over portable.txt and Documents/crackdown2.
+  std::string rl_data;
+#if defined(_WIN32)
+  {
+    char* raw = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&raw, &len, "RECOMPLAUNCHER_DATA") == 0 && raw) {
+      std::unique_ptr<char, decltype(&std::free)> guard(raw, &std::free);
+      rl_data.assign(raw);
     }
   }
-  // Title update tree (update:\Version.txt etc.): tu/ beside game/ (tools/setup_game.py writes both), else the
-  // game/TU copy the game also reads as D:\TU. Lets the release package run with no arguments.
-  if (paths.game_data_root.empty() || !paths.update_data_root.empty() ||
-      !rex::cvar::Query<std::string>("update_data_root").empty()) {
+#else
+  if (const char* raw = std::getenv("RECOMPLAUNCHER_DATA"); raw && *raw) {
+    rl_data.assign(raw);
+  }
+#endif
+  if (!rl_data.empty()) {
+    const std::filesystem::path data_dir(rl_data);
+    const auto user_dir = data_dir / "user";
+    const auto cache_dir = data_dir / "cache";
+    const auto log_dir = data_dir / "logs";
+    std::filesystem::create_directories(user_dir, ec);
+    std::filesystem::create_directories(cache_dir, ec);
+    std::filesystem::create_directories(log_dir, ec);
+    (void)settings.SetText(rex::SettingLayer::kTitle, "app.user_root", user_dir.string());
+    (void)settings.SetText(rex::SettingLayer::kTitle, "app.cache_root", cache_dir.string());
+    (void)settings.SetText(rex::SettingLayer::kTitle, "app.log_root", log_dir.string());
+  } else if (std::filesystem::is_regular_file(exe_dir / "portable.txt", ec)) {
+    const auto user_dir = exe_dir / "userdata";
+    const auto cache_dir = user_dir / "cache";
+    (void)settings.SetText(rex::SettingLayer::kTitle, "app.user_root", user_dir.string());
+    (void)settings.SetText(rex::SettingLayer::kTitle, "app.cache_root", cache_dir.string());
+  } else {
+    const auto docs_user_dir = rex::platform::GetUserFolder() / "crackdown2";
+    if (std::filesystem::is_directory(docs_user_dir, ec)) {
+      const auto cache_dir = docs_user_dir / "cache";
+      (void)settings.SetText(rex::SettingLayer::kTitle, "app.user_root", docs_user_dir.string());
+      (void)settings.SetText(rex::SettingLayer::kTitle, "app.cache_root", cache_dir.string());
+    }
+  }
+
+  // Auto-discover game/ next to the exe or in a parent folder (e.g. crackdown2/out/build/<preset>/).
+  std::filesystem::path discovered_game_root;
+  std::filesystem::path dir = exe_dir;
+  for (int depth = 0; depth < 6 && !dir.empty(); ++depth, dir = dir.parent_path()) {
+    if (std::filesystem::is_regular_file(dir / "game" / "default.xex", ec)) {
+      discovered_game_root = dir / "game";
+      (void)settings.SetText(rex::SettingLayer::kTitle, "title.game_root",
+                             discovered_game_root.string());
+      REXLOG_INFO("crackdown2 default: title.game_root={}", discovered_game_root.string());
+      break;
+    }
+  }
+
+  // Auto-discover title update tree (update:\Version.txt / default.xexp).
+  const std::filesystem::path tu_candidates[3] = {
+      discovered_game_root.empty() ? std::filesystem::path()
+                                   : (discovered_game_root.parent_path() / "tu"),
+      discovered_game_root.empty() ? std::filesystem::path() : (discovered_game_root / "TU"),
+      exe_dir / "tu",
+  };
+  for (const std::filesystem::path& tu : tu_candidates) {
+    if (tu.empty()) continue;
+    if (std::filesystem::is_regular_file(tu / "Version.txt", ec) ||
+        std::filesystem::is_regular_file(tu / "default.xexp", ec)) {
+      (void)settings.SetText(rex::SettingLayer::kTitle, "title.update_root", tu.string());
+      REXLOG_INFO("crackdown2 default: title.update_root={}", tu.string());
+      break;
+    }
+  }
+}
+
+void DumpGuestImage(rex::kernel::TitleRuntime& runtime) {
+  const std::string path = GetSettings().dump_image.Get();
+  if (path.empty()) return;
+  auto membase = runtime.GetMembase();
+  if (!membase.GetBase()) {
+    REXLOG_WARN("dump_image: no guest membase");
     return;
   }
-  for (const std::filesystem::path& tu :
-       {paths.game_data_root.parent_path() / "tu", paths.game_data_root / "TU"}) {
-    if (std::filesystem::is_regular_file(tu / "Version.txt", ec)) {
-      paths.update_data_root = tu;
-      REXLOG_INFO("crackdown2 default: --update_data_root={}", tu.string());
-      return;
-    }
+  constexpr uint32_t kBase = 0x82000000u;
+  constexpr uint32_t kSize = 0x01B60000u;
+  const void* src = membase.TranslateVirtual(kBase);
+  if (!src) {
+    REXLOG_WARN("dump_image: failed to translate guest base {:08X}", kBase);
+    return;
   }
+  std::ofstream out(path, std::ios::binary);
+  if (!out.is_open()) {
+    REXLOG_WARN("dump_image: failed to open '{}'", path);
+    return;
+  }
+  out.write(reinterpret_cast<const char*>(src), kSize);
+  REXLOG_INFO("dump_image: {:08X}..{:08X} ({} bytes) -> {}", kBase, kBase + kSize, kSize, path);
 }
 
 }  // namespace crackdown2

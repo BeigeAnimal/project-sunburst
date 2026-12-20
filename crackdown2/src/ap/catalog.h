@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include "session_state.h"
 
 namespace crackdown2::ap {
@@ -40,6 +41,7 @@ struct Catalog {
   std::map<int, SkillProgression> skills;
   int64_t filler_item = 0;
   std::map<uint32_t, Pickup> pickups;  // by ordinal
+  std::unordered_map<int64_t, uint32_t> pickup_ordinal_by_id;
   std::map<uint32_t, Race> races;      // by ordinal
   std::map<uint32_t, Objective> objectives;  // by campaign vector index
   std::map<int64_t, std::string> item_names;
