@@ -56,8 +56,6 @@ All recompilation addresses target the **Title Update 0.0.5.1** patched binary (
   - `thirdparty/DLSS/` — NVIDIA DLSS / NGX SDK headers
   - `thirdparty/xess/` — Intel XeSS SDK headers and `libxess.dll` (optional at runtime; dynamically loaded)
 
-`[TODO: Document Linux/macOS support and verified build prerequisites if non-Windows targets are added.]`
-
 ---
 
 ## 4. Building from Source
@@ -151,7 +149,6 @@ Writable data (saves, `graphics.ini`, `kbm_settings.ini`, and shader cache) defa
 
 - Finish native Keyboard & Mouse button prompt replacement and alignment across all HUD, menu, and world contexts.
 - Continued visual parity fixes and CPU/GPU performance optimizations.
-- `[TODO: Add planned milestones (e.g., multiplayer support, Linux builds, next release target).]`
 
 ---
 
