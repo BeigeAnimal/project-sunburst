@@ -30,6 +30,7 @@
 #include "cd2_log.h"
 #include "cd2_settings.h"
 #include "kbm_input.h"
+#include "mouse_menu.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -225,9 +226,32 @@ REX_HOOK_RAW(sub_8232FA18) {
       crackdown2::GameplayContext gctx = crackdown2::GameplayContext::kOnFoot;
       if (REX_LOAD_U32(self + 2144u) == 0u) {
         const uint32_t cam = REX_LOAD_U32(self + 3864u);
-        const bool heli_or_turret = (cam != 0u && REX_LOAD_U8(cam + 593u) != 0u);
+        const uint32_t cam_vt = cam ? REX_LOAD_U32(cam) : 0u;
+        const uint8_t b592 = cam ? REX_LOAD_U8(cam + 592u) : 0u;
+        const uint8_t b593 = cam ? REX_LOAD_U8(cam + 593u) : 0u;
+        const bool box_gnd = crackdown2::IsControlsBoxGroundVehicle(INT64_MAX);
+        const bool heli_or_turret = !box_gnd && (cam != 0u && b593 != 0u);
         gctx = heli_or_turret ? crackdown2::GameplayContext::kHelicopterOrTurret
                               : crackdown2::GameplayContext::kGroundVehicle;
+        static uint32_t s_last_cam_vt = 0u;
+        static uint8_t s_last_b592 = 0xFFu;
+        static uint8_t s_last_b593 = 0xFFu;
+        static bool s_last_box_gnd = false;
+        static int s_veh_logs = 0;
+        if (s_veh_logs < 24 &&
+            (cam_vt != s_last_cam_vt || b592 != s_last_b592 || b593 != s_last_b593 ||
+             box_gnd != s_last_box_gnd)) {
+          s_last_cam_vt = cam_vt;
+          s_last_b592 = b592;
+          s_last_b593 = b593;
+          s_last_box_gnd = box_gnd;
+          ++s_veh_logs;
+          REXLOG_INFO("VehCtxTrace: cam=0x{:08X} vt=0x{:08X} b592=0x{:02X} b593=0x{:02X} box_gnd={} -> {}",
+                      cam, cam_vt, b592, b593, box_gnd ? 1 : 0,
+                      heli_or_turret ? "HELI/TURRET" : "GROUND");
+        }
+      } else {
+        crackdown2::ClearControlsBoxGroundVehicleLatch();
       }
       crackdown2::KbmInput::Instance().NotifyGameplayTick(gctx);
     }
@@ -235,8 +259,29 @@ REX_HOOK_RAW(sub_8232FA18) {
 }
 
 REX_HOOK_RAW(sub_829551E8) {
-  std::lock_guard<std::recursive_mutex> lock(g_input_system_mutex);
-  __imp__sub_829551E8(ctx, base);
+  const uint32_t vib_ea = ctx.r4.u32;
+  const float scale = crackdown2::KbmInput::Instance().GetCtrlRumbleScale();
+  uint16_t orig_left = 0, orig_right = 0;
+  bool patched = false;
+  if (scale < 0.999f && base && vib_ea >= 0x00010000u && vib_ea < 0xF0000000u) {
+    orig_left = REX_LOAD_U16(vib_ea + 0u);
+    orig_right = REX_LOAD_U16(vib_ea + 2u);
+    const uint16_t new_left =
+        static_cast<uint16_t>(std::clamp(std::lround(orig_left * scale), 0L, 65535L));
+    const uint16_t new_right =
+        static_cast<uint16_t>(std::clamp(std::lround(orig_right * scale), 0L, 65535L));
+    REX_STORE_U16(vib_ea + 0u, new_left);
+    REX_STORE_U16(vib_ea + 2u, new_right);
+    patched = true;
+  }
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_input_system_mutex);
+    __imp__sub_829551E8(ctx, base);
+  }
+  if (patched) {
+    REX_STORE_U16(vib_ea + 0u, orig_left);
+    REX_STORE_U16(vib_ea + 2u, orig_right);
+  }
 }
 
 REX_HOOK_RAW(sub_829552B0) {
@@ -275,11 +320,12 @@ float QueryCameraFovScale(uint8_t* base, uint32_t player) {
 REX_HOOK_RAW(sub_8223F520) {
   auto& kbm = crackdown2::KbmInput::Instance();
   const uint32_t player = ctx.r3.u32;
-  const bool aim_accel = kbm.IsAimAcceleration();
+  const bool aim_accel = kbm.IsCtrlAimAcceleration();
   const uint32_t cam_cfg = REX_LOAD_U32(0x83800AD0u);
 
-  // Pause camera auto-centering behind the player while the user is actively moving the mouse.
-  const bool pause_autocenter = kbm.IsEnabled() && kbm.WasMouseMovedRecently();
+  // Pause camera auto-centering behind the player when Auto-Center is OFF or while moving the mouse.
+  const bool pause_autocenter =
+      !kbm.IsAutoCenterCamera() || (kbm.IsEnabled() && kbm.WasMouseMovedRecently());
   const uint8_t orig_autocenter = pause_autocenter ? REX_LOAD_U8(0x83800F8Eu) : 0u;
   if (pause_autocenter && orig_autocenter != 0u) {
     REX_STORE_U8(0x83800F8Eu, 0u);
@@ -341,7 +387,7 @@ REX_HOOK_RAW(sub_8223F520) {
 REX_HOOK_RAW(sub_8224FF60) {
   auto& kbm = crackdown2::KbmInput::Instance();
   const uint32_t player = ctx.r3.u32;
-  const bool aim_accel = kbm.IsAimAcceleration();
+  const bool aim_accel = kbm.IsCtrlAimAcceleration();
   if (!aim_accel && player) {
     REX_STORE_U32(player + 2116u, 0u);
   }
@@ -465,7 +511,7 @@ REX_HOOK_RAW(sub_8223F4B8) {
 }
 
 REX_HOOK_RAW(sub_82390BF0) {
-  if (!crackdown2::KbmInput::Instance().IsAimAcceleration()) {
+  if (!crackdown2::KbmInput::Instance().IsCtrlAimAcceleration()) {
     if (ctx.lr == 0x8223FFE8u || ctx.lr == 0x82240034u) {
       // sub_8223F520 squares (result * 127)^2 / 127^2 at loc_8224044C;
       // returning sqrt(|x|) cancels the squaring so turn speed is exact 1:1 linear.
@@ -483,7 +529,7 @@ REX_HOOK_RAW(sub_82390BF0) {
 }
 
 REX_HOOK_RAW(sub_8271F720) {
-  if (!crackdown2::KbmInput::Instance().IsAimAcceleration()) {
+  if (!crackdown2::KbmInput::Instance().IsCtrlAimAcceleration()) {
     // Linearize the 6-point response table (X[0..5] @ 0x832B6D7C, Y[0..5] @ 0x832B6DA4)
     // while keeping full-stick output identical to Y[5].
     const float x_max = std::bit_cast<float>(REX_LOAD_U32(0x832B6D7Cu + 20u));

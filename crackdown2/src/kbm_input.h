@@ -70,6 +70,9 @@ class KbmInput {
   static constexpr uint32_t kActionCount = static_cast<uint32_t>(KbmAction::kCount);
   static constexpr uint32_t kSensitivitySteps = 20;  // 1..20 (Crackdown 3 scale, default 10)
   static constexpr uint32_t kSmoothingPresetCount = 3;  // OFF, LOW, MEDIUM
+  static constexpr uint32_t kWheelSwapPresetCount = 4;  // OFF, BOTH, UP, DOWN
+  static constexpr uint32_t kDeadzonePresetCount = 6;   // 5%, 10%, 15%, 20%, 25%, XBOX
+  static constexpr uint32_t kRumblePresetCount = 5;     // OFF, 25%, 50%, 75%, 100%
 
   static KbmInput& Instance();
 
@@ -82,6 +85,9 @@ class KbmInput {
   // Context notifications from guest hooks (lock-free atomics).
   void NotifyGameplayTick(GameplayContext ctx);
   void NotifyMenuActive();
+  GameplayContext GetGameplayContext() const {
+    return static_cast<GameplayContext>(gameplay_ctx_.load(std::memory_order_relaxed));
+  }
 
   // Settings getters / setters (persist automatically).
   bool IsEnabled() const { return enabled_.load(std::memory_order_relaxed); }
@@ -111,8 +117,15 @@ class KbmInput {
   uint32_t GetMouseSmoothingPreset() const { return smoothing_preset_.load(std::memory_order_relaxed); }
   void SetMouseSmoothingPreset(uint32_t preset);
 
-  bool IsAimAcceleration() const { return aim_acceleration_.load(std::memory_order_relaxed); }
-  void SetAimAcceleration(bool v);
+  bool IsMouseAimAcceleration() const {
+    return mouse_aim_acceleration_.load(std::memory_order_relaxed);
+  }
+  void SetMouseAimAcceleration(bool v);
+
+  bool IsCtrlAimAcceleration() const {
+    return ctrl_aim_acceleration_.load(std::memory_order_relaxed);
+  }
+  void SetCtrlAimAcceleration(bool v);
 
   bool IsRawMouseInput() const { return raw_mouse_input_.load(std::memory_order_relaxed); }
   void SetRawMouseInput(bool v);
@@ -135,6 +148,36 @@ class KbmInput {
 
   bool IsCtrlInvertY() const { return ctrl_invert_y_.load(std::memory_order_relaxed); }
   void SetCtrlInvertY(bool v);
+
+  bool IsCtrlInvertX() const { return ctrl_invert_x_.load(std::memory_order_relaxed); }
+  void SetCtrlInvertX(bool v);
+
+  bool IsCtrlAimToggle() const { return ctrl_aim_toggle_.load(std::memory_order_relaxed); }
+  void SetCtrlAimToggle(bool v);
+
+  bool IsCtrlCrouchToggle() const { return ctrl_crouch_toggle_.load(std::memory_order_relaxed); }
+  void SetCtrlCrouchToggle(bool v);
+
+  uint32_t GetCtrlDeadzonePreset() const {
+    return ctrl_deadzone_preset_.load(std::memory_order_relaxed);
+  }
+  void SetCtrlDeadzonePreset(uint32_t preset);
+
+  uint32_t GetCtrlRumblePreset() const {
+    return ctrl_rumble_preset_.load(std::memory_order_relaxed);
+  }
+  void SetCtrlRumblePreset(uint32_t preset);
+  float GetCtrlRumbleScale() const;
+
+  uint32_t GetWheelSwapPreset() const {
+    return wheel_swap_preset_.load(std::memory_order_relaxed);
+  }
+  void SetWheelSwapPreset(uint32_t preset);
+
+  bool IsAutoCenterCamera() const {
+    return auto_center_camera_.load(std::memory_order_relaxed);
+  }
+  void SetAutoCenterCamera(bool v);
 
   // Direct uncapped mouse look interface (consumed by camera hooks sub_8223F4B8/sub_8223F520/sub_8224FF60).
   // Returns true if non-zero (or active) direct mouse radians were pending.
@@ -196,13 +239,21 @@ class KbmInput {
   std::atomic<bool> aim_toggle_{false};
   std::atomic<bool> crouch_toggle_{false};
   std::atomic<uint32_t> smoothing_preset_{0};    // 0=OFF, 1=LOW, 2=MEDIUM
-  std::atomic<bool> aim_acceleration_{false};    // false=OFF (1:1 linear), true=ON (vanilla Xbox curve)
+  std::atomic<bool> mouse_aim_acceleration_{false}; // false=OFF (1:1 linear), true=ON (speed ramp)
+  std::atomic<bool> ctrl_aim_acceleration_{false};  // false=OFF (1:1 linear), true=ON (vanilla Xbox curve)
   std::atomic<bool> raw_mouse_input_{true};      // true=ON (bypass Windows pointer speed/accel)
   std::atomic<uint32_t> ctrl_look_sens_idx_{9};  // displayed "10" (1.6x)
   std::atomic<uint32_t> ctrl_aim_sens_idx_{9};   // displayed "10" (1.0x relative)
   std::atomic<uint32_t> ctrl_veh_sens_idx_{9};   // displayed "10" (1.0x relative)
   std::atomic<bool> ctrl_invert_y_{false};
   std::atomic<bool> ctrl_invert_y_dirty_{false};
+  std::atomic<bool> ctrl_invert_x_{false};
+  std::atomic<bool> ctrl_aim_toggle_{false};
+  std::atomic<bool> ctrl_crouch_toggle_{false};
+  std::atomic<uint32_t> ctrl_deadzone_preset_{5}; // 0=5%,1=10%,2=15%,3=20%,4=25%,5=XBOX(default)
+  std::atomic<uint32_t> ctrl_rumble_preset_{4};   // 0=OFF,1=25%,2=50%,3=75%,4=100%(default)
+  std::atomic<uint32_t> wheel_swap_preset_{1};    // 0=OFF,1=BOTH(default),2=UP,3=DOWN
+  std::atomic<bool> auto_center_camera_{true};    // true=vanilla auto-center, false=disabled
   std::atomic<bool> ctrl_aiming_{false};
   std::atomic<bool> ctrl_rstick_active_{false};
   std::array<KbmBinding, kActionCount> bindings_{};
@@ -239,6 +290,10 @@ class KbmInput {
   bool aim_toggled_on_ = false;
   bool prev_crouch_down_ = false;
   bool crouch_toggled_on_ = false;
+  bool prev_ctrl_aim_down_ = false;
+  bool ctrl_aim_toggled_on_ = false;
+  bool prev_ctrl_crouch_down_ = false;
+  bool ctrl_crouch_toggled_on_ = false;
   bool esc_lockout_until_release_ = false;
   bool prev_in_menu_ = true;
   int64_t wheel_swap_until_ms_ = 0;

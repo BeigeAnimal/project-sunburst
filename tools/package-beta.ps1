@@ -1,5 +1,5 @@
 # Builds the standalone Crackdown 2 beta ZIP from the current release build (same checks as Crackdown 1's
-# tools/package-beta.ps1, without the launcher). Usage: powershell -File tools/package-beta.ps1 -Version V0.0.1
+# tools/package-beta.ps1, without the launcher). Usage: powershell -File tools/package-beta.ps1 -Version V0.1.0
 # Build first: build-sdk.bat, then build-cd2.bat. This script does not publish anything.
 [CmdletBinding()]
 param(

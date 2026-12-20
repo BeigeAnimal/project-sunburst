@@ -118,7 +118,7 @@ void UpdateSimClock() {
 #define CD2_DEFINE_FRAME_MS(bit, addr)                                      \
   void Cd2FrameMs_##addr(PPCRegister& r) {                                  \
     if constexpr (0x##addr##u == 0x82240290u || 0x##addr##u == 0x82250438u) \
-      if (!crackdown2::KbmInput::Instance().IsAimAcceleration()) {          \
+      if (!crackdown2::KbmInput::Instance().IsCtrlAimAcceleration()) {      \
         r.u64 = 0;                                                          \
         return;                                                             \
       }                                                                     \

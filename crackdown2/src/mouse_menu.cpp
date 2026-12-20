@@ -871,6 +871,55 @@ std::atomic<int> g_fw_btn_alpha[4] = {100, 100, 100, 100};  // 0=B, 1=A, 2=X, 3=
 std::atomic<int> g_social_btn_alpha[2] = {100, 100};        // 0=friendsBar(LB), 1=playersBar(RB)
 std::atomic<bool> g_fw_btn_dirty{false};
 std::atomic<bool> g_social_btn_dirty{false};
+std::atomic<uint32_t> g_social_screen{0};
+std::atomic<uint32_t> g_social_screen_vt{0};
+std::atomic<uint32_t> g_social_slot{0};
+// Track when Crackdown 2's CHudMovie::Display (sub_828D23E0) actually renders the OPTIONS
+// and social bar movies (draw_flag != 0). Prevents TAB/Q/E from lingering on Credits or
+// submenus where those movies stay alive in memory with _visible=1/_alpha=100 but are not drawn.
+std::atomic<uint32_t> g_tracked_opt_mv{0};
+std::atomic<int64_t> g_opt_last_draw_ms{0};
+std::atomic<uint32_t> g_tracked_social_mv{0};
+std::atomic<int64_t> g_social_last_draw_ms{0};
+// Floating world interaction prompts (Enter Vehicle [Y], Pick Up [B], Equip [X]).
+// Verified from crackdown2_314.log: Setup(text, btn_id) maps 0=A, 1=B, 2=Y, 3=X, and
+// aButton/bButton/xButton/yButton sit at local (26.50, 25.00), 28.6x28.6 inside a 1000x50 movie.
+struct WorldPromptSlot {
+  std::atomic<uint32_t> obj{0};
+  std::atomic<uint32_t> mv{0};
+  std::atomic<int32_t> btn_id{-1};  // 0=A, 1=B, 2=Y, 3=X
+  std::atomic<int32_t> vp_x{0};
+  std::atomic<int32_t> vp_y{0};
+  std::atomic<int32_t> vp_w{1000};
+  std::atomic<int32_t> vp_h{50};
+  std::atomic<int64_t> last_render_ms{0};
+  std::atomic<float> last_alpha{1.0f};
+  std::atomic<bool> kbm_hidden{false};
+};
+constexpr size_t kMaxWorldPrompts = 8u;
+std::array<WorldPromptSlot, kMaxWorldPrompts> g_world_prompts{};
+
+// Context-sensitive control hint / tutorial box (e.g. Vehicle controls: RT Accelerate,
+// LT Brake/Reverse, A Handbrake, Y Enter/Exit, B Horn). Verified from crackdown2_316.log:
+// _root.controls1..5.icon.gotoAndStop(frame) followed by UpdateControls().
+struct ControlsBoxRow {
+  std::atomic<int32_t> frame{0};  // 3=A, 4=RT, 6=LT, 8=B, 10=Y
+  std::atomic<float> stage_x{0.0f};
+  std::atomic<float> stage_y{0.0f};
+  std::atomic<float> stage_size{28.0f};
+  std::atomic<bool> has_pos{false};
+};
+constexpr size_t kMaxControlsBoxRows = 8u;
+std::array<ControlsBoxRow, kMaxControlsBoxRows> g_ctrl_box_rows{};
+std::atomic<uint32_t> g_ctrl_box_obj{0};
+std::atomic<uint32_t> g_ctrl_box_mv{0};
+std::atomic<int32_t> g_ctrl_box_vp_x{0};
+std::atomic<int32_t> g_ctrl_box_vp_y{0};
+std::atomic<int32_t> g_ctrl_box_vp_w{1280};
+std::atomic<int32_t> g_ctrl_box_vp_h{720};
+std::atomic<int64_t> g_ctrl_box_last_render_ms{0};
+std::atomic<int64_t> g_ctrl_box_ground_veh_ms{0};
+std::atomic<uint8_t> g_ctrl_box_ctx{static_cast<uint8_t>(GameplayContext::kOnFoot)};
 thread_local bool g_in_host_gfx_call = false;
 }  // namespace
 
@@ -880,23 +929,36 @@ struct ScopedHostGfxFlag {
   ~ScopedHostGfxFlag() { g_in_host_gfx_call = prev; }
 };
 
+// Free helper declarations exposed via mouse_menu.h
+bool IsControlsBoxGroundVehicle(int64_t max_age_ms) {
+  const int64_t t = g_ctrl_box_ground_veh_ms.load(std::memory_order_relaxed);
+  return t > 0 && (NowMs() - t) <= max_age_ms;
+}
+
+void ClearControlsBoxGroundVehicleLatch() {
+  g_ctrl_box_ground_veh_ms.store(0, std::memory_order_relaxed);
+}
+
 void MouseMenu::UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base) {
   std::lock_guard<std::mutex> lock(state_mtx_);
   if (!base || Load8(base, kGuestFrameworkActiveAddr) == 0u) {
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupFooter);
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupSocialBar);
+    PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupOptionsBar);
     return;
   }
   const uint32_t fw_screen = Load32(base, kGuestFrameworkScreenAddr);
   if (!fw_screen || Load8(base, fw_screen + 436u) == 0u) {
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupFooter);
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupSocialBar);
+    PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupOptionsBar);
     return;
   }
   const uint32_t fw_movie = GetScreenMovieView(base, fw_screen, 0u);
   if (!fw_movie) {
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupFooter);
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupSocialBar);
+    PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupOptionsBar);
     return;
   }
 
@@ -918,13 +980,97 @@ void MouseMenu::UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base) {
     }
   }
 
-  // One-time social bar check: log when friendsBar is mounted (stop polling once checked).
-  // Q/E visual positions are confirmed pixel-accurate at (84, 598) and (84, 626).
-  if (!social_probe_done_) {
-    bool bvis = false;
-    if (TryGetScreenMovieBool(ctx, base, fw_screen, "friendsBar.group.button._visible", bvis)) {
-      social_probe_done_ = true;
-      REXLOG_INFO("PromptGlyphs: friendsBar.group.button._visible = {}", bvis ? 1 : 0);
+  // Top-right OPTIONS pill button (fw_screen slot 1): verified from crackdown2_304.log to be
+  // Flash auto-named 'options.group.instance5' (31.5x23.5 at local (43.40, 0.10)).
+  // Hide the native orange BACK pill and track its live stage position with filled Tab keycap.
+  {
+    const uint32_t holders = Load32(base, fw_screen + 64u);
+    const uint32_t holders_end = Load32(base, fw_screen + 68u);
+    const uint32_t slot_count =
+        (holders && holders_end > holders) ? ((holders_end - holders) / 4u) : 0u;
+    const uint32_t opt_movie = (slot_count > 1u) ? GetScreenMovieView(base, fw_screen, 1u) : 0u;
+    if (g_tracked_opt_mv.exchange(opt_movie, std::memory_order_relaxed) != opt_movie) {
+      g_opt_last_draw_ms.store(0, std::memory_order_relaxed);
+    }
+    const int64_t opt_now_ms = NowMs();
+    const int64_t opt_draw_ms = g_opt_last_draw_ms.load(std::memory_order_relaxed);
+    const bool opt_drawn = (opt_movie != 0u && opt_draw_ms > 0 && (opt_now_ms - opt_draw_ms) <= 120);
+    bool submitted_opt = false;
+    if (opt_movie) {
+      double ox = 0.0, oy = 0.0, gx = 0.0, gy = 0.0, ix = 43.40, iy = 0.10;
+      double oa = 100.0;
+      bool opt_vis = false, dummy_b = false;
+      const bool have_ox = TryGetMovieVar(ctx, base, opt_movie, "options._x", ox, dummy_b);
+      const bool have_vis = TryGetMovieVar(ctx, base, opt_movie, "options._visible", oa, opt_vis);
+      if (have_ox && have_vis) {
+        const bool kbm_opt = PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+        bool inst_vis = true;
+        double inst_alpha = 100.0;
+        const bool got_iv =
+            TryGetMovieVar(ctx, base, opt_movie, "options.group.instance5._visible", inst_alpha, inst_vis);
+        const bool got_ia =
+            TryGetMovieVar(ctx, base, opt_movie, "options.group.instance5._alpha", inst_alpha, dummy_b);
+        if (kbm_opt) {
+          if (!got_iv || inst_vis || !got_ia || inst_alpha > 1.0) {
+            ScopedHostGfxFlag host_guard;
+            SetMovieBoolVar(ctx, base, opt_movie, "options.group.instance5._visible", false, 0);
+            SetMovieNumberVar(ctx, base, opt_movie, "options.group.instance5._alpha", 0.0, 0);
+          }
+        } else if (got_iv && !inst_vis) {
+          ScopedHostGfxFlag host_guard;
+          SetMovieBoolVar(ctx, base, opt_movie, "options.group.instance5._visible", true, 0);
+          SetMovieNumberVar(ctx, base, opt_movie, "options.group.instance5._alpha", 100.0, 0);
+        }
+        bool grp_vis = true, txt_vis = true;
+        double opt_alpha = 100.0, grp_alpha = 100.0, txt_alpha = 100.0;
+        double dummy_num = 0.0;
+        TryGetMovieVar(ctx, base, opt_movie, "options._alpha", opt_alpha, dummy_b);
+        TryGetMovieVar(ctx, base, opt_movie, "options.group._visible", dummy_num, grp_vis);
+        TryGetMovieVar(ctx, base, opt_movie, "options.group._alpha", grp_alpha, dummy_b);
+        TryGetMovieVar(ctx, base, opt_movie, "options.group.textOptions._visible", dummy_num, txt_vis);
+        TryGetMovieVar(ctx, base, opt_movie, "options.group.textOptions._alpha", txt_alpha, dummy_b);
+        const float combined_alpha = std::clamp(
+            static_cast<float>((opt_alpha / 100.0) * (grp_alpha / 100.0) * (txt_alpha / 100.0)),
+            0.0f, 1.0f);
+        if (kbm_opt && opt_drawn && opt_vis && grp_vis && txt_vis && combined_alpha > 0.01f) {
+          TryGetMovieVar(ctx, base, opt_movie, "options._y", oy, dummy_b);
+          TryGetMovieVar(ctx, base, opt_movie, "options.group._x", gx, dummy_b);
+          TryGetMovieVar(ctx, base, opt_movie, "options.group._y", gy, dummy_b);
+          TryGetMovieVar(ctx, base, opt_movie, "options.group.instance5._x", ix, dummy_b);
+          TryGetMovieVar(ctx, base, opt_movie, "options.group.instance5._y", iy, dummy_b);
+          const float cx = static_cast<float>(ox + gx + ix);
+          const float cy = static_cast<float>(oy + gy + iy);
+          if (cx > 0.0f && cx < 1300.0f && cy > 0.0f && cy < 720.0f) {
+            PromptGlyphSubmit og{};
+            og.filename = PromptGlyphs::FilenameForMenuXboxButton(0x0020u /*kBtnBack*/);
+            og.stage_x = cx;
+            og.stage_y = cy;
+            og.stage_size = 28.0f;
+            og.tint_rgba = PromptGlyphs::TintForMenuXboxButton(0x0020u /*kBtnBack*/);
+            og.alpha = combined_alpha;
+            PromptGlyphs::Instance().SubmitGroup(PromptGlyphs::kGroupOptionsBar, &og, 1, 100);
+            submitted_opt = true;
+          }
+        }
+        // Compact change-only probe (capped) verifying Display gating on Credits & submenus.
+        static int s_opt_logs = 0;
+        static uint32_t s_last_opt_sig = 0xFFFFFFFFu;
+        const uint32_t sig = (static_cast<uint32_t>(opt_drawn) << 0) |
+                             (static_cast<uint32_t>(submitted_opt) << 1) |
+                             (static_cast<uint32_t>(opt_vis) << 2) |
+                             (static_cast<uint32_t>(grp_vis) << 3) |
+                             (static_cast<uint32_t>(txt_vis) << 4);
+        if (sig != s_last_opt_sig && s_opt_logs < 16) {
+          s_last_opt_sig = sig;
+          ++s_opt_logs;
+          REXLOG_INFO("OptionsVisTrace: drawn={} sub={} vis={}/{}/{} ox={:.1f}",
+                      opt_drawn ? 1 : 0, submitted_opt ? 1 : 0,
+                      opt_vis ? 1 : 0, grp_vis ? 1 : 0, txt_vis ? 1 : 0, ox);
+        }
+      }
+    }
+    if (!submitted_opt) {
+      PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupOptionsBar);
     }
   }
 
@@ -985,18 +1131,15 @@ void MouseMenu::UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base) {
     }
   }
 
-  // Bottom-left social bar buttons (LB = Friends -> Q, RB = Recent Players -> E).
-  // Coordinates measured to sub-pixel precision from 2560x1440 crop of LB/RB pills:
-  //   LB center = (+4.25, -6.0) vs old (84, 598) -> (88.25, 592.0)
-  //   RB center = (+4.25, +4.0) vs old (84, 626) -> (88.25, 630.0)
+  // Bottom-left social bar buttons (LB = Friends -> F1, RB = Recent Players -> F2).
+  // Verified from crackdown2_306.log to live on sibling screen (e.g. 0x401E88A0 slot 0) as
+  // 'friendsBar.group.button' and 'playersBar.group.button' (43.0x23.3, center-anchored).
   static constexpr struct {
     const char* bar;
     uint16_t btn_mask;
-    float fallback_x;
-    float fallback_y;
   } kSocialBtns[2] = {
-      {"friendsBar", 0x0100u /*kBtnLB*/, 88.25f, 592.0f},
-      {"playersBar", 0x0200u /*kBtnRB*/, 88.25f, 630.0f},
+      {"friendsBar", 0x0100u /*kBtnLB*/},
+      {"playersBar", 0x0200u /*kBtnRB*/},
   };
   PromptGlyphSubmit social_submits[2]{};
   size_t social_count = 0;
@@ -1012,56 +1155,106 @@ void MouseMenu::UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base) {
   if (periodic_rehide) {
     s_last_social_rehide_ms = now_ms;
   }
-  for (uint32_t i = 0u; i < 2u; ++i) {
-    char var_vis[64], var_bar_vis[64], var_alpha[64], var_txt_alpha[64];
-    std::snprintf(var_vis, sizeof(var_vis), "%s.group.button._visible", kSocialBtns[i].bar);
-    std::snprintf(var_bar_vis, sizeof(var_bar_vis), "%s._visible", kSocialBtns[i].bar);
-    std::snprintf(var_alpha, sizeof(var_alpha), "%s.group.button._alpha", kSocialBtns[i].bar);
-    std::snprintf(var_txt_alpha, sizeof(var_txt_alpha), "%s.group.text._alpha", kSocialBtns[i].bar);
-
-    bool bar_vis = true;
-    TryGetScreenMovieBool(ctx, base, fw_screen, var_bar_vis, bar_vis);
-    const bool want_native_vis = kbm_active ? false : bar_vis;
-    if (need_social_sync) {
-      ScopedHostGfxFlag host_guard;
-      // Match Crackdown 2's own sub_828F2CB8 / sub_828F2D68 mode (SV_Permanent = 2) so the
-      // orange LB/RB pills stay hidden even when friendsBar/playersBar mount asynchronously.
-      SetMovieBoolVar(ctx, base, fw_movie, var_vis, want_native_vis, 2);
-      SetMovieNumberVar(
-          ctx, base, fw_movie, var_alpha,
-          want_native_vis
-              ? static_cast<double>(g_social_btn_alpha[i].load(std::memory_order_relaxed))
-              : 0.0,
-          2);
-    } else if (periodic_rehide && bar_vis) {
-      bool cur_vis = true;
-      float cur_alpha = 100.0f;
-      const bool got_v = TryGetScreenMovieBool(ctx, base, fw_screen, var_vis, cur_vis);
-      const bool got_a = TryGetScreenMovieNumber(ctx, base, fw_screen, var_alpha, cur_alpha);
-      if (!got_v || cur_vis || !got_a || cur_alpha > 1.0f) {
-        ScopedHostGfxFlag host_guard;
-        SetMovieBoolVar(ctx, base, fw_movie, var_vis, false, 0);
-        SetMovieNumberVar(ctx, base, fw_movie, var_alpha, 0.0, 0);
+  // Safely resolve the sibling social/lobby screen movie captured from sub_828F2C10,
+  // guarded by vtable + movie holder bounds.
+  uint32_t social_movie = 0u;
+  {
+    const uint32_t s_scr = g_social_screen.load(std::memory_order_relaxed);
+    const uint32_t s_vt = g_social_screen_vt.load(std::memory_order_relaxed);
+    const uint32_t s_slot = g_social_slot.load(std::memory_order_relaxed);
+    if (s_scr && s_vt && ValidGuestAddr(s_scr) && Load32(base, s_scr) == s_vt) {
+      const uint32_t sh = Load32(base, s_scr + 64u);
+      const uint32_t se = Load32(base, s_scr + 68u);
+      const uint32_t sc = (sh && se > sh) ? ((se - sh) / 4u) : 0u;
+      if (s_slot < sc) {
+        social_movie = GetScreenMovieView(base, s_scr, s_slot);
       }
     }
-    if (kbm_active && bar_vis) {
-      float alpha = static_cast<float>(g_social_btn_alpha[i].load(std::memory_order_relaxed));
-      TryGetScreenMovieNumber(ctx, base, fw_screen, var_txt_alpha, alpha);
-      PromptGlyphSubmit g{};
-      g.filename = PromptGlyphs::FilenameForMenuXboxButton(kSocialBtns[i].btn_mask);
-      g.stage_x = kSocialBtns[i].fallback_x;
-      g.stage_y = kSocialBtns[i].fallback_y;
-      g.stage_size = 28.0f;
-      g.tint_rgba = PromptGlyphs::TintForMenuXboxButton(kSocialBtns[i].btn_mask);
-      g.alpha = std::clamp(alpha / 100.0f, 0.0f, 1.0f);
-      social_submits[social_count++] = g;
+  }
+  if (g_tracked_social_mv.exchange(social_movie, std::memory_order_relaxed) != social_movie) {
+    g_social_last_draw_ms.store(0, std::memory_order_relaxed);
+  }
+  const int64_t social_draw_ms = g_social_last_draw_ms.load(std::memory_order_relaxed);
+  const bool social_drawn =
+      (social_movie != 0u && social_draw_ms > 0 && (now_ms - social_draw_ms) <= 120);
+  if (social_movie) {
+    for (uint32_t i = 0u; i < 2u; ++i) {
+      const char* bar = kSocialBtns[i].bar;
+      char var_vis[64], var_bar_vis[64], var_alpha[64], var_txt_alpha[64];
+      char var_bx[64], var_by[64], var_gx[64], var_gy[64], var_ix[64], var_iy[64], var_ba[64];
+      std::snprintf(var_vis, sizeof(var_vis), "%s.group.button._visible", bar);
+      std::snprintf(var_bar_vis, sizeof(var_bar_vis), "%s._visible", bar);
+      std::snprintf(var_alpha, sizeof(var_alpha), "%s.group.button._alpha", bar);
+      std::snprintf(var_txt_alpha, sizeof(var_txt_alpha), "%s.group.text._alpha", bar);
+      std::snprintf(var_bx, sizeof(var_bx), "%s._x", bar);
+      std::snprintf(var_by, sizeof(var_by), "%s._y", bar);
+      std::snprintf(var_ba, sizeof(var_ba), "%s._alpha", bar);
+      std::snprintf(var_gx, sizeof(var_gx), "%s.group._x", bar);
+      std::snprintf(var_gy, sizeof(var_gy), "%s.group._y", bar);
+      std::snprintf(var_ix, sizeof(var_ix), "%s.group.button._x", bar);
+      std::snprintf(var_iy, sizeof(var_iy), "%s.group.button._y", bar);
+
+      bool bar_vis = false, dummy_b = false;
+      double bx = 0.0, by = 0.0, bar_alpha = 100.0;
+      const bool have_bar = TryGetMovieVar(ctx, base, social_movie, var_bx, bx, dummy_b) &&
+                            TryGetMovieVar(ctx, base, social_movie, var_bar_vis, bar_alpha, bar_vis);
+      if (!have_bar) continue;
+
+      const bool want_native_vis = kbm_active ? false : bar_vis;
+      if (need_social_sync) {
+        ScopedHostGfxFlag host_guard;
+        SetMovieBoolVar(ctx, base, social_movie, var_vis, want_native_vis, 2);
+        SetMovieNumberVar(
+            ctx, base, social_movie, var_alpha,
+            want_native_vis
+                ? static_cast<double>(g_social_btn_alpha[i].load(std::memory_order_relaxed))
+                : 0.0,
+            2);
+      } else if (periodic_rehide && bar_vis) {
+        bool cur_vis = true;
+        double cur_alpha = 100.0;
+        const bool got_v = TryGetMovieVar(ctx, base, social_movie, var_vis, cur_alpha, cur_vis);
+        const bool got_a = TryGetMovieVar(ctx, base, social_movie, var_alpha, cur_alpha, dummy_b);
+        if (!got_v || cur_vis || !got_a || cur_alpha > 1.0) {
+          ScopedHostGfxFlag host_guard;
+          SetMovieBoolVar(ctx, base, social_movie, var_vis, false, 0);
+          SetMovieNumberVar(ctx, base, social_movie, var_alpha, 0.0, 0);
+        }
+      }
+      if (kbm_active && social_drawn && bar_vis) {
+        double gx = 0.0, gy = 0.0, ix = 0.0, iy = 0.0;
+        bar_alpha = 100.0;
+        TryGetMovieVar(ctx, base, social_movie, var_by, by, dummy_b);
+        TryGetMovieVar(ctx, base, social_movie, var_ba, bar_alpha, dummy_b);
+        TryGetMovieVar(ctx, base, social_movie, var_gx, gx, dummy_b);
+        TryGetMovieVar(ctx, base, social_movie, var_gy, gy, dummy_b);
+        const bool have_ix = TryGetMovieVar(ctx, base, social_movie, var_ix, ix, dummy_b);
+        const bool have_iy = TryGetMovieVar(ctx, base, social_movie, var_iy, iy, dummy_b);
+        if (!have_ix || !have_iy) continue;
+        double txt_alpha = static_cast<double>(g_social_btn_alpha[i].load(std::memory_order_relaxed));
+        TryGetMovieVar(ctx, base, social_movie, var_txt_alpha, txt_alpha, dummy_b);
+        const float cx = static_cast<float>(bx + gx + ix);
+        const float cy = static_cast<float>(by + gy + iy);
+        const float alpha = std::clamp(
+            static_cast<float>((bar_alpha / 100.0) * (txt_alpha / 100.0)), 0.0f, 1.0f);
+        if (cx > -40.0f && cx < 1320.0f && cy > 0.0f && cy < 720.0f && alpha > 0.01f) {
+          PromptGlyphSubmit g{};
+          g.filename = PromptGlyphs::FilenameForMenuXboxButton(kSocialBtns[i].btn_mask);
+          g.stage_x = cx;
+          g.stage_y = cy;
+          g.stage_size = 28.0f;
+          g.tint_rgba = PromptGlyphs::TintForMenuXboxButton(kSocialBtns[i].btn_mask);
+          g.alpha = alpha;
+          social_submits[social_count++] = g;
+        }
+      }
     }
   }
   has_fw_social_state_ = true;
   last_fw_social_kbm_ = kbm_active;
   if (social_count > 0) {
     PromptGlyphs::Instance().SubmitGroup(PromptGlyphs::kGroupSocialBar, social_submits,
-                                         social_count, 160);
+                                         social_count, 100);
   } else {
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupSocialBar);
   }
@@ -1508,6 +1701,58 @@ void MouseMenu::OnPauseScreenPreUpdate(PPCContext& ctx, uint8_t* base,
   std::lock_guard<std::mutex> lock(state_mtx_);
   active_pause_screen_ = pause_screen;
   active_pause_ms_ = NowMs();
+
+  // Pause Menu top tab bar: replace baked left/right (LS) stick icons with filled Q/E keycaps
+  // backed by a matching dark-navy mask, and allow Q/E to step between enabled tabs.
+  const bool pause_tabs_vis = (Load8(base, pause_screen + 386u) == 0u);
+  const bool kbm_pause =
+      PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen() && pause_tabs_vis;
+  if (kbm_pause) {
+    PromptGlyphSubmit tabs[2]{};
+    tabs[0].filename = "keyboard_q.png";
+    tabs[0].stage_x = 103.4f;
+    tabs[0].stage_y = 152.5f;
+    tabs[0].stage_size = 32.0f;
+    tabs[0].tint_rgba = PromptGlyphs::TintForMenuXboxButton(0x0100u /*kBtnLB*/);
+    tabs[0].alpha = 1.0f;
+    tabs[0].opaque_backing = true;
+    tabs[0].arrow_side = -1;
+
+    tabs[1].filename = "keyboard_e.png";
+    tabs[1].stage_x = 1177.9f;
+    tabs[1].stage_y = 152.5f;
+    tabs[1].stage_size = 32.0f;
+    tabs[1].tint_rgba = PromptGlyphs::TintForMenuXboxButton(0x0200u /*kBtnRB*/);
+    tabs[1].alpha = 1.0f;
+    tabs[1].opaque_backing = true;
+    tabs[1].arrow_side = 1;
+    PromptGlyphs::Instance().SubmitGroup(PromptGlyphs::kGroupPauseTabs, tabs, 2, 60);
+
+    // Rising-edge Q / E tab switching (skip disabled tabs, don't interfere with key capture).
+    static bool s_prev_q = false;
+    static bool s_prev_e = false;
+    const bool q_down = input_ && input_->IsKeyDown(rex::VirtualKey::kQ);
+    const bool e_down = input_ && input_->IsKeyDown(rex::VirtualKey::kE);
+    const bool q_press = q_down && !s_prev_q;
+    const bool e_press = e_down && !s_prev_e;
+    s_prev_q = q_down;
+    s_prev_e = e_down;
+    if ((q_press || e_press) && !KbmInput::Instance().IsCapturingKey() &&
+        Load32(base, pause_screen + 376u) == 0u) {
+      const int32_t cur_tab = static_cast<int32_t>(Load32(base, pause_screen + 344u));
+      const int32_t dir = q_press ? -1 : 1;
+      for (int32_t step = 1; step <= 4; ++step) {
+        const int32_t cand = cur_tab + dir * step;
+        if (cand < 0 || cand >= 5) break;
+        if (Load8(base, pause_screen + 381u + static_cast<uint32_t>(cand)) == 0u) {
+          CallSwitchPauseTab(ctx, base, pause_screen, cand);
+          break;
+        }
+      }
+    }
+  } else {
+    PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupPauseTabs);
+  }
 
   if (map_pending_confirm_a_) {
     map_pending_confirm_a_ = false;
@@ -2235,6 +2480,30 @@ REX_HOOK_RAW(sub_82287278) {
     crackdown2::g_social_btn_dirty.store(true, std::memory_order_relaxed);
   }
 
+  // Read-only tracer for vehicle/control tutorial hint boxes (capped at 48 distinct paths).
+  if (path[0] &&
+      (ContainsI(path, "tut") || ContainsI(path, "hint") || ContainsI(path, "help") ||
+       ContainsI(path, "ctrl") || ContainsI(path, "control") || ContainsI(path, "legend") ||
+       ContainsI(path, "veh") || ContainsI(path, "car") || ContainsI(path, "drive") ||
+       ContainsI(path, "trigger") || ContainsI(path, "brake") || ContainsI(path, "horn") ||
+       ContainsI(path, "accel") || ContainsI(path, "prompt") || ContainsI(path, "tip"))) {
+    static std::mutex s_tut_mtx;
+    static std::unordered_set<std::string> s_tut_seen;
+    bool log_it = false;
+    {
+      std::lock_guard<std::mutex> lock(s_tut_mtx);
+      if (s_tut_seen.size() < 48u && s_tut_seen.insert(std::string(path)).second) {
+        log_it = true;
+      }
+    }
+    if (log_it) {
+      char val_s[64]{};
+      SummarizeGfxValue(base, ctx.r5.u32, val_s, sizeof(val_s));
+      REXLOG_INFO("TutPathTrace: mv=0x{:08X} lr=0x{:08X} path='{}' val={} mode={}",
+                  ctx.r3.u32, static_cast<uint32_t>(ctx.lr), path, val_s, ctx.r6.u32);
+    }
+  }
+
   // Read-only one-shot log of social bar & options clip paths to verify exact button clip names.
   if (StartsWith(path, "friendsBar") || StartsWith(path, "playersBar") ||
       StartsWith(path, "options")) {
@@ -2255,7 +2524,88 @@ REX_HOOK_RAW(sub_82287278) {
     }
   }
 
+  const uint32_t mv = ctx.r3.u32;
+  const bool is_friends_text = (std::strcmp(path, "friendsBar.group.text.text") == 0);
+  const bool is_players_text = (std::strcmp(path, "playersBar.group.text.text") == 0);
+  const bool is_options_text = (std::strcmp(path, "options.group.textOptions.text") == 0);
+
   __imp__sub_82287278(ctx, base);
+
+  // friendsBar / playersBar / options live on their own Scaleform movies (NOT fw_movie slot 0).
+  // Hide their native orange LB/RB/BACK pill buttons directly on the guaranteed-live movie right
+  // here when KB&M is active (zero stale-pointer risk).
+  if ((is_friends_text || is_players_text || is_options_text) && base && mv) {
+    const char* bar = is_friends_text ? "friendsBar"
+                      : (is_players_text ? "playersBar" : "options");
+    const bool kbm = crackdown2::PromptGlyphs::Instance().IsKbmActive();
+    TraceScopedRegs reg_guard(ctx);
+    crackdown2::ScopedHostGfxFlag host_guard;
+    const uint32_t vtable = TraceLoad32(base, mv);
+    if (vtable && TraceValidGuest(vtable + 68u)) {
+      const char* child = is_options_text ? "instance5" : "button";
+      char var_vis[64], var_alpha[64];
+      std::snprintf(var_vis, sizeof(var_vis), "%s.group.%s._visible", bar, child);
+      std::snprintf(var_alpha, sizeof(var_alpha), "%s.group.%s._alpha", bar, child);
+      crackdown2::SetMovieBoolVar(ctx, base, mv, var_vis, !kbm, 2);
+      crackdown2::SetMovieNumberVar(ctx, base, mv, var_alpha, kbm ? 0.0 : 100.0, 2);
+      static std::atomic<bool> s_probed_social_children{false};
+      if (is_friends_text && !s_probed_social_children.exchange(true, std::memory_order_relaxed)) {
+        static constexpr const char* kCandidates[] = {
+            "button", "btn", "icon", "bg", "key", "glyph", "buttonIcon", "lb", "rb", "pill",
+            "cap", "back", "frame", "sprite", "mc", "controllerButton",
+        };
+        for (const char* cname : kCandidates) {
+          char probe_path[80];
+          std::snprintf(probe_path, sizeof(probe_path), "%s.group.%s._visible", bar, cname);
+          double num = 0.0;
+          bool bv = false;
+          if (crackdown2::TryGetMovieVar(ctx, base, mv, probe_path, num, bv)) {
+            REXLOG_INFO("SocialProbe: mv=0x{:08X} '{}' EXISTS (val={})", mv, probe_path, bv ? 1 : 0);
+          }
+        }
+      }
+    }
+  }
+}
+
+// sub_828F2C10(screen, path, wstr, slot): Game's own string SetVariable wrapper.
+// Log (screen, fw_screen, slot, mv) once for options/friendsBar/playersBar so we know the exact
+// screen owner and movie slot (and can probe mounted coords cleanly).
+REX_HOOK_RAW(sub_828F2C10) {
+  if (!crackdown2::g_in_host_gfx_call && base) {
+    char path[128]{};
+    ReadGuestCStr(base, ctx.r4.u32, path, sizeof(path));
+    if (std::strcmp(path, "friendsBar.group.text.text") == 0 ||
+        std::strcmp(path, "playersBar.group.text.text") == 0) {
+      const uint32_t scr = ctx.r3.u32;
+      if (TraceValidGuest(scr)) {
+        crackdown2::g_social_screen_vt.store(TraceLoad32(base, scr), std::memory_order_relaxed);
+        crackdown2::g_social_slot.store(ctx.r6.u32, std::memory_order_relaxed);
+        crackdown2::g_social_screen.store(scr, std::memory_order_relaxed);
+      }
+    }
+    if (StartsWith(path, "options") || StartsWith(path, "friendsBar") ||
+        StartsWith(path, "playersBar")) {
+      static std::mutex s_slot_mtx;
+      static std::unordered_set<std::string> s_slot_seen;
+      bool log_it = false;
+      {
+        std::lock_guard<std::mutex> lock(s_slot_mtx);
+        if (s_slot_seen.size() < 24u && s_slot_seen.insert(std::string(path)).second) {
+          log_it = true;
+        }
+      }
+      if (log_it) {
+        const uint32_t scr = ctx.r3.u32;
+        const uint32_t fw_scr = TraceLoad32(base, crackdown2::kGuestFrameworkScreenAddr);
+        const uint32_t slot = ctx.r6.u32;
+        const uint32_t mv = crackdown2::GetScreenMovieView(base, scr, slot);
+        REXLOG_INFO("BarSlotTrace: path='{}' screen=0x{:08X} (fw=0x{:08X}) slot={} mv=0x{:08X}",
+                    path, scr, fw_scr, slot, mv);
+      }
+    }
+  }
+  __imp__sub_828F2C10(ctx, base);
 }
 
 // sub_828F2CB8(screen, path, int_val, slot): Game's own integer SetVariable wrapper.
@@ -2314,56 +2664,493 @@ REX_HOOK_RAW(sub_828F2D68) {
   __imp__sub_828F2D68(ctx, base);
 }
 
-// Read-only tracer for CHudMovie::Invoke (sub_828D24C8) to capture caller lr & CHudMovie* ptr.
+// CHudMovie::Render (sub_822EF5F0(inner)): called from CScreen::Render (sub_828F21C0)
+// for every visible movie slot (screen+24/25/27 != 0, holder+16 != 0, inner+272 != 0).
+// Record actual render timestamps for the tracked OPTIONS and social bar movies so their
+// KB&M overlays hide immediately whenever Crackdown 2 stops drawing them (Credits / submenus).
+REX_HOOK_RAW(sub_822EF5F0) {
+  uint32_t mv = 0u;
+  if (base && ctx.r3.u32 && TraceLoad8(base, ctx.r3.u32 + 272u) != 0u) {
+    mv = TraceLoad32(base, ctx.r3.u32 + 264u);
+    if (mv != 0u) {
+      const int64_t now_ms = crackdown2::NowMs();
+      if (mv == crackdown2::g_tracked_opt_mv.load(std::memory_order_relaxed)) {
+        crackdown2::g_opt_last_draw_ms.store(now_ms, std::memory_order_relaxed);
+      }
+      if (mv == crackdown2::g_tracked_social_mv.load(std::memory_order_relaxed)) {
+        crackdown2::g_social_last_draw_ms.store(now_ms, std::memory_order_relaxed);
+      }
+      if (mv == crackdown2::g_ctrl_box_mv.load(std::memory_order_relaxed)) {
+        crackdown2::g_ctrl_box_last_render_ms.store(now_ms, std::memory_order_relaxed);
+        const bool kbm =
+            crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+        if (kbm) {
+          // Use the context latched when this box was populated so exiting a car
+          // does NOT swap icons on the fading vehicle box to on-foot bindings.
+          const auto gctx =
+              static_cast<crackdown2::GameplayContext>(crackdown2::g_ctrl_box_ctx.load(std::memory_order_relaxed));
+          double root_alpha = 100.0;
+          bool root_vis = true, dummy_b = false;
+          const uint32_t vtable = TraceLoad32(base, mv);
+          const bool can_query = (vtable != 0u && TraceValidGuest(vtable + 68u));
+          if (can_query) {
+            TraceScopedRegs reg_guard(ctx);
+            crackdown2::ScopedHostGfxFlag host_guard;
+            double dummy_num = 0.0;
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root._visible", dummy_num, root_vis);
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root._alpha", root_alpha, dummy_b);
+          }
+          crackdown2::PromptGlyphSubmit subs[crackdown2::kMaxControlsBoxRows]{};
+          size_t count = 0u;
+          if (root_vis && root_alpha > 1.0) {
+            for (size_t i = 0; i < crackdown2::kMaxControlsBoxRows; ++i) {
+              const auto& row = crackdown2::g_ctrl_box_rows[i];
+              const int32_t frm = row.frame.load(std::memory_order_relaxed);
+              if (frm <= 0 || !row.has_pos.load(std::memory_order_relaxed)) continue;
+              double row_alpha = 100.0;
+              bool row_vis = true;
+              if (can_query) {
+                TraceScopedRegs reg_guard(ctx);
+                crackdown2::ScopedHostGfxFlag host_guard;
+                char rp[48];
+                double dummy_num = 0.0;
+                std::snprintf(rp, sizeof(rp), "_root.controls%zu._visible", i + 1u);
+                crackdown2::TryGetMovieVar(ctx, base, mv, rp, dummy_num, row_vis);
+                std::snprintf(rp, sizeof(rp), "_root.controls%zu._alpha", i + 1u);
+                crackdown2::TryGetMovieVar(ctx, base, mv, rp, row_alpha, dummy_b);
+              }
+              const float alpha = std::clamp(
+                  static_cast<float>((root_alpha / 100.0) * (row_alpha / 100.0)), 0.0f, 1.0f);
+              if (!row_vis || alpha <= 0.01f) continue;
+              uint16_t mask = 0u;
+              crackdown2::KbmAction act = crackdown2::KbmAction::kCount;
+              if (frm == 3) {  // A
+                mask = crackdown2::kBtnA;
+                act = crackdown2::KbmAction::kJump;
+              } else if (frm == 4) {  // RT
+                mask = 0x0100u;  // soft orange tint (matches LT/RT/LB/RB)
+                act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
+                          ? crackdown2::KbmAction::kMoveForward
+                          : crackdown2::KbmAction::kFire;
+              } else if (frm == 5) {  // LB (Fire Weapon on Tank / Reload on Foot / Descend in Heli)
+                mask = 0x0100u;  // soft orange tint
+                act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
+                          ? crackdown2::KbmAction::kFire
+                          : (gctx == crackdown2::GameplayContext::kHelicopterOrTurret
+                                 ? crackdown2::KbmAction::kCrouch
+                                 : crackdown2::KbmAction::kReload);
+              } else if (frm == 6) {  // LT
+                mask = 0x0100u;  // soft orange tint
+                act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
+                          ? crackdown2::KbmAction::kMoveBack
+                          : crackdown2::KbmAction::kAimLockOn;
+              } else if (frm == 8) {  // B
+                mask = crackdown2::kBtnB;
+                act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
+                          ? crackdown2::KbmAction::kAimLockOn
+                          : crackdown2::KbmAction::kMeleePickup;
+              } else if (frm == 9) {  // RB (Throw / Detonate Charge / Next Track)
+                mask = 0x0200u;  // soft orange tint
+                act = (gctx == crackdown2::GameplayContext::kHelicopterOrTurret)
+                          ? crackdown2::KbmAction::kJump
+                          : crackdown2::KbmAction::kGrenade;
+              } else if (frm == 10) {  // Y
+                mask = crackdown2::kBtnY;
+                act = crackdown2::KbmAction::kInteractVehicle;
+              } else {
+                continue;
+              }
+              const auto bind = crackdown2::KbmInput::Instance().GetBinding(act);
+              const char* fn = crackdown2::PromptGlyphs::FilenameForBinding(bind);
+              float sz = row.stage_size.load(std::memory_order_relaxed);
+              if (fn && std::strcmp(fn, "keyboard_space.png") == 0) {
+                sz = 38.0f;
+              }
+              crackdown2::PromptGlyphSubmit g{};
+              g.filename = fn;
+              g.stage_x = static_cast<float>(crackdown2::g_ctrl_box_vp_x.load(std::memory_order_relaxed)) +
+                          row.stage_x.load(std::memory_order_relaxed);
+              g.stage_y = static_cast<float>(crackdown2::g_ctrl_box_vp_y.load(std::memory_order_relaxed)) +
+                          row.stage_y.load(std::memory_order_relaxed);
+              g.stage_size = sz;
+              g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(mask);
+              g.alpha = alpha;
+              subs[count++] = g;
+            }
+          }
+          if (count > 0u) {
+            crackdown2::PromptGlyphs::Instance().SubmitGroup(
+                crackdown2::PromptGlyphs::kGroupControlsBox, subs, count, 45);
+          } else {
+            crackdown2::PromptGlyphs::Instance().ClearGroup(
+                crackdown2::PromptGlyphs::kGroupControlsBox);
+          }
+        } else {
+          crackdown2::PromptGlyphs::Instance().ClearGroup(
+              crackdown2::PromptGlyphs::kGroupControlsBox);
+        }
+      }
+      bool hit_world_prompt = false;
+      for (auto& slot : crackdown2::g_world_prompts) {
+        if (slot.mv.load(std::memory_order_relaxed) == mv &&
+            slot.btn_id.load(std::memory_order_relaxed) >= 0) {
+          float slot_alpha = 1.0f;
+          const uint32_t vtable = TraceLoad32(base, mv);
+          if (vtable != 0u && TraceValidGuest(vtable + 68u)) {
+            TraceScopedRegs reg_guard(ctx);
+            crackdown2::ScopedHostGfxFlag host_guard;
+            double ra = 100.0, dummy_num = 0.0;
+            bool rv = true, dummy_b = false;
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root._visible", dummy_num, rv);
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root._alpha", ra, dummy_b);
+            slot_alpha = rv ? std::clamp(static_cast<float>(ra / 100.0), 0.0f, 1.0f) : 0.0f;
+          }
+          slot.last_alpha.store(slot_alpha, std::memory_order_relaxed);
+          slot.last_render_ms.store(now_ms, std::memory_order_relaxed);
+          hit_world_prompt = true;
+        }
+      }
+      if (hit_world_prompt) {
+        const bool kbm =
+            crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+        if (kbm) {
+          crackdown2::PromptGlyphSubmit subs[crackdown2::kMaxWorldPrompts]{};
+          size_t count = 0u;
+          for (const auto& slot : crackdown2::g_world_prompts) {
+            const int32_t bid = slot.btn_id.load(std::memory_order_relaxed);
+            const int64_t lrm = slot.last_render_ms.load(std::memory_order_relaxed);
+            const float sa = slot.last_alpha.load(std::memory_order_relaxed);
+            if (bid < 0 || bid > 3 || lrm <= 0 || (now_ms - lrm) > 45 || sa <= 0.01f) continue;
+            const int32_t vx = slot.vp_x.load(std::memory_order_relaxed);
+            const int32_t vy = slot.vp_y.load(std::memory_order_relaxed);
+            const int32_t vw = slot.vp_w.load(std::memory_order_relaxed);
+            const int32_t vh = slot.vp_h.load(std::memory_order_relaxed);
+            if (vw <= 0 || vh <= 0) continue;
+            const float cx = static_cast<float>(vx) + 26.50f;
+            const float cy = static_cast<float>(vy) + 25.00f;
+            if (cx < -32.0f || cx > 1312.0f || cy < -32.0f || cy > 752.0f) continue;
+            uint16_t mask = crackdown2::kBtnA;
+            crackdown2::KbmAction act = crackdown2::KbmAction::kJump;
+            if (bid == 1) {
+              mask = crackdown2::kBtnB;
+              act = crackdown2::KbmAction::kMeleePickup;
+            } else if (bid == 2) {
+              mask = crackdown2::kBtnY;
+              act = crackdown2::KbmAction::kInteractVehicle;
+            } else if (bid == 3) {
+              mask = crackdown2::kBtnX;
+              act = crackdown2::KbmAction::kSwapWeapon;
+            }
+            const auto bind = crackdown2::KbmInput::Instance().GetBinding(act);
+            crackdown2::PromptGlyphSubmit g{};
+            g.filename = crackdown2::PromptGlyphs::FilenameForBinding(bind);
+            g.stage_x = cx;
+            g.stage_y = cy;
+            g.stage_size = 30.0f;
+            g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(mask);
+            g.alpha = sa;
+            subs[count++] = g;
+          }
+          if (count > 0u) {
+            crackdown2::PromptGlyphs::Instance().SubmitGroup(
+                crackdown2::PromptGlyphs::kGroupWorldPrompts, subs, count, 45);
+          } else {
+            crackdown2::PromptGlyphs::Instance().ClearGroup(
+                crackdown2::PromptGlyphs::kGroupWorldPrompts);
+          }
+        } else {
+          crackdown2::PromptGlyphs::Instance().ClearGroup(
+              crackdown2::PromptGlyphs::kGroupWorldPrompts);
+        }
+      }
+    }
+  }
+  __imp__sub_822EF5F0(ctx, base);
+  // Draw TAB directly into the guest RT right after OPTIONS renders so the white Agent
+  // save icon (drawn later in the frame) naturally overlaps on top of TAB.
+  if (mv != 0u && mv == crackdown2::g_tracked_opt_mv.load(std::memory_order_relaxed) &&
+      crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen()) {
+    crackdown2::renderer::NativeD3DDevice::Instance().DrawPromptGroupInScene(
+        crackdown2::PromptGlyphs::kGroupOptionsBar);
+  }
+}
+
+// CHudMovie::Invoke (sub_828D24C8): track floating world interaction prompts Setup(text, btn_id)
+// where 0=A, 1=B, 2=Y, 3=X, and context-sensitive control hint boxes (_root.controls<i>.icon),
+// hiding native Xbox button icons in KB&M mode.
 REX_HOOK_RAW(sub_828D24C8) {
+  bool is_setup2 = false;
+  int32_t btn_id = -1;
+  int32_t ctrl_row_idx = -1;
+  int32_t ctrl_icon_frame = 0;
+  bool is_update_controls = false;
+  uint32_t hud_obj = 0u;
+  uint32_t mv = 0u;
   if (base) {
     char method[96]{};
     ReadGuestCStr(base, ctx.r4.u32, method, sizeof(method));
-    if (std::strcmp(method, "Setup") == 0 || ContainsI(method, "Prompt") ||
-        ContainsI(method, "Button") || ContainsI(method, "Show") ||
-        ContainsI(method, "Hide")) {
-      static std::mutex s_inv_mtx;
-      static std::unordered_set<std::string> s_inv_seen;
-      const uint32_t hud_obj = ctx.r3.u32;
-      const uint32_t mv = TraceLoad32(base, hud_obj + 264u);
-      char a0[64]{}, a1[48]{};
-      const uint32_t args_ea = ctx.r6.u32;
-      const uint32_t argc = ctx.r7.u32;
-      if (argc >= 1u) SummarizeGfxValue(base, args_ea, a0, sizeof(a0));
-      if (argc >= 2u) SummarizeGfxValue(base, args_ea + 16u, a1, sizeof(a1));
-      std::string key = std::string(method) + "|" + a0 + "|" + a1;
-      bool log_it = false;
-      {
-        std::lock_guard<std::mutex> lock(s_inv_mtx);
-        if (s_inv_seen.size() < 32u && s_inv_seen.insert(std::move(key)).second) {
-          log_it = true;
+    hud_obj = ctx.r3.u32;
+    mv = TraceLoad32(base, hud_obj + 264u);
+    const uint32_t argc = ctx.r7.u32;
+    if (std::strcmp(method, "Setup") == 0 && argc >= 2u) {
+      const uint32_t a1_ea = ctx.r6.u32 + 16u;
+      if (TraceLoad32(base, a1_ea + 4u) == 3u) {
+        const double dv = std::bit_cast<double>(crackdown2::Load64(base, a1_ea + 8u));
+        if (std::isfinite(dv)) {
+          const int32_t iv = static_cast<int32_t>(std::lround(dv));
+          if (iv >= 0 && iv <= 3) {
+            is_setup2 = true;
+            btn_id = iv;
+          }
         }
       }
-      if (log_it) {
-        REXLOG_INFO("HudInvokeTrace: obj=0x{:08X} mv=0x{:08X} lr=0x{:08X} method='{}' argc={} a0={} a1={}",
-                    hud_obj, mv, static_cast<uint32_t>(ctx.lr), method, argc, a0, a1);
+    } else if (std::strcmp(method, "UpdateControls") == 0) {
+      is_update_controls = true;
+    } else if (StartsWith(method, "_root.controls") && argc >= 1u) {
+      const char digit = method[14];
+      if (digit >= '1' && digit <= '8' &&
+          std::strcmp(method + 15, ".icon.gotoAndStop") == 0) {
+        const uint32_t a0_ea = ctx.r6.u32;
+        if (TraceLoad32(base, a0_ea + 4u) == 3u) {
+          const double dv = std::bit_cast<double>(crackdown2::Load64(base, a0_ea + 8u));
+          if (std::isfinite(dv)) {
+            ctrl_row_idx = static_cast<int32_t>(digit - '1');
+            ctrl_icon_frame = static_cast<int32_t>(std::lround(dv));
+          }
+        }
       }
     }
   }
   __imp__sub_828D24C8(ctx, base);
+
+  if (ctrl_row_idx >= 0 && base && mv && hud_obj) {
+    const uint32_t prev_mv =
+        crackdown2::g_ctrl_box_mv.exchange(mv, std::memory_order_relaxed);
+    if (prev_mv != mv) {
+      for (auto& r : crackdown2::g_ctrl_box_rows) {
+        r.frame.store(0, std::memory_order_relaxed);
+        r.has_pos.store(false, std::memory_order_relaxed);
+      }
+    }
+    crackdown2::g_ctrl_box_obj.store(hud_obj, std::memory_order_relaxed);
+    crackdown2::g_ctrl_box_rows[ctrl_row_idx].frame.store(ctrl_icon_frame,
+                                                          std::memory_order_relaxed);
+    if (ctrl_icon_frame == 3 || ctrl_icon_frame == 6) {
+      crackdown2::g_ctrl_box_ground_veh_ms.store(crackdown2::NowMs(),
+                                                 std::memory_order_relaxed);
+      crackdown2::g_ctrl_box_ctx.store(
+          static_cast<uint8_t>(crackdown2::GameplayContext::kGroundVehicle),
+          std::memory_order_relaxed);
+    } else if (prev_mv != mv) {
+      crackdown2::g_ctrl_box_ctx.store(
+          static_cast<uint8_t>(crackdown2::KbmInput::Instance().GetGameplayContext()),
+          std::memory_order_relaxed);
+    }
+    if (ctrl_icon_frame != 3 && ctrl_icon_frame != 4 && ctrl_icon_frame != 5 &&
+        ctrl_icon_frame != 6 && ctrl_icon_frame != 8 && ctrl_icon_frame != 9 &&
+        ctrl_icon_frame != 10) {
+      static std::mutex s_uf_mtx;
+      static std::unordered_set<int32_t> s_uf_seen;
+      std::lock_guard<std::mutex> lock(s_uf_mtx);
+      if (s_uf_seen.insert(ctrl_icon_frame).second) {
+        REXLOG_INFO("ControlsBoxUnknownFrame: row={} frame={}", ctrl_row_idx + 1, ctrl_icon_frame);
+      }
+    }
+    const bool kbm = crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+    const uint32_t vtable = TraceLoad32(base, mv);
+    if (kbm && vtable && TraceValidGuest(vtable + 68u)) {
+      TraceScopedRegs reg_guard(ctx);
+      crackdown2::ScopedHostGfxFlag host_guard;
+      char vp[48], ap[48];
+      std::snprintf(vp, sizeof(vp), "_root.controls%d.icon._visible", ctrl_row_idx + 1);
+      std::snprintf(ap, sizeof(ap), "_root.controls%d.icon._alpha", ctrl_row_idx + 1);
+      crackdown2::SetMovieBoolVar(ctx, base, mv, vp, false, 0);
+      crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 0.0, 0);
+    }
+  }
+
+  if (is_update_controls && base && mv &&
+      mv == crackdown2::g_ctrl_box_mv.load(std::memory_order_relaxed)) {
+    const bool kbm = crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+    const uint32_t vtable = TraceLoad32(base, mv);
+    if (vtable && TraceValidGuest(vtable + 68u)) {
+      TraceScopedRegs reg_guard(ctx);
+      crackdown2::ScopedHostGfxFlag host_guard;
+      static std::atomic<int> s_box_logs{0};
+      const bool log_probe = (s_box_logs.fetch_add(1, std::memory_order_relaxed) < 2);
+      bool box_has_ground = false;
+      for (size_t i = 0; i < crackdown2::kMaxControlsBoxRows; ++i) {
+        auto& row = crackdown2::g_ctrl_box_rows[i];
+        const int32_t frm = row.frame.load(std::memory_order_relaxed);
+        if (frm <= 0) continue;
+        if (frm == 3 || frm == 6) {
+          box_has_ground = true;
+          crackdown2::g_ctrl_box_ground_veh_ms.store(crackdown2::NowMs(),
+                                                     std::memory_order_relaxed);
+        }
+        char rp[64];
+        double rx = 0.0, ry = 0.0, ix = 0.0, iy = 0.0, iw = 28.0, ih = 28.0, ra = 100.0;
+        bool bv = false, rvis = true;
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu._visible", i + 1u);
+        const bool have_r = crackdown2::TryGetMovieVar(ctx, base, mv, rp, ra, rvis);
+        if (!have_r || !rvis) {
+          row.has_pos.store(false, std::memory_order_relaxed);
+          continue;
+        }
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu._x", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, rx, bv);
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu._y", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, ry, bv);
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu._alpha", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, ra, bv);
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu.icon._x", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, ix, bv);
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu.icon._y", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, iy, bv);
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu.icon._width", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, iw, bv);
+        std::snprintf(rp, sizeof(rp), "_root.controls%zu.icon._height", i + 1u);
+        crackdown2::TryGetMovieVar(ctx, base, mv, rp, ih, bv);
+        // Verified from crackdown2_317.log: _root.controls<i>.icon is TOP-LEFT anchored
+        // (row 3..5: i=(9.6, 0.1) sz=28.0x27.8; row 1..2 LT/RT: i=(9.6, 3.7) sz=39.2x20.0).
+        // Align all PC keycaps into one clean vertical column centered on the A/Y/B circle center.
+        row.stage_x.store(static_cast<float>(rx + ix + 14.0), std::memory_order_relaxed);
+        row.stage_y.store(static_cast<float>(ry + iy + ih * 0.5), std::memory_order_relaxed);
+        row.stage_size.store(28.0f, std::memory_order_relaxed);
+        row.has_pos.store(ra > 1.0, std::memory_order_relaxed);
+        (void)log_probe;
+        char vp[48], ap[48];
+        std::snprintf(vp, sizeof(vp), "_root.controls%zu.icon._visible", i + 1u);
+        std::snprintf(ap, sizeof(ap), "_root.controls%zu.icon._alpha", i + 1u);
+        crackdown2::SetMovieBoolVar(ctx, base, mv, vp, !kbm, 0);
+        crackdown2::SetMovieNumberVar(ctx, base, mv, ap, kbm ? 0.0 : 100.0, 0);
+      }
+      if (box_has_ground) {
+        crackdown2::g_ctrl_box_ctx.store(
+            static_cast<uint8_t>(crackdown2::GameplayContext::kGroundVehicle),
+            std::memory_order_relaxed);
+      }
+    }
+  }
+
+  if (is_setup2 && base && mv && hud_obj) {
+    // Register or update the pooled world prompt slot.
+    crackdown2::WorldPromptSlot* target = nullptr;
+    for (auto& slot : crackdown2::g_world_prompts) {
+      if (slot.obj.load(std::memory_order_relaxed) == hud_obj ||
+          slot.mv.load(std::memory_order_relaxed) == mv) {
+        target = &slot;
+        break;
+      }
+    }
+    if (!target) {
+      for (auto& slot : crackdown2::g_world_prompts) {
+        if (slot.obj.load(std::memory_order_relaxed) == 0u) {
+          target = &slot;
+          break;
+        }
+      }
+    }
+    if (!target) {
+      // Reuse the stalest slot if pool is full.
+      int64_t oldest = INT64_MAX;
+      for (auto& slot : crackdown2::g_world_prompts) {
+        const int64_t t = slot.last_render_ms.load(std::memory_order_relaxed);
+        if (t < oldest) {
+          oldest = t;
+          target = &slot;
+        }
+      }
+    }
+    const bool kbm = crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+    if (target) {
+      target->obj.store(hud_obj, std::memory_order_relaxed);
+      target->mv.store(mv, std::memory_order_relaxed);
+      target->btn_id.store(btn_id, std::memory_order_relaxed);
+      target->kbm_hidden.store(kbm, std::memory_order_relaxed);
+    }
+    const uint32_t vtable = TraceLoad32(base, mv);
+    if (vtable && TraceValidGuest(vtable + 68u)) {
+      TraceScopedRegs reg_guard(ctx);
+      crackdown2::ScopedHostGfxFlag host_guard;
+      static constexpr const char* kBtns[4] = {"aButton", "bButton", "yButton", "xButton"};
+      if (kbm) {
+        for (int i = 0; i < 4; ++i) {
+          char vp[32], ap[32];
+          std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[i]);
+          std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[i]);
+          crackdown2::SetMovieBoolVar(ctx, base, mv, vp, false, 0);
+          crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 0.0, 0);
+        }
+      } else {
+        char vp[32], ap[32];
+        std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[btn_id]);
+        std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[btn_id]);
+        crackdown2::SetMovieBoolVar(ctx, base, mv, vp, true, 0);
+        crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 100.0, 0);
+      }
+    }
+  }
 }
 
-// Read-only tracer for CHudMovie::SetViewport (sub_828D2440) — ignore full-screen 1280x720 calls.
+// CHudMovie::SetViewport (sub_828D2440): track live rect=(x, y, w, h) for floating world prompts
+// and re-sync native button visibility if KB&M/controller mode changed while a prompt is on screen.
 REX_HOOK_RAW(sub_828D2440) {
-  if (base && (ctx.r6.s32 != 1280 || ctx.r7.s32 != 720)) {
-    static std::atomic<uint32_t> s_vp_logs{0};
+  if (base && ctx.r3.u32) {
     const uint32_t obj = ctx.r3.u32;
     const uint32_t mv = TraceLoad32(base, obj + 264u);
-    if (s_vp_logs.fetch_add(1u, std::memory_order_relaxed) < 24u) {
-      REXLOG_INFO("HudVpTrace: obj=0x{:08X} mv=0x{:08X} lr=0x{:08X} rect=({},{},{}x{})",
-                  obj, mv, static_cast<uint32_t>(ctx.lr),
-                  ctx.r4.s32, ctx.r5.s32, ctx.r6.s32, ctx.r7.s32);
+    const int32_t vx = ctx.r4.s32;
+    const int32_t vy = ctx.r5.s32;
+    const int32_t vw = ctx.r6.s32;
+    const int32_t vh = ctx.r7.s32;
+    if (obj == crackdown2::g_ctrl_box_obj.load(std::memory_order_relaxed)) {
+      crackdown2::g_ctrl_box_vp_x.store(vx, std::memory_order_relaxed);
+      crackdown2::g_ctrl_box_vp_y.store(vy, std::memory_order_relaxed);
+      crackdown2::g_ctrl_box_vp_w.store(vw, std::memory_order_relaxed);
+      crackdown2::g_ctrl_box_vp_h.store(vh, std::memory_order_relaxed);
+    }
+    for (auto& slot : crackdown2::g_world_prompts) {
+      if (slot.obj.load(std::memory_order_relaxed) == obj) {
+        slot.mv.store(mv, std::memory_order_relaxed);
+        slot.vp_x.store(vx, std::memory_order_relaxed);
+        slot.vp_y.store(vy, std::memory_order_relaxed);
+        slot.vp_w.store(vw, std::memory_order_relaxed);
+        slot.vp_h.store(vh, std::memory_order_relaxed);
+        const bool kbm =
+            crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+        const int32_t bid = slot.btn_id.load(std::memory_order_relaxed);
+        if (slot.kbm_hidden.exchange(kbm, std::memory_order_relaxed) != kbm && mv && bid >= 0 &&
+            bid <= 3) {
+          const uint32_t vtable = TraceLoad32(base, mv);
+          if (vtable && TraceValidGuest(vtable + 68u)) {
+            TraceScopedRegs reg_guard(ctx);
+            crackdown2::ScopedHostGfxFlag host_guard;
+            static constexpr const char* kBtns[4] = {"aButton", "bButton", "yButton", "xButton"};
+            if (kbm) {
+              for (int i = 0; i < 4; ++i) {
+                char vp[32], ap[32];
+                std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[i]);
+                std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[i]);
+                crackdown2::SetMovieBoolVar(ctx, base, mv, vp, false, 0);
+                crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 0.0, 0);
+              }
+            } else {
+              char vp[32], ap[32];
+              std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[bid]);
+              std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[bid]);
+              crackdown2::SetMovieBoolVar(ctx, base, mv, vp, true, 0);
+              crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 100.0, 0);
+            }
+          }
+        }
+        break;
+      }
     }
   }
   __imp__sub_828D2440(ctx, base);
 }
 
-// Read-only Setup tracer on GFxMovieView::Invoke (no nested GetVariable calls!).
+// Read-only tracer on GFxMovieView::Invoke (no nested GetVariable calls!).
 REX_HOOK_RAW(sub_82E3EE10) {
   char method[128]{};
   ReadGuestCStr(base, ctx.r4.u32, method, sizeof(method));
@@ -2386,6 +3173,25 @@ REX_HOOK_RAW(sub_82E3EE10) {
     if (log_it) {
       REXLOG_INFO("HudSetupTrace: mv=0x{:08X} lr=0x{:08X} argc={} a0={} a1={}",
                   ctx.r3.u32, static_cast<uint32_t>(ctx.lr), argc, a0, a1);
+    }
+  } else if (method[0]) {
+    static std::mutex s_m_mtx;
+    static std::unordered_set<std::string> s_m_seen;
+    bool log_it = false;
+    {
+      std::lock_guard<std::mutex> lock(s_m_mtx);
+      if (s_m_seen.size() < 48u && s_m_seen.insert(std::string(method)).second) {
+        log_it = true;
+      }
+    }
+    if (log_it) {
+      char a0[64]{}, a1[48]{};
+      const uint32_t args_ea = ctx.r6.u32;
+      const uint32_t argc = ctx.r7.u32;
+      if (argc >= 1u) SummarizeGfxValue(base, args_ea, a0, sizeof(a0));
+      if (argc >= 2u) SummarizeGfxValue(base, args_ea + 16u, a1, sizeof(a1));
+      REXLOG_INFO("GfxInvokeTrace: mv=0x{:08X} lr=0x{:08X} method='{}' argc={} a0={} a1={}",
+                  ctx.r3.u32, static_cast<uint32_t>(ctx.lr), method, argc, a0, a1);
     }
   }
   __imp__sub_82E3EE10(ctx, base);

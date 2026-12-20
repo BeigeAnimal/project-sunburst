@@ -118,13 +118,21 @@
       "new": {
         "enabled": "1",
         "raw_mouse_input": "1",
-        "aim_acceleration": "0",
+        "mouse_aim_acceleration": "0",
         "invert_mouse_y": "0",
         "invert_mouse_x": "0",
         "aim_toggle": "0",
         "crouch_toggle": "0",
         "mouse_smoothing": "0",
-        "ctrl_invert_y": "0"
+        "mouse_wheel_swap": "1",
+        "auto_center_camera": "1",
+        "ctrl_invert_y": "0",
+        "ctrl_invert_x": "0",
+        "ctrl_aim_toggle": "0",
+        "ctrl_crouch_toggle": "0",
+        "ctrl_deadzone": "5",
+        "ctrl_rumble": "4",
+        "ctrl_aim_acceleration": "0"
       }
     }
   ],
@@ -354,16 +362,121 @@
       "defaults": { "raw_mouse_input": "1" }
     },
     {
-      "id": "aim_accel",
-      "label": "Aim Acceleration",
+      "id": "mouse_aim_accel",
+      "label": "Mouse Aim Acceleration",
       "group": "Controls",
       "in": "kbm",
-      "help": "Toggle the game's built-in camera aim acceleration.",
+      "help": "Toggle speed-based aim acceleration for direct mouse look.",
       "choices": [
-        { "label": "Off", "set": { "aim_acceleration": "0" } },
-        { "label": "On", "set": { "aim_acceleration": "1" } }
+        { "label": "Off", "set": { "mouse_aim_acceleration": "0" } },
+        { "label": "On", "set": { "mouse_aim_acceleration": "1" } }
       ],
-      "defaults": { "aim_acceleration": "0" }
+      "defaults": { "mouse_aim_acceleration": "0" }
+    },
+    {
+      "id": "ctrl_aim_accel",
+      "label": "Controller Aim Acceleration",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Toggle the vanilla Xbox aim acceleration curve for controller sticks.",
+      "choices": [
+        { "label": "Off", "set": { "ctrl_aim_acceleration": "0" } },
+        { "label": "On", "set": { "ctrl_aim_acceleration": "1" } }
+      ],
+      "defaults": { "ctrl_aim_acceleration": "0" }
+    },
+    {
+      "id": "ctrl_invert_x",
+      "label": "Invert Controller X",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Invert horizontal look on controller.",
+      "choices": [
+        { "label": "Off", "set": { "ctrl_invert_x": "0" } },
+        { "label": "On", "set": { "ctrl_invert_x": "1" } }
+      ],
+      "defaults": { "ctrl_invert_x": "0" }
+    },
+    {
+      "id": "ctrl_aim_toggle",
+      "label": "Controller Aim Mode",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Choose whether aim/lock-on is held or toggled on controller.",
+      "choices": [
+        { "label": "Hold", "set": { "ctrl_aim_toggle": "0" } },
+        { "label": "Toggle", "set": { "ctrl_aim_toggle": "1" } }
+      ],
+      "defaults": { "ctrl_aim_toggle": "0" }
+    },
+    {
+      "id": "ctrl_crouch_toggle",
+      "label": "Controller Crouch Mode",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Choose whether crouch is held or toggled on controller.",
+      "choices": [
+        { "label": "Hold", "set": { "ctrl_crouch_toggle": "0" } },
+        { "label": "Toggle", "set": { "ctrl_crouch_toggle": "1" } }
+      ],
+      "defaults": { "ctrl_crouch_toggle": "0" }
+    },
+    {
+      "id": "ctrl_deadzone",
+      "label": "Controller Deadzone",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Adjust controller analog stick deadzone (Xbox uses the original game curve).",
+      "choices": [
+        { "label": "5%", "set": { "ctrl_deadzone": "0" } },
+        { "label": "10%", "set": { "ctrl_deadzone": "1" } },
+        { "label": "15%", "set": { "ctrl_deadzone": "2" } },
+        { "label": "20%", "set": { "ctrl_deadzone": "3" } },
+        { "label": "25%", "set": { "ctrl_deadzone": "4" } },
+        { "label": "Xbox (Default)", "set": { "ctrl_deadzone": "5" } }
+      ],
+      "defaults": { "ctrl_deadzone": "5" }
+    },
+    {
+      "id": "ctrl_rumble",
+      "label": "Controller Rumble",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Adjust controller vibration strength.",
+      "choices": [
+        { "label": "Off", "set": { "ctrl_rumble": "0" } },
+        { "label": "25%", "set": { "ctrl_rumble": "1" } },
+        { "label": "50%", "set": { "ctrl_rumble": "2" } },
+        { "label": "75%", "set": { "ctrl_rumble": "3" } },
+        { "label": "100%", "set": { "ctrl_rumble": "4" } }
+      ],
+      "defaults": { "ctrl_rumble": "4" }
+    },
+    {
+      "id": "mouse_wheel_swap",
+      "label": "Mouse Wheel Weapon Swap",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Enable, disable, or restrict scroll direction for weapon swap on foot.",
+      "choices": [
+        { "label": "Off", "set": { "mouse_wheel_swap": "0" } },
+        { "label": "Both", "set": { "mouse_wheel_swap": "1" } },
+        { "label": "Up Only", "set": { "mouse_wheel_swap": "2" } },
+        { "label": "Down Only", "set": { "mouse_wheel_swap": "3" } }
+      ],
+      "defaults": { "mouse_wheel_swap": "1" }
+    },
+    {
+      "id": "auto_center_camera",
+      "label": "Auto-Center Camera",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Automatically re-center the camera behind the player while moving.",
+      "choices": [
+        { "label": "Off", "set": { "auto_center_camera": "0" } },
+        { "label": "On", "set": { "auto_center_camera": "1" } }
+      ],
+      "defaults": { "auto_center_camera": "1" }
     },
     {
       "id": "invert_mouse_y",

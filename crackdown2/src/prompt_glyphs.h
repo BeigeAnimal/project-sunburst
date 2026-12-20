@@ -1,6 +1,6 @@
-// crackdown2 - KB&M outline prompt glyph manager (Kenney Input Prompts 1.5A, CC0).
+// crackdown2 - KB&M prompt glyph manager (Kenney Input Prompts 1.5A, CC0).
 //
-// Maps live KbmBinding / Xbox 360 menu button IDs to Kenney *_outline.png glyphs, decodes PNGs via
+// Maps live KbmBinding / Xbox 360 menu button IDs to Kenney filled *.png glyphs, decodes PNGs via
 // Windows WIC, tracks active KB&M vs controller mode, and feeds screen-space quads to
 // D3D12ImmediateDrawer::RenderPromptGlyphs() with viewport-aware scaling.
 
@@ -25,6 +25,8 @@ struct PromptGlyphSubmit {
   float stage_size = 30.0f;   // Square draw size in 1280x720 stage px (~22.5px visible keycap)
   uint32_t tint_rgba = 0xFFFFFFFFu;
   float alpha = 1.0f;
+  bool opaque_backing = false;  // Draws a small dark square behind the glyph to cover baked icons
+  int8_t arrow_side = 0;        // -1 = left arrow, +1 = right arrow flanking the glyph
 };
 
 struct PromptRenderQuad {
@@ -33,6 +35,8 @@ struct PromptRenderQuad {
   float y = 0.0f;             // Physical backbuffer center Y
   float size = 0.0f;          // Physical backbuffer square size
   uint32_t tint_rgba = 0xFFFFFFFFu;
+  bool opaque_backing = false;
+  int8_t arrow_side = 0;
 };
 
 class PromptGlyphs {
@@ -40,7 +44,11 @@ class PromptGlyphs {
   static constexpr uint32_t kGroupFooter = 0u;
   static constexpr uint32_t kGroupPopup = 1u;
   static constexpr uint32_t kGroupSocialBar = 2u;
-  static constexpr uint32_t kGroupCount = 3u;
+  static constexpr uint32_t kGroupOptionsBar = 3u;
+  static constexpr uint32_t kGroupWorldPrompts = 4u;
+  static constexpr uint32_t kGroupControlsBox = 5u;
+  static constexpr uint32_t kGroupPauseTabs = 6u;
+  static constexpr uint32_t kGroupCount = 7u;
 
   static PromptGlyphs& Instance();
 
@@ -63,7 +71,7 @@ class PromptGlyphs {
     return vis_cache_gen_.load(std::memory_order_relaxed);
   }
 
-  // Maps any live keyboard/mouse binding to a Kenney *_outline.png filename.
+  // Maps any live keyboard/mouse binding to a Kenney *.png filename.
   static const char* FilenameForBinding(KbmBinding b);
   // Maps an Xbox 360 button mask in Crackdown 2 menus to its PC menu key glyph filename.
   static const char* FilenameForMenuXboxButton(uint16_t btn_mask);
@@ -74,8 +82,17 @@ class PromptGlyphs {
   std::filesystem::path ResolveGlyphPath(const char* filename) const;
 
   // Collects active, non-expired prompt quads transformed to physical backbuffer pixels.
+  // Automatically skips groups that were already rendered directly into the guest RT this frame.
   void CollectRenderQuads(uint32_t rt_w, uint32_t rt_h,
                           std::vector<PromptRenderQuad>& out_quads) const;
+
+  // Collects active quads for a single group (used for mid-frame in-scene rendering so game
+  // overlays like the white Agent save icon naturally draw on top).
+  void CollectGroupQuads(uint32_t group_id, uint32_t rt_w, uint32_t rt_h, bool use_present_vp,
+                         std::vector<PromptRenderQuad>& out_quads) const;
+
+  // Records that group_id was rendered directly into the guest RT this frame.
+  void MarkGroupRenderedInScene(uint32_t group_id);
 
   // Loads a PNG file from disk into tightly-packed 32-bit RGBA via Windows WIC.
   static bool LoadPngRgba(const std::filesystem::path& path, uint32_t& out_w, uint32_t& out_h,
@@ -94,6 +111,7 @@ class PromptGlyphs {
   std::atomic<bool> kbm_active_{true};
   std::atomic<uint32_t> vis_cache_gen_{1};
   std::array<GroupState, kGroupCount> groups_{};
+  std::array<std::atomic<int64_t>, kGroupCount> in_scene_ms_{};
 };
 
 }  // namespace crackdown2

@@ -631,6 +631,46 @@ struct CursorMeshBuilder {
 
 }  // namespace
 
+bool D3D12ImmediateDrawer::RenderPromptGroupInScene(uint32_t group_id,
+                                                    D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                                                    uint32_t rt_w, uint32_t rt_h) {
+  auto& backend = D3D12Backend::Instance();
+  if (!backend.IsInitialized() || !backend.frame_open() || !pipeline_ready_) return false;
+  if (rt_w == 0 || rt_h == 0) return false;
+
+  prompt_quads_.clear();
+  crackdown2::PromptGlyphs::Instance().CollectGroupQuads(group_id, rt_w, rt_h, false,
+                                                         prompt_quads_);
+  if (prompt_quads_.empty()) return false;
+
+  prompt_tex_ids_.resize(prompt_quads_.size());
+  bool all_ready = true;
+  {
+    std::lock_guard<std::mutex> lock(tex_mutex_);
+    for (size_t i = 0; i < prompt_quads_.size(); ++i) {
+      const auto& q = prompt_quads_[i];
+      prompt_tex_ids_[i] = ImTextureID_Invalid;
+      if (!q.filename || !q.filename[0]) continue;
+      auto cit = glyph_tex_cache_.find(std::string_view(q.filename));
+      if (cit == glyph_tex_cache_.end()) {
+        all_ready = false;
+        break;
+      }
+      auto tit = textures_.find(cit->second);
+      if (tit == textures_.end() || !tit->second || !tit->second->uploaded ||
+          !tit->second->srv.valid()) {
+        all_ready = false;
+        break;
+      }
+      prompt_tex_ids_[i] = cit->second;
+    }
+  }
+  if (!all_ready) return false;
+
+  backend.cmd_list()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  return DrawPromptQuadList(rt_w, rt_h);
+}
+
 bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
   auto& backend = D3D12Backend::Instance();
   if (!backend.IsInitialized() || !backend.frame_open()) return false;
@@ -645,7 +685,7 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
 
   if (!EnsurePipeline()) return false;
 
-  // Lazily decode and enqueue any newly requested Kenney outline PNGs, resolving IDs once.
+  // Lazily decode and enqueue any newly requested Kenney PNGs, resolving IDs once.
   prompt_tex_ids_.resize(prompt_quads_.size());
   bool any_new_tex = false;
   for (size_t i = 0; i < prompt_quads_.size(); ++i) {
@@ -682,6 +722,11 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
     ProcessPendingTextureOps();
   }
 
+  return DrawPromptQuadList(rt_w, rt_h);
+}
+
+bool D3D12ImmediateDrawer::DrawPromptQuadList(uint32_t rt_w, uint32_t rt_h) {
+  auto& backend = D3D12Backend::Instance();
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
   ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
   cmd->SetDescriptorHeaps(2, heaps);
@@ -716,12 +761,25 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
     out[3] = {{cx - half, cy + half}, {0.0f, 1.0f}, col};
   };
 
+  auto emit_tri = [](ImDrawVert* out, float x0, float y0, float x1, float y1, float x2, float y2,
+                     ImU32 col) {
+    out[0] = {{x0, y0}, {0.5f, 0.5f}, col};
+    out[1] = {{x1, y1}, {0.5f, 0.5f}, col};
+    out[2] = {{x2, y2}, {0.5f, 0.5f}, col};
+  };
+
   // Subtle dark shadow + 4-way outline halo behind each crisp white Kenney outline PNG so prompts
   // remain readable over both dark menus and bright Pacific City sky/buildings.
   std::lock_guard<std::mutex> lock(tex_mutex_);
   constexpr uint32_t kVertsPerPrompt = 24u;
   constexpr uint32_t kBytesPerPrompt = kVertsPerPrompt * sizeof(ImDrawVert);
-  const uint32_t max_prompts = static_cast<uint32_t>(prompt_quads_.size());
+  uint32_t max_prompts = 0u;
+  for (const auto& q : prompt_quads_) {
+    max_prompts += 1u;
+    if (q.opaque_backing) max_prompts += 1u;
+    if (q.arrow_side != 0) max_prompts += 3u;
+  }
+  if (max_prompts == 0u) return true;
   auto vb = backend.AllocateUpload(max_prompts * kBytesPerPrompt, 16);
   auto ib = backend.AllocateUpload(static_cast<uint32_t>(sizeof(kGlyphIndices)), 16);
   if (!vb.cpu_ptr || !ib.cpu_ptr) return true;
@@ -747,10 +805,63 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
     const auto& q = prompt_quads_[i];
     const float half = q.size * 0.5f;
     const uint32_t alpha = (q.tint_rgba >> 24) & 0xFFu;
-    const ImU32 halo_col =
-        RgbaU32(0, 0, 0, static_cast<uint8_t>((alpha * 115u) / 255u));
     const ImU32 drop_col =
         RgbaU32(0, 0, 0, static_cast<uint8_t>((alpha * 165u) / 255u));
+    if (q.opaque_backing && default_white_srv_.valid()) {
+      // Cover baked Scaleform icons (e.g. Pause Menu LS circles) with a clean header-matched box.
+      const ImU32 back_col = RgbaU32(8, 10, 22, static_cast<uint8_t>(alpha));
+      const float back_half = half * 1.03f;
+      ImDrawVert* bdst = vb_verts + static_cast<size_t>(emit_idx) * kVertsPerPrompt;
+      emit_quad(bdst, q.x, q.y, back_half, back_col);
+      if (default_white_srv_.gpu.ptr != last_srv_gpu) {
+        cmd->SetGraphicsRootDescriptorTable(1, default_white_srv_.gpu);
+        last_srv_gpu = default_white_srv_.gpu.ptr;
+      }
+      cmd->DrawIndexedInstanced(6, 1, 0, static_cast<INT>(emit_idx * kVertsPerPrompt), 0);
+      ++emit_idx;
+    }
+    if (q.arrow_side != 0 && default_white_srv_.valid()) {
+      const float dir = static_cast<float>(q.arrow_side);
+      const ImU32 back_col = RgbaU32(8, 10, 22, static_cast<uint8_t>(alpha));
+      if (default_white_srv_.gpu.ptr != last_srv_gpu) {
+        cmd->SetGraphicsRootDescriptorTable(1, default_white_srv_.gpu);
+        last_srv_gpu = default_white_srv_.gpu.ptr;
+      }
+      // 1. Dark header-matched triangle covering the old baked grey outline arrow.
+      {
+        const float bx = q.x + dir * (q.size * 0.62f);
+        const float tx = q.x + dir * (q.size * 1.15f);
+        const float hh = q.size * 0.41f;
+        ImDrawVert* adst = vb_verts + static_cast<size_t>(emit_idx) * kVertsPerPrompt;
+        emit_tri(adst, bx, q.y - hh, tx, q.y, bx, q.y + hh, back_col);
+        cmd->DrawIndexedInstanced(3, 1, 0, static_cast<INT>(emit_idx * kVertsPerPrompt), 0);
+        ++emit_idx;
+      }
+      // 2. Drop shadow matching the keycap shadow.
+      {
+        const float ox = sh_off * 0.9f;
+        const float oy = sh_off * 1.15f;
+        const float bx = q.x + dir * (q.size * 0.67f) + ox;
+        const float tx = q.x + dir * (q.size * 1.07f) + ox;
+        const float hh = q.size * 0.34f;
+        ImDrawVert* adst = vb_verts + static_cast<size_t>(emit_idx) * kVertsPerPrompt;
+        emit_tri(adst, bx, q.y + oy - hh, tx, q.y + oy, bx, q.y + oy + hh, drop_col);
+        cmd->DrawIndexedInstanced(3, 1, 0, static_cast<INT>(emit_idx * kVertsPerPrompt), 0);
+        ++emit_idx;
+      }
+      // 3. Matching solid tinted arrow triangle.
+      {
+        const float bx = q.x + dir * (q.size * 0.67f);
+        const float tx = q.x + dir * (q.size * 1.07f);
+        const float hh = q.size * 0.34f;
+        ImDrawVert* adst = vb_verts + static_cast<size_t>(emit_idx) * kVertsPerPrompt;
+        emit_tri(adst, bx, q.y - hh, tx, q.y, bx, q.y + hh, static_cast<ImU32>(q.tint_rgba));
+        cmd->DrawIndexedInstanced(3, 1, 0, static_cast<INT>(emit_idx * kVertsPerPrompt), 0);
+        ++emit_idx;
+      }
+    }
+    const ImU32 halo_col =
+        RgbaU32(0, 0, 0, static_cast<uint8_t>((alpha * 115u) / 255u));
 
     ImDrawVert* dst = vb_verts + static_cast<size_t>(emit_idx) * kVertsPerPrompt;
     emit_quad(dst + 0, q.x - sh_off, q.y, half, halo_col);

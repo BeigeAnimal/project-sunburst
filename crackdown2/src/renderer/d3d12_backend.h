@@ -104,6 +104,7 @@ class D3D12Backend {
   void OnWindowFocusGained();
   void SetOverlayRenderer(rex::IOverlayRenderer* renderer) { overlay_renderer_ = renderer; }
   void SetCursorDrawer(D3D12ImmediateDrawer* drawer) { cursor_drawer_ = drawer; }
+  D3D12ImmediateDrawer* cursor_drawer() const { return cursor_drawer_; }
   HWND hwnd() const { return hwnd_; }
 
   // Frame lifecycle (called on guest render thread)

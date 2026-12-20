@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <string_view>
 
@@ -63,6 +64,14 @@ constexpr uint32_t kCtrlLookSensMagic = 0x43544C31u;     // 'CTL1' CONTROLLER LO
 constexpr uint32_t kCtrlAimSensMagic = 0x43544C32u;      // 'CTL2' CONTROLLER AIM SENS (1..20)
 constexpr uint32_t kCtrlVehSensMagic = 0x43544C33u;      // 'CTL3' CONTROLLER VEHICLE SENS (1..20)
 constexpr uint32_t kCtrlInvertYMagic = 0x43544C34u;      // 'CTL4' CONTROLLER INVERT Y (OFF/ON)
+constexpr uint32_t kCtrlAimAccelMagic = 0x43544C35u;     // 'CTL5' CONTROLLER AIM ACCEL (OFF/ON)
+constexpr uint32_t kCtrlInvertXMagic = 0x43544C36u;      // 'CTL6' CONTROLLER INVERT X (OFF/ON)
+constexpr uint32_t kCtrlAimModeMagic = 0x43544C37u;      // 'CTL7' CONTROLLER AIM MODE (HOLD/TOGGLE)
+constexpr uint32_t kCtrlCrouchModeMagic = 0x43544C38u;   // 'CTL8' CONTROLLER CROUCH MODE (HOLD/TOGGLE)
+constexpr uint32_t kCtrlDeadzoneMagic = 0x43544C39u;     // 'CTL9' CONTROLLER DEADZONE (5%..25%, XBOX)
+constexpr uint32_t kCtrlRumbleMagic = 0x43544C41u;       // 'CTLA' CONTROLLER RUMBLE (OFF..100%)
+constexpr uint32_t kAutoCenterMagic = 0x43544C42u;       // 'CTLB' AUTO-CENTER CAMERA (OFF/ON)
+constexpr uint32_t kKbmWheelSwapMagic = 0x4B424D45u;     // 'KBME' WHEEL SWAP (OFF/BOTH/UP/DOWN)
 constexpr uint32_t kKbmOpenSettingsMagic = 0x4B424D30u;  // 'KBM0' open KB&M SETTINGS sub-page
 constexpr uint32_t kKbmEnabledMagic = 0x4B424D31u;       // 'KBM1' KB&M INPUT ON/OFF
 constexpr uint32_t kKbmMouseSensMagic = 0x4B424D32u;     // 'KBM2' MOUSE SENSITIVITY (1..20)
@@ -75,7 +84,7 @@ constexpr uint32_t kKbmCrouchModeMagic = 0x4B424D38u;    // 'KBM8' CROUCH MODE (
 constexpr uint32_t kKbmSmoothMagic = 0x4B424D39u;        // 'KBM9' MOUSE SMOOTHING (OFF/LOW/MED)
 constexpr uint32_t kKbmOpenBindingsMagic = 0x4B424D41u;  // 'KBMA' open KEY BINDINGS sub-page
 constexpr uint32_t kKbmResetBindsMagic = 0x4B424D42u;    // 'KBMB' RESET DEFAULTS
-constexpr uint32_t kAimAccelMagic = 0x4B424D43u;         // 'KBMC' AIM ACCELERATION (OFF/ON)
+constexpr uint32_t kMouseAimAccelMagic = 0x4B424D43u;    // 'KBMC' MOUSE AIM ACCELERATION (OFF/ON)
 constexpr uint32_t kKbmRawMouseMagic = 0x4B424D44u;      // 'KBMD' RAW MOUSE INPUT (OFF/ON)
 constexpr uint32_t kKbmBindMagicBase = 0x4B424E00u;      // 'KBN\0' + action index (0..17)
 
@@ -226,6 +235,15 @@ struct GuestUiStrings {
   uint32_t ctrl_aim_sens_desc = 0;
   uint32_t ctrl_veh_sens_desc = 0;
   uint32_t ctrl_invert_y_desc = 0;
+  uint32_t ctrl_invert_x_desc = 0;
+  uint32_t ctrl_aim_mode_desc = 0;
+  uint32_t ctrl_crouch_mode_desc = 0;
+  uint32_t ctrl_deadzone_labels[crackdown2::KbmInput::kDeadzonePresetCount]{};
+  uint32_t ctrl_deadzone_desc = 0;
+  uint32_t ctrl_rumble_labels[crackdown2::KbmInput::kRumblePresetCount]{};
+  uint32_t ctrl_rumble_desc = 0;
+  uint32_t auto_center_labels[2]{};
+  uint32_t auto_center_desc = 0;
   uint32_t ctrl_layout_label = 0;
   uint32_t ctrl_layout_desc = 0;
 
@@ -249,9 +267,12 @@ struct GuestUiStrings {
   uint32_t kbm_smooth_labels[crackdown2::KbmInput::kSmoothingPresetCount]{};
   uint32_t kbm_smooth_desc = 0;
   uint32_t aim_accel_labels[2]{};
-  uint32_t aim_accel_desc = 0;
+  uint32_t mouse_aim_accel_desc = 0;
+  uint32_t ctrl_aim_accel_desc = 0;
   uint32_t kbm_raw_mouse_labels[2]{};
   uint32_t kbm_raw_mouse_desc = 0;
+  uint32_t kbm_wheel_swap_labels[crackdown2::KbmInput::kWheelSwapPresetCount]{};
+  uint32_t kbm_wheel_swap_desc = 0;
   uint32_t kbm_bindings_label = 0;
   uint32_t kbm_bindings_desc = 0;
 
@@ -336,16 +357,16 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.vsync_labels[0] = AllocUtf16BE("VSYNC: OFF");
   s_strs.vsync_labels[1] = AllocUtf16BE("VSYNC: ON");
   s_strs.vsync_desc = AllocUtf16BE("SYNCHRONIZE FRAMES WITH DISPLAY REFRESH RATE");
-  s_strs.aspect_labels[0] = AllocUtf16BE("ASPECT: AUTO");
+  s_strs.aspect_labels[0] = AllocMutableUtf16BE(kBindSlotMaxChars);
   s_strs.aspect_labels[1] = AllocUtf16BE("ASPECT: 4:3");
   s_strs.aspect_labels[2] = AllocUtf16BE("ASPECT: 16:9");
   s_strs.aspect_labels[3] = AllocUtf16BE("ASPECT: 16:10");
   s_strs.aspect_labels[4] = AllocUtf16BE("ASPECT: 21:9");
   s_strs.aspect_labels[5] = AllocUtf16BE("ASPECT: 32:9");
-  s_strs.aspect_desc = AllocUtf16BE("CHANGE ASPECT RATIO");
+  s_strs.aspect_desc = AllocUtf16BE("CHANGE ASPECT RATIO (AUTO MATCHES MONITOR)");
   s_strs.fov_labels[0] = AllocUtf16BE("FOV: 90%");
   s_strs.fov_labels[1] = AllocUtf16BE("FOV: 95%");
-  s_strs.fov_labels[2] = AllocUtf16BE("FOV: DEFAULT");
+  s_strs.fov_labels[2] = AllocUtf16BE("FOV: 100%");
   s_strs.fov_labels[3] = AllocUtf16BE("FOV: 105%");
   s_strs.fov_labels[4] = AllocUtf16BE("FOV: 110%");
   s_strs.fov_labels[5] = AllocUtf16BE("FOV: 115%");
@@ -414,6 +435,25 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.ctrl_aim_sens_desc = AllocUtf16BE("ADJUST CONTROLLER AIM AND LOCK-ON SENSITIVITY");
   s_strs.ctrl_veh_sens_desc = AllocUtf16BE("ADJUST CONTROLLER VEHICLE CAMERA SENSITIVITY");
   s_strs.ctrl_invert_y_desc = AllocUtf16BE("INVERT CONTROLLER VERTICAL LOOK (Y AXIS)");
+  s_strs.ctrl_invert_x_desc = AllocUtf16BE("INVERT CONTROLLER HORIZONTAL LOOK (X AXIS)");
+  s_strs.ctrl_aim_mode_desc = AllocUtf16BE("CHOOSE HOLD OR TOGGLE FOR CONTROLLER AIM");
+  s_strs.ctrl_crouch_mode_desc = AllocUtf16BE("CHOOSE HOLD OR TOGGLE FOR CONTROLLER CROUCH");
+  s_strs.ctrl_deadzone_labels[0] = AllocUtf16BE("DEADZONE: 5%");
+  s_strs.ctrl_deadzone_labels[1] = AllocUtf16BE("DEADZONE: 10%");
+  s_strs.ctrl_deadzone_labels[2] = AllocUtf16BE("DEADZONE: 15%");
+  s_strs.ctrl_deadzone_labels[3] = AllocUtf16BE("DEADZONE: 20%");
+  s_strs.ctrl_deadzone_labels[4] = AllocUtf16BE("DEADZONE: 25%");
+  s_strs.ctrl_deadzone_labels[5] = AllocUtf16BE("DEADZONE: XBOX");
+  s_strs.ctrl_deadzone_desc = AllocUtf16BE("ADJUST CONTROLLER STICK DEADZONE");
+  s_strs.ctrl_rumble_labels[0] = AllocUtf16BE("RUMBLE: OFF");
+  s_strs.ctrl_rumble_labels[1] = AllocUtf16BE("RUMBLE: 25%");
+  s_strs.ctrl_rumble_labels[2] = AllocUtf16BE("RUMBLE: 50%");
+  s_strs.ctrl_rumble_labels[3] = AllocUtf16BE("RUMBLE: 75%");
+  s_strs.ctrl_rumble_labels[4] = AllocUtf16BE("RUMBLE: 100%");
+  s_strs.ctrl_rumble_desc = AllocUtf16BE("ADJUST CONTROLLER VIBRATION STRENGTH");
+  s_strs.auto_center_labels[0] = AllocUtf16BE("AUTO-CENTER: OFF");
+  s_strs.auto_center_labels[1] = AllocUtf16BE("AUTO-CENTER: ON");
+  s_strs.auto_center_desc = AllocUtf16BE("AUTOMATICALLY RE-CENTER CAMERA WHILE MOVING");
   s_strs.ctrl_layout_label = AllocUtf16BE("CONTROLLER LAYOUT");
   s_strs.ctrl_layout_desc = AllocUtf16BE("VIEW XBOX 360 CONTROLLER BUTTON LAYOUT");
 
@@ -454,10 +494,16 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.kbm_smooth_desc = AllocUtf16BE("SMOOTH RAW MOUSE CAMERA INPUT");
   s_strs.aim_accel_labels[0] = AllocUtf16BE("AIM ACCEL: OFF");
   s_strs.aim_accel_labels[1] = AllocUtf16BE("AIM ACCEL: ON");
-  s_strs.aim_accel_desc = AllocUtf16BE("TOGGLE AIM ACCELERATION FOR CONTROLLER AND MOUSE");
+  s_strs.mouse_aim_accel_desc = AllocUtf16BE("TOGGLE SPEED-BASED AIM ACCELERATION FOR MOUSE");
+  s_strs.ctrl_aim_accel_desc = AllocUtf16BE("TOGGLE VANILLA XBOX AIM ACCELERATION FOR CONTROLLER");
   s_strs.kbm_raw_mouse_labels[0] = AllocUtf16BE("RAW MOUSE: OFF");
   s_strs.kbm_raw_mouse_labels[1] = AllocUtf16BE("RAW MOUSE: ON");
   s_strs.kbm_raw_mouse_desc = AllocUtf16BE("BYPASS WINDOWS POINTER SPEED AND MOUSE ACCELERATION");
+  s_strs.kbm_wheel_swap_labels[0] = AllocUtf16BE("WHEEL SWAP: OFF");
+  s_strs.kbm_wheel_swap_labels[1] = AllocUtf16BE("WHEEL SWAP: BOTH");
+  s_strs.kbm_wheel_swap_labels[2] = AllocUtf16BE("WHEEL SWAP: UP");
+  s_strs.kbm_wheel_swap_labels[3] = AllocUtf16BE("WHEEL SWAP: DOWN");
+  s_strs.kbm_wheel_swap_desc = AllocUtf16BE("TOGGLE OR RESTRICT MOUSE WHEEL WEAPON SWAP");
   s_strs.kbm_bindings_label = AllocUtf16BE("KEY BINDINGS");
   s_strs.kbm_bindings_desc = AllocUtf16BE("REMAP KEYBOARD AND MOUSE CONTROLS");
 
@@ -508,6 +554,49 @@ void RefreshDisplayAutoLabels() {
     std::snprintf(buf, sizeof(buf), "FPS: AUTO (%uHZ)", mhz);
     WriteUtf16BEInPlace(s.refresh_labels[0], kBindSlotMaxChars, buf);
   }
+  if (s.aspect_labels[0]) {
+    uint32_t rw = mw, rh = mh;
+    if (rw == 0u || rh == 0u) {
+      rw = backend.width();
+      rh = backend.height();
+    }
+    const char* ratio_label = nullptr;
+    if (rw > 0u && rh > 0u) {
+      const float r = static_cast<float>(rw) / static_cast<float>(rh);
+      if (std::fabs(r - (4.0f / 3.0f)) < 0.03f) {
+        ratio_label = "4:3";
+      } else if (std::fabs(r - (5.0f / 4.0f)) < 0.03f) {
+        ratio_label = "5:4";
+      } else if (std::fabs(r - (3.0f / 2.0f)) < 0.03f) {
+        ratio_label = "3:2";
+      } else if (std::fabs(r - (16.0f / 10.0f)) < 0.03f) {
+        ratio_label = "16:10";
+      } else if (std::fabs(r - (16.0f / 9.0f)) < 0.03f) {
+        ratio_label = "16:9";
+      } else if (std::fabs(r - (21.0f / 9.0f)) < 0.08f) {
+        ratio_label = "21:9";
+      } else if (std::fabs(r - (32.0f / 9.0f)) < 0.08f) {
+        ratio_label = "32:9";
+      }
+    }
+    char buf[48];
+    if (ratio_label) {
+      std::snprintf(buf, sizeof(buf), "ASPECT: AUTO (%s)", ratio_label);
+    } else if (rw > 0u && rh > 0u) {
+      const uint32_t g = std::gcd(rw, rh);
+      const uint32_t aw = rw / g;
+      const uint32_t ah = rh / g;
+      if (aw <= 64u && ah <= 64u) {
+        std::snprintf(buf, sizeof(buf), "ASPECT: AUTO (%u:%u)", aw, ah);
+      } else {
+        std::snprintf(buf, sizeof(buf), "ASPECT: AUTO (%.2f:1)",
+                      static_cast<float>(rw) / static_cast<float>(rh));
+      }
+    } else {
+      std::snprintf(buf, sizeof(buf), "ASPECT: AUTO (16:9)");
+    }
+    WriteUtf16BEInPlace(s.aspect_labels[0], kBindSlotMaxChars, buf);
+  }
 }
 
 void UpdateLiveAutoOptionLabelsInPanel(PPCContext& ctx, uint8_t* base, uint32_t panel,
@@ -538,6 +627,12 @@ void UpdateLiveAutoOptionLabelsInPanel(PPCContext& ctx, uint8_t* base, uint32_t 
       ctx.r3.u64 = it;
       ctx.r4.u64 = 0u;
       ctx.r5.u64 = s.refresh_labels[0];
+      ctx.r6.u64 = 0u;
+      sub_821E9E70(ctx, base);
+    } else if (tag == kAspectRatioMagic && s.aspect_labels[0]) {
+      ctx.r3.u64 = it;
+      ctx.r4.u64 = 0u;
+      ctx.r5.u64 = s.aspect_labels[0];
       ctx.r6.u64 = 0u;
       sub_821E9E70(ctx, base);
     }
@@ -774,14 +869,12 @@ void RebuildScreen28Panel(PPCContext& ctx, uint8_t* base, uint32_t screen, Scree
                                 crackdown2::renderer::NativeD3DDevice::kSharpnessPresetCount,
                                 dev.GetSharpnessPreset(), s.sharp_desc, kSharpnessMagic);
   } else if (mode == Screen28Mode::kControlsRoot) {
-    auto& kbm = crackdown2::KbmInput::Instance();
+    // Clean 2-entry hub: Controller vs Keyboard & Mouse.
     CreateActionItem(ctx, base, panel, s.controller_label, s.controller_desc, 3u,
                      kCtrlOpenSettingsMagic);
     CreateActionItem(ctx, base, panel, s.kbm_label, s.kbm_desc, 3u, kKbmOpenSettingsMagic);
-    CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
-                                kbm.IsAimAcceleration() ? 1u : 0u, s.aim_accel_desc,
-                                kAimAccelMagic);
   } else if (mode == Screen28Mode::kControllerSettings) {
+    // Logical order: Sensitivity -> Axis/Feel -> Controller Layout (screen 29 untouched).
     auto& kbm = crackdown2::KbmInput::Instance();
     CreateCustomMultiOptionItem(ctx, base, panel, s.ctrl_look_sens_labels,
                                 crackdown2::KbmInput::kSensitivitySteps,
@@ -798,11 +891,32 @@ void RebuildScreen28Panel(PPCContext& ctx, uint8_t* base, uint32_t screen, Scree
     CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_invert_y_labels, 2u,
                                 kbm.IsCtrlInvertY() ? 1u : 0u, s.ctrl_invert_y_desc,
                                 kCtrlInvertYMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_invert_x_labels, 2u,
+                                kbm.IsCtrlInvertX() ? 1u : 0u, s.ctrl_invert_x_desc,
+                                kCtrlInvertXMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_aim_mode_labels, 2u,
+                                kbm.IsCtrlAimToggle() ? 1u : 0u, s.ctrl_aim_mode_desc,
+                                kCtrlAimModeMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_crouch_mode_labels, 2u,
+                                kbm.IsCtrlCrouchToggle() ? 1u : 0u, s.ctrl_crouch_mode_desc,
+                                kCtrlCrouchModeMagic);
     CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
-                                kbm.IsAimAcceleration() ? 1u : 0u, s.aim_accel_desc,
-                                kAimAccelMagic);
+                                kbm.IsCtrlAimAcceleration() ? 1u : 0u, s.ctrl_aim_accel_desc,
+                                kCtrlAimAccelMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.ctrl_deadzone_labels,
+                                crackdown2::KbmInput::kDeadzonePresetCount,
+                                kbm.GetCtrlDeadzonePreset(), s.ctrl_deadzone_desc,
+                                kCtrlDeadzoneMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.auto_center_labels, 2u,
+                                kbm.IsAutoCenterCamera() ? 1u : 0u, s.auto_center_desc,
+                                kAutoCenterMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.ctrl_rumble_labels,
+                                crackdown2::KbmInput::kRumblePresetCount,
+                                kbm.GetCtrlRumblePreset(), s.ctrl_rumble_desc,
+                                kCtrlRumbleMagic);
     CreateActionItem(ctx, base, panel, s.ctrl_layout_label, s.ctrl_layout_desc, 2u, 29u);
   } else if (mode == Screen28Mode::kKbmSettings) {
+    // Logical order: Master toggle -> Sensitivity -> Axes -> Behavior -> Mouse feel -> Key Bindings.
     auto& kbm = crackdown2::KbmInput::Instance();
     CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_enabled_labels, 2u,
                                 kbm.IsEnabled() ? 1u : 0u, s.kbm_enabled_desc, kKbmEnabledMagic);
@@ -830,15 +944,22 @@ void RebuildScreen28Panel(PPCContext& ctx, uint8_t* base, uint32_t screen, Scree
     CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_crouch_mode_labels, 2u,
                                 kbm.IsCrouchToggle() ? 1u : 0u, s.kbm_crouch_mode_desc,
                                 kKbmCrouchModeMagic);
-    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_smooth_labels,
-                                crackdown2::KbmInput::kSmoothingPresetCount,
-                                kbm.GetMouseSmoothingPreset(), s.kbm_smooth_desc, kKbmSmoothMagic);
-    CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
-                                kbm.IsAimAcceleration() ? 1u : 0u, s.aim_accel_desc,
-                                kAimAccelMagic);
     CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_raw_mouse_labels, 2u,
                                 kbm.IsRawMouseInput() ? 1u : 0u, s.kbm_raw_mouse_desc,
                                 kKbmRawMouseMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
+                                kbm.IsMouseAimAcceleration() ? 1u : 0u, s.mouse_aim_accel_desc,
+                                kMouseAimAccelMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_smooth_labels,
+                                crackdown2::KbmInput::kSmoothingPresetCount,
+                                kbm.GetMouseSmoothingPreset(), s.kbm_smooth_desc, kKbmSmoothMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_wheel_swap_labels,
+                                crackdown2::KbmInput::kWheelSwapPresetCount,
+                                kbm.GetWheelSwapPreset(), s.kbm_wheel_swap_desc,
+                                kKbmWheelSwapMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.auto_center_labels, 2u,
+                                kbm.IsAutoCenterCamera() ? 1u : 0u, s.auto_center_desc,
+                                kAutoCenterMagic);
     CreateActionItem(ctx, base, panel, s.kbm_bindings_label, s.kbm_bindings_desc, 3u,
                      kKbmOpenBindingsMagic);
   } else if (mode == Screen28Mode::kKbmBindings) {
@@ -960,8 +1081,24 @@ void SyncCustomItemsInPanel(uint32_t panel) {
       Store32(item + 12u, kbm.IsCrouchToggle() ? 1u : 0u);
     } else if (tag == kKbmSmoothMagic) {
       Store32(item + 12u, kbm.GetMouseSmoothingPreset());
-    } else if (tag == kAimAccelMagic) {
-      Store32(item + 12u, kbm.IsAimAcceleration() ? 1u : 0u);
+    } else if (tag == kMouseAimAccelMagic) {
+      Store32(item + 12u, kbm.IsMouseAimAcceleration() ? 1u : 0u);
+    } else if (tag == kCtrlAimAccelMagic) {
+      Store32(item + 12u, kbm.IsCtrlAimAcceleration() ? 1u : 0u);
+    } else if (tag == kCtrlInvertXMagic) {
+      Store32(item + 12u, kbm.IsCtrlInvertX() ? 1u : 0u);
+    } else if (tag == kCtrlAimModeMagic) {
+      Store32(item + 12u, kbm.IsCtrlAimToggle() ? 1u : 0u);
+    } else if (tag == kCtrlCrouchModeMagic) {
+      Store32(item + 12u, kbm.IsCtrlCrouchToggle() ? 1u : 0u);
+    } else if (tag == kCtrlDeadzoneMagic) {
+      Store32(item + 12u, kbm.GetCtrlDeadzonePreset());
+    } else if (tag == kCtrlRumbleMagic) {
+      Store32(item + 12u, kbm.GetCtrlRumblePreset());
+    } else if (tag == kAutoCenterMagic) {
+      Store32(item + 12u, kbm.IsAutoCenterCamera() ? 1u : 0u);
+    } else if (tag == kKbmWheelSwapMagic) {
+      Store32(item + 12u, kbm.GetWheelSwapPreset());
     } else if (tag == kKbmRawMouseMagic) {
       Store32(item + 12u, kbm.IsRawMouseInput() ? 1u : 0u);
     } else if (tag == kCtrlLookSensMagic) {
@@ -1053,8 +1190,24 @@ void ApplyMultiOptionTag(uint32_t tag, uint32_t new_idx) {
     kbm.SetCrouchToggle(new_idx != 0u);
   } else if (tag == kKbmSmoothMagic && new_idx < crackdown2::KbmInput::kSmoothingPresetCount) {
     kbm.SetMouseSmoothingPreset(new_idx);
-  } else if (tag == kAimAccelMagic && new_idx < 2u) {
-    kbm.SetAimAcceleration(new_idx != 0u);
+  } else if (tag == kMouseAimAccelMagic && new_idx < 2u) {
+    kbm.SetMouseAimAcceleration(new_idx != 0u);
+  } else if (tag == kCtrlAimAccelMagic && new_idx < 2u) {
+    kbm.SetCtrlAimAcceleration(new_idx != 0u);
+  } else if (tag == kCtrlInvertXMagic && new_idx < 2u) {
+    kbm.SetCtrlInvertX(new_idx != 0u);
+  } else if (tag == kCtrlAimModeMagic && new_idx < 2u) {
+    kbm.SetCtrlAimToggle(new_idx != 0u);
+  } else if (tag == kCtrlCrouchModeMagic && new_idx < 2u) {
+    kbm.SetCtrlCrouchToggle(new_idx != 0u);
+  } else if (tag == kCtrlDeadzoneMagic && new_idx < crackdown2::KbmInput::kDeadzonePresetCount) {
+    kbm.SetCtrlDeadzonePreset(new_idx);
+  } else if (tag == kCtrlRumbleMagic && new_idx < crackdown2::KbmInput::kRumblePresetCount) {
+    kbm.SetCtrlRumblePreset(new_idx);
+  } else if (tag == kAutoCenterMagic && new_idx < 2u) {
+    kbm.SetAutoCenterCamera(new_idx != 0u);
+  } else if (tag == kKbmWheelSwapMagic && new_idx < crackdown2::KbmInput::kWheelSwapPresetCount) {
+    kbm.SetWheelSwapPreset(new_idx);
   } else if (tag == kKbmRawMouseMagic && new_idx < 2u) {
     kbm.SetRawMouseInput(new_idx != 0u);
   } else if (tag == kCtrlLookSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
@@ -1084,10 +1237,15 @@ uint32_t GetMultiOptionPresetCount(uint32_t tag) {
   if (tag == kAnisoMagic) return crackdown2::renderer::NativeD3DDevice::kAnisoPresetCount;
   if (tag == kAoMagic) return crackdown2::renderer::NativeD3DDevice::kAoPresetCount;
   if (tag == kKbmEnabledMagic || tag == kKbmInvertYMagic || tag == kKbmInvertXMagic ||
-      tag == kKbmAimModeMagic || tag == kKbmCrouchModeMagic || tag == kAimAccelMagic ||
-      tag == kKbmRawMouseMagic || tag == kCtrlInvertYMagic) {
+      tag == kKbmAimModeMagic || tag == kKbmCrouchModeMagic || tag == kMouseAimAccelMagic ||
+      tag == kCtrlAimAccelMagic || tag == kKbmRawMouseMagic || tag == kCtrlInvertYMagic ||
+      tag == kCtrlInvertXMagic || tag == kCtrlAimModeMagic || tag == kCtrlCrouchModeMagic ||
+      tag == kAutoCenterMagic) {
     return 2u;
   }
+  if (tag == kCtrlDeadzoneMagic) return crackdown2::KbmInput::kDeadzonePresetCount;
+  if (tag == kCtrlRumbleMagic) return crackdown2::KbmInput::kRumblePresetCount;
+  if (tag == kKbmWheelSwapMagic) return crackdown2::KbmInput::kWheelSwapPresetCount;
   if (tag == kKbmMouseSensMagic || tag == kKbmAimSensMagic || tag == kKbmVehSensMagic ||
       tag == kCtrlLookSensMagic || tag == kCtrlAimSensMagic || tag == kCtrlVehSensMagic) {
     return crackdown2::KbmInput::kSensitivitySteps;

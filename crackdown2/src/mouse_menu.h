@@ -17,6 +17,11 @@ struct PPCContext;
 
 namespace crackdown2 {
 
+// Returns true when the active vehicle controls box indicates a ground vehicle
+// (e.g., shows Brake/Reverse or Handbrake — including armed vehicles like the Agency Tank).
+bool IsControlsBoxGroundVehicle(int64_t max_age_ms = 250);
+void ClearControlsBoxGroundVehicleLatch();
+
 enum class CursorVisualMode : uint8_t {
   kHidden = 0,
   kDefault = 1,

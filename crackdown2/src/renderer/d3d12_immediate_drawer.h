@@ -33,6 +33,12 @@ class D3D12ImmediateDrawer final : public rex::IOverlayRenderer {
   // constants, and sampler remain bound on the command list.
   bool RenderPromptGlyphs();
 
+  // Renders a single prompt group directly into the guest's R8G8B8A8_UNORM render target
+  // mid-frame (using already-cached textures only, zero mid-frame uploads) so later game
+  // UI like the white Agent save icon naturally draws on top.
+  bool RenderPromptGroupInScene(uint32_t group_id, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                                uint32_t rt_w, uint32_t rt_h);
+
   // Renders Crackdown 2's custom Agency HUD cursor directly onto the backbuffer.
   void RenderCustomCursor(bool state_already_bound = false);
 
@@ -56,6 +62,7 @@ class D3D12ImmediateDrawer final : public rex::IOverlayRenderer {
   };
 
   bool EnsurePipeline();
+  bool DrawPromptQuadList(uint32_t rt_w, uint32_t rt_h);
   void UploadTextureOnRenderThread(OverlayTexture& tex);
   void ProcessPendingTextureOps();
   void ProcessImGuiTextureUpdates(ImDrawData& draw_data);

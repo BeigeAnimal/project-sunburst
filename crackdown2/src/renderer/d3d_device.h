@@ -322,6 +322,9 @@ class NativeD3DDevice {
   float GetEffectiveAspectRatio() const;
   void GetPresentViewportRect(uint32_t bw, uint32_t bh, float& dst_x, float& dst_y,
                               float& dst_w, float& dst_h) const;
+  // Draws a PromptGlyphs group directly into the current guest color RT mid-frame
+  // so subsequent game draws (e.g. the Agent save icon) naturally overlap it.
+  void DrawPromptGroupInScene(uint32_t group_id);
   void SetRenderDistancePreset(uint32_t preset);
   uint32_t GetRenderDistancePreset() const {
     return render_distance_preset_.load(std::memory_order_acquire);

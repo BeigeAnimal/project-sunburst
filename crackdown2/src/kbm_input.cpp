@@ -341,6 +341,10 @@ void KbmInput::LoadSettings(const std::filesystem::path& user_root) {
     return;
   }
   std::string line;
+  bool seen_mouse_accel = false;
+  bool seen_ctrl_accel = false;
+  bool legacy_accel = false;
+  bool seen_legacy_accel = false;
   while (std::getline(in, line)) {
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
       line.pop_back();
@@ -373,8 +377,15 @@ void KbmInput::LoadSettings(const std::filesystem::path& user_root) {
       } else if (k == "mouse_smoothing") {
         const int p = std::clamp(std::stoi(v), 0, static_cast<int>(kSmoothingPresetCount) - 1);
         smoothing_preset_.store(static_cast<uint32_t>(p), std::memory_order_relaxed);
+      } else if (k == "mouse_aim_acceleration") {
+        mouse_aim_acceleration_.store(std::stoi(v) != 0, std::memory_order_relaxed);
+        seen_mouse_accel = true;
+      } else if (k == "ctrl_aim_acceleration") {
+        ctrl_aim_acceleration_.store(std::stoi(v) != 0, std::memory_order_relaxed);
+        seen_ctrl_accel = true;
       } else if (k == "aim_acceleration") {
-        aim_acceleration_.store(std::stoi(v) != 0, std::memory_order_relaxed);
+        legacy_accel = (std::stoi(v) != 0);
+        seen_legacy_accel = true;
       } else if (k == "raw_mouse_input") {
         raw_mouse_input_.store(std::stoi(v) != 0, std::memory_order_relaxed);
       } else if (k == "ctrl_look_sensitivity") {
@@ -389,6 +400,23 @@ void KbmInput::LoadSettings(const std::filesystem::path& user_root) {
       } else if (k == "ctrl_invert_y") {
         ctrl_invert_y_.store(std::stoi(v) != 0, std::memory_order_relaxed);
         ctrl_invert_y_dirty_.store(true, std::memory_order_relaxed);
+      } else if (k == "ctrl_invert_x") {
+        ctrl_invert_x_.store(std::stoi(v) != 0, std::memory_order_relaxed);
+      } else if (k == "ctrl_aim_toggle") {
+        ctrl_aim_toggle_.store(std::stoi(v) != 0, std::memory_order_relaxed);
+      } else if (k == "ctrl_crouch_toggle") {
+        ctrl_crouch_toggle_.store(std::stoi(v) != 0, std::memory_order_relaxed);
+      } else if (k == "ctrl_deadzone") {
+        const int p = std::clamp(std::stoi(v), 0, static_cast<int>(kDeadzonePresetCount) - 1);
+        ctrl_deadzone_preset_.store(static_cast<uint32_t>(p), std::memory_order_relaxed);
+      } else if (k == "ctrl_rumble") {
+        const int p = std::clamp(std::stoi(v), 0, static_cast<int>(kRumblePresetCount) - 1);
+        ctrl_rumble_preset_.store(static_cast<uint32_t>(p), std::memory_order_relaxed);
+      } else if (k == "mouse_wheel_swap") {
+        const int p = std::clamp(std::stoi(v), 0, static_cast<int>(kWheelSwapPresetCount) - 1);
+        wheel_swap_preset_.store(static_cast<uint32_t>(p), std::memory_order_relaxed);
+      } else if (k == "auto_center_camera") {
+        auto_center_camera_.store(std::stoi(v) != 0, std::memory_order_relaxed);
       } else {
         for (uint32_t i = 0; i < kActionCount; ++i) {
           if (k == kActionMeta[i].ini_key) {
@@ -403,12 +431,22 @@ void KbmInput::LoadSettings(const std::filesystem::path& user_root) {
     } catch (...) {
     }
   }
+  if (seen_legacy_accel) {
+    if (!seen_mouse_accel) {
+      mouse_aim_acceleration_.store(legacy_accel, std::memory_order_relaxed);
+    }
+    if (!seen_ctrl_accel) {
+      ctrl_aim_acceleration_.store(legacy_accel, std::memory_order_relaxed);
+    }
+  }
   ApplyRawMouseHint();
   REXLOG_INFO(
-      "KbmInput: loaded settings (enabled={}, sens={}, aim={}, veh={}, invertY={}, aimAccel={}, rawMouse={})",
+      "KbmInput: loaded settings (enabled={}, sens={}, aim={}, veh={}, invertY={}, mouseAccel={}, ctrlAccel={}, rawMouse={})",
       enabled_.load() ? "ON" : "OFF", mouse_sens_idx_.load() + 1, aim_sens_idx_.load() + 1,
       veh_sens_idx_.load() + 1, invert_mouse_y_.load() ? "ON" : "OFF",
-      aim_acceleration_.load() ? "ON" : "OFF", raw_mouse_input_.load() ? "ON" : "OFF");
+      mouse_aim_acceleration_.load() ? "ON" : "OFF",
+      ctrl_aim_acceleration_.load() ? "ON" : "OFF",
+      raw_mouse_input_.load() ? "ON" : "OFF");
 }
 
 void KbmInput::SaveSettingsLocked() {
@@ -427,12 +465,20 @@ void KbmInput::SaveSettingsLocked() {
   out << "aim_toggle=" << (aim_toggle_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
   out << "crouch_toggle=" << (crouch_toggle_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
   out << "mouse_smoothing=" << smoothing_preset_.load(std::memory_order_relaxed) << "\n";
-  out << "aim_acceleration=" << (aim_acceleration_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
+  out << "mouse_aim_acceleration=" << (mouse_aim_acceleration_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
   out << "raw_mouse_input=" << (raw_mouse_input_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
   out << "ctrl_look_sensitivity=" << (ctrl_look_sens_idx_.load(std::memory_order_relaxed) + 1) << "\n";
   out << "ctrl_aim_sensitivity=" << (ctrl_aim_sens_idx_.load(std::memory_order_relaxed) + 1) << "\n";
   out << "ctrl_vehicle_sensitivity=" << (ctrl_veh_sens_idx_.load(std::memory_order_relaxed) + 1) << "\n";
   out << "ctrl_invert_y=" << (ctrl_invert_y_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
+  out << "ctrl_aim_acceleration=" << (ctrl_aim_acceleration_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
+  out << "ctrl_invert_x=" << (ctrl_invert_x_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
+  out << "ctrl_aim_toggle=" << (ctrl_aim_toggle_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
+  out << "ctrl_crouch_toggle=" << (ctrl_crouch_toggle_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
+  out << "ctrl_deadzone=" << ctrl_deadzone_preset_.load(std::memory_order_relaxed) << "\n";
+  out << "ctrl_rumble=" << ctrl_rumble_preset_.load(std::memory_order_relaxed) << "\n";
+  out << "mouse_wheel_swap=" << wheel_swap_preset_.load(std::memory_order_relaxed) << "\n";
+  out << "auto_center_camera=" << (auto_center_camera_.load(std::memory_order_relaxed) ? 1 : 0) << "\n";
   for (uint32_t i = 0; i < kActionCount; ++i) {
     out << kActionMeta[i].ini_key << "=" << SerializeBinding(bindings_[i]) << "\n";
   }
@@ -532,9 +578,64 @@ void KbmInput::SetMouseSmoothingPreset(uint32_t preset) {
   SaveSettings();
 }
 
-void KbmInput::SetAimAcceleration(bool v) {
-  aim_acceleration_.store(v, std::memory_order_relaxed);
-  REXLOG_INFO("KbmInput: aim acceleration -> {}", v ? "ON (Xbox curve)" : "OFF (1:1 linear)");
+void KbmInput::SetMouseAimAcceleration(bool v) {
+  mouse_aim_acceleration_.store(v, std::memory_order_relaxed);
+  REXLOG_INFO("KbmInput: mouse aim acceleration -> {}", v ? "ON (speed ramp)" : "OFF (1:1 linear)");
+  SaveSettings();
+}
+
+void KbmInput::SetCtrlAimAcceleration(bool v) {
+  ctrl_aim_acceleration_.store(v, std::memory_order_relaxed);
+  REXLOG_INFO("KbmInput: controller aim acceleration -> {}", v ? "ON (Xbox curve)" : "OFF (1:1 linear)");
+  SaveSettings();
+}
+
+void KbmInput::SetCtrlInvertX(bool v) {
+  ctrl_invert_x_.store(v, std::memory_order_relaxed);
+  SaveSettings();
+}
+
+void KbmInput::SetCtrlAimToggle(bool v) {
+  ctrl_aim_toggle_.store(v, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    ctrl_aim_toggled_on_ = false;
+    SaveSettingsLocked();
+  }
+}
+
+void KbmInput::SetCtrlCrouchToggle(bool v) {
+  ctrl_crouch_toggle_.store(v, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    ctrl_crouch_toggled_on_ = false;
+    SaveSettingsLocked();
+  }
+}
+
+void KbmInput::SetCtrlDeadzonePreset(uint32_t preset) {
+  ctrl_deadzone_preset_.store(std::min(preset, kDeadzonePresetCount - 1u), std::memory_order_relaxed);
+  SaveSettings();
+}
+
+void KbmInput::SetCtrlRumblePreset(uint32_t preset) {
+  ctrl_rumble_preset_.store(std::min(preset, kRumblePresetCount - 1u), std::memory_order_relaxed);
+  SaveSettings();
+}
+
+float KbmInput::GetCtrlRumbleScale() const {
+  static constexpr float kScales[kRumblePresetCount] = {0.0f, 0.25f, 0.50f, 0.75f, 1.0f};
+  const uint32_t p = ctrl_rumble_preset_.load(std::memory_order_relaxed);
+  return kScales[p < kRumblePresetCount ? p : (kRumblePresetCount - 1u)];
+}
+
+void KbmInput::SetWheelSwapPreset(uint32_t preset) {
+  wheel_swap_preset_.store(std::min(preset, kWheelSwapPresetCount - 1u), std::memory_order_relaxed);
+  SaveSettings();
+}
+
+void KbmInput::SetAutoCenterCamera(bool v) {
+  auto_center_camera_.store(v, std::memory_order_relaxed);
   SaveSettings();
 }
 
@@ -809,6 +910,12 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
   const int16_t raw_ly = rex::memory::load_and_swap<int16_t>(st + 10);
   const int16_t raw_rx = rex::memory::load_and_swap<int16_t>(st + 12);
   const int16_t raw_ry = rex::memory::load_and_swap<int16_t>(st + 14);
+  uint16_t ctrl_btns = raw_btns;
+  uint8_t ctrl_lt = raw_lt;
+  int16_t ctrl_lx = raw_lx;
+  int16_t ctrl_ly = raw_ly;
+  int16_t ctrl_rx = raw_rx;
+  int16_t ctrl_ry = raw_ry;
   {
     const bool ctrl_active =
         raw_btns != 0u || raw_lt > 30u || raw_rt > 30u ||
@@ -839,7 +946,133 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
   const bool in_menu = guest_menu_blocking || IsInMenuNow();
   UpdatePointerMode(in_menu);
 
-  if (!enabled || rexglue_guide::IsOpen()) return;
+  if (!enabled || rexglue_guide::IsOpen()) {
+    // Still apply controller-only settings (deadzone, invert X, aim/crouch toggle) even when
+    // KB&M input is disabled.
+    const bool in_menu_disabled = IsInMenuNow();
+    if (!in_menu_disabled && !rexglue_guide::IsOpen()) {
+      const auto gctx = static_cast<GameplayContext>(gameplay_ctx_.load(std::memory_order_relaxed));
+      const uint32_t dz_preset = ctrl_deadzone_preset_.load(std::memory_order_relaxed);
+      if (dz_preset < 5u) {
+        static constexpr float kDzFrac[5] = {0.05f, 0.10f, 0.15f, 0.20f, 0.25f};
+        const float dz = kDzFrac[dz_preset];
+        auto remap_stick = [&](int16_t sx, int16_t sy, bool bypass_guest_dz,
+                               int16_t& ox, int16_t& oy) {
+          const float nx = std::clamp(static_cast<float>(sx) / 32767.0f, -1.0f, 1.0f);
+          const float ny = std::clamp(static_cast<float>(sy) / 32767.0f, -1.0f, 1.0f);
+          const float mag = std::hypot(nx, ny);
+          if (mag <= dz) {
+            ox = 0;
+            oy = 0;
+            return;
+          }
+          const float norm = std::min((mag - dz) / (1.0f - dz), 1.0f);
+          const float scale = bypass_guest_dz
+                                  ? ((kGuestRightStickDeadzone + kGuestRightStickMinStep +
+                                      norm * (32767.0f - kGuestRightStickDeadzone - kGuestRightStickMinStep)) /
+                                     mag)
+                                  : ((norm * 32767.0f) / mag);
+          ox = static_cast<int16_t>(std::clamp(std::lround(nx * scale), -32767L, 32767L));
+          oy = static_cast<int16_t>(std::clamp(std::lround(ny * scale), -32767L, 32767L));
+        };
+        remap_stick(ctrl_lx, ctrl_ly, false, ctrl_lx, ctrl_ly);
+        remap_stick(ctrl_rx, ctrl_ry, true, ctrl_rx, ctrl_ry);
+      }
+      if (ctrl_invert_x_.load(std::memory_order_relaxed) && ctrl_rx != 0) {
+        const int32_t neg = -static_cast<int32_t>(ctrl_rx);
+        ctrl_rx = static_cast<int16_t>(std::clamp(neg, -32767, 32767));
+      }
+      if (from_gameplay && gctx == GameplayContext::kOnFoot) {
+        if (ctrl_aim_toggle_.load(std::memory_order_relaxed)) {
+          const bool raw_aim = (raw_lt > 60u);
+          if (raw_aim && !prev_ctrl_aim_down_) ctrl_aim_toggled_on_ = !ctrl_aim_toggled_on_;
+          prev_ctrl_aim_down_ = raw_aim;
+          ctrl_lt = ctrl_aim_toggled_on_ ? 255u : 0u;
+        } else {
+          ctrl_aim_toggled_on_ = false;
+          prev_ctrl_aim_down_ = false;
+        }
+        if (ctrl_crouch_toggle_.load(std::memory_order_relaxed)) {
+          const bool raw_cr = (raw_btns & kBtnLS) != 0u;
+          if (raw_cr && !prev_ctrl_crouch_down_) ctrl_crouch_toggled_on_ = !ctrl_crouch_toggled_on_;
+          prev_ctrl_crouch_down_ = raw_cr;
+          if (ctrl_crouch_toggled_on_) ctrl_btns |= kBtnLS;
+          else ctrl_btns &= static_cast<uint16_t>(~kBtnLS);
+        } else {
+          ctrl_crouch_toggled_on_ = false;
+          prev_ctrl_crouch_down_ = false;
+        }
+      }
+      if (ctrl_btns != raw_btns || ctrl_lt != raw_lt || ctrl_lx != raw_lx ||
+          ctrl_ly != raw_ly || ctrl_rx != raw_rx || ctrl_ry != raw_ry) {
+        const uint32_t pkt = rex::memory::load_and_swap<uint32_t>(st + 0);
+        rex::memory::store_and_swap<uint32_t>(st + 0, pkt + 1u);
+        rex::memory::store_and_swap<uint16_t>(st + 4, ctrl_btns);
+        st[6] = ctrl_lt;
+        rex::memory::store_and_swap<int16_t>(st + 8, ctrl_lx);
+        rex::memory::store_and_swap<int16_t>(st + 10, ctrl_ly);
+        rex::memory::store_and_swap<int16_t>(st + 12, ctrl_rx);
+        rex::memory::store_and_swap<int16_t>(st + 14, ctrl_ry);
+      }
+    }
+    return;
+  }
+
+  // Apply controller-only adjustments (deadzone, invert X, aim/crouch toggle) during gameplay.
+  if (!in_menu) {
+    const auto gctx_ctrl = static_cast<GameplayContext>(gameplay_ctx_.load(std::memory_order_relaxed));
+    const uint32_t dz_preset = ctrl_deadzone_preset_.load(std::memory_order_relaxed);
+    if (dz_preset < 5u) {
+      static constexpr float kDzFrac[5] = {0.05f, 0.10f, 0.15f, 0.20f, 0.25f};
+      const float dz = kDzFrac[dz_preset];
+      auto remap_stick = [&](int16_t sx, int16_t sy, bool bypass_guest_dz,
+                             int16_t& ox, int16_t& oy) {
+        const float nx = std::clamp(static_cast<float>(sx) / 32767.0f, -1.0f, 1.0f);
+        const float ny = std::clamp(static_cast<float>(sy) / 32767.0f, -1.0f, 1.0f);
+        const float mag = std::hypot(nx, ny);
+        if (mag <= dz) {
+          ox = 0;
+          oy = 0;
+          return;
+        }
+        const float norm = std::min((mag - dz) / (1.0f - dz), 1.0f);
+        const float scale = bypass_guest_dz
+                                ? ((kGuestRightStickDeadzone + kGuestRightStickMinStep +
+                                    norm * (32767.0f - kGuestRightStickDeadzone - kGuestRightStickMinStep)) /
+                                   mag)
+                                : ((norm * 32767.0f) / mag);
+        ox = static_cast<int16_t>(std::clamp(std::lround(nx * scale), -32767L, 32767L));
+        oy = static_cast<int16_t>(std::clamp(std::lround(ny * scale), -32767L, 32767L));
+      };
+      remap_stick(ctrl_lx, ctrl_ly, false, ctrl_lx, ctrl_ly);
+      remap_stick(ctrl_rx, ctrl_ry, true, ctrl_rx, ctrl_ry);
+    }
+    if (ctrl_invert_x_.load(std::memory_order_relaxed) && ctrl_rx != 0) {
+      const int32_t neg = -static_cast<int32_t>(ctrl_rx);
+      ctrl_rx = static_cast<int16_t>(std::clamp(neg, -32767, 32767));
+    }
+    if (from_gameplay && gctx_ctrl == GameplayContext::kOnFoot) {
+      if (ctrl_aim_toggle_.load(std::memory_order_relaxed)) {
+        const bool raw_aim = (raw_lt > 60u);
+        if (raw_aim && !prev_ctrl_aim_down_) ctrl_aim_toggled_on_ = !ctrl_aim_toggled_on_;
+        prev_ctrl_aim_down_ = raw_aim;
+        ctrl_lt = ctrl_aim_toggled_on_ ? 255u : 0u;
+      } else {
+        ctrl_aim_toggled_on_ = false;
+        prev_ctrl_aim_down_ = false;
+      }
+      if (ctrl_crouch_toggle_.load(std::memory_order_relaxed)) {
+        const bool raw_cr = (raw_btns & kBtnLS) != 0u;
+        if (raw_cr && !prev_ctrl_crouch_down_) ctrl_crouch_toggled_on_ = !ctrl_crouch_toggled_on_;
+        prev_ctrl_crouch_down_ = raw_cr;
+        if (ctrl_crouch_toggled_on_) ctrl_btns |= kBtnLS;
+        else ctrl_btns &= static_cast<uint16_t>(~kBtnLS);
+      } else {
+        ctrl_crouch_toggled_on_ = false;
+        prev_ctrl_crouch_down_ = false;
+      }
+    }
+  }
 
   const int64_t now_ms = NowMs();
 
@@ -860,6 +1093,8 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
     }
     aim_toggled_on_ = false;
     crouch_toggled_on_ = false;
+    ctrl_aim_toggled_on_ = false;
+    ctrl_crouch_toggled_on_ = false;
     prev_in_menu_ = in_menu;
   }
   if (!pause_down) {
@@ -919,8 +1154,8 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
         input_->IsKeyDown(rex::VirtualKey::kBack)) {
       buttons |= kBtnB;
     }
-    if (input_->IsKeyDown(rex::VirtualKey::kQ)) buttons |= kBtnLB;
-    if (input_->IsKeyDown(rex::VirtualKey::kE)) buttons |= kBtnRB;
+    if (input_->IsKeyDown(rex::VirtualKey::kF1)) buttons |= kBtnLB;
+    if (input_->IsKeyDown(rex::VirtualKey::kF2)) buttons |= kBtnRB;
     if (input_->IsKeyDown(rex::VirtualKey::kY)) buttons |= kBtnY;
     if (input_->IsKeyDown(rex::VirtualKey::kX)) buttons |= kBtnX;
     if (input_->IsKeyDown(rex::VirtualKey::kTab)) buttons |= kBtnBack;
@@ -967,9 +1202,14 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
       }
       prev_crouch_down_ = crouch_raw;
 
-      // Mouse wheel swaps weapon on foot with a crisp 90ms pulse.
+      // Mouse wheel swaps weapon on foot with a crisp 90ms pulse (0=OFF,1=BOTH,2=UP,3=DOWN).
       const int32_t wheel = input_->TakeWheel();
-      if (wheel != 0 && gctx == GameplayContext::kOnFoot) {
+      const uint32_t ws_mode = wheel_swap_preset_.load(std::memory_order_relaxed);
+      const bool wheel_match =
+          (ws_mode == 1u && wheel != 0) ||
+          (ws_mode == 2u && wheel > 0) ||
+          (ws_mode == 3u && wheel < 0);
+      if (wheel_match && gctx == GameplayContext::kOnFoot) {
         wheel_swap_until_ms_ = now_ms + 90;
       }
     }
@@ -1105,6 +1345,13 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
       }
 
       float sens_mult = EvalMouseLookScale(mouse_sens_idx_.load(std::memory_order_relaxed));
+      if (mouse_aim_acceleration_.load(std::memory_order_relaxed) &&
+          (eff_dx != 0.0f || eff_dy != 0.0f)) {
+        // Optional frame-rate-independent mouse acceleration (1.0x at slow aim, up to 1.75x on fast flicks).
+        const float counts_per_sec = std::hypot(eff_dx, eff_dy) / dt;
+        const float accel_mult = std::clamp(1.0f + (counts_per_sec / 1200.0f) * 0.65f, 1.0f, 1.75f);
+        sens_mult *= accel_mult;
+      }
       if (gctx != GameplayContext::kOnFoot) {
         sens_mult *= EvalRelativeSensScale(veh_sens_idx_.load(std::memory_order_relaxed));
       } else if (aim_active) {
@@ -1170,13 +1417,13 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
 
   // Merge KB&M state into the guest's XINPUT_STATE at state_ea (preserving any live controller input).
   // Reuses raw_btns..raw_ry loaded at the top of ApplyToGuestPad.
-  const uint16_t out_btns = static_cast<uint16_t>(raw_btns | buttons);
-  const uint8_t out_lt = std::max(raw_lt, lt);
+  const uint16_t out_btns = static_cast<uint16_t>(ctrl_btns | buttons);
+  const uint8_t out_lt = std::max(ctrl_lt, lt);
   const uint8_t out_rt = std::max(raw_rt, rt);
-  const int16_t out_lx = (lx != 0) ? lx : raw_lx;
-  const int16_t out_ly = (ly != 0) ? ly : raw_ly;
-  const int16_t out_rx = (rx != 0) ? rx : raw_rx;
-  const int16_t out_ry = (ry != 0) ? ry : raw_ry;
+  const int16_t out_lx = (lx != 0) ? lx : ctrl_lx;
+  const int16_t out_ly = (ly != 0) ? ly : ctrl_ly;
+  const int16_t out_rx = (rx != 0) ? rx : ctrl_rx;
+  const int16_t out_ry = (ry != 0) ? ry : ctrl_ry;
 
   const bool changed = (out_btns != raw_btns || out_lt != raw_lt || out_rt != raw_rt ||
                         out_lx != raw_lx || out_ly != raw_ly || out_rx != raw_rx ||

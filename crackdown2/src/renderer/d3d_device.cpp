@@ -15,6 +15,8 @@
 #include <xxhash.h>
 
 #include "cd2_log.h"
+#include "prompt_glyphs.h"
+#include "renderer/d3d12_immediate_drawer.h"
 #include <rex/gpu/graphics_system.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/thread_state.h>
@@ -5993,6 +5995,32 @@ void NativeD3DDevice::BlitSrvToTarget(DescriptorHandle src_srv,
   cmd->SetGraphicsRoot32BitConstants(2, 4, uv_rect, 0);
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   cmd->DrawInstanced(3, 1, 0, 0);
+}
+
+void NativeD3DDevice::DrawPromptGroupInScene(uint32_t group_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& backend = D3D12Backend::Instance();
+  auto* drawer = backend.cursor_drawer();
+  if (!drawer || !backend.IsInitialized() || !backend.frame_open() || !render_targets_[0]) return;
+  auto it = surfaces_.find(render_targets_[0]);
+  if (it == surfaces_.end()) return;
+  auto& surf = it->second;
+  if (!surf.resource || !surf.rtv.valid() || surf.is_depth ||
+      surf.dxgi_format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+      surf.phys_width < 640u || surf.phys_height < 360u) {
+    return;
+  }
+  if (surf.state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+    backend.TransitionResource(surf.resource.Get(), surf.state,
+                               D3D12_RESOURCE_STATE_RENDER_TARGET);
+    surf.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+  }
+  if (drawer->RenderPromptGroupInScene(group_id, surf.rtv.cpu, surf.phys_width,
+                                       surf.phys_height)) {
+    crackdown2::PromptGlyphs::Instance().MarkGroupRenderedInScene(group_id);
+    xenos_state_bound_ = false;
+    rt_state_valid_ = false;
+  }
 }
 
 void NativeD3DDevice::GetPresentViewportRect(uint32_t bw, uint32_t bh, float& dst_x, float& dst_y,

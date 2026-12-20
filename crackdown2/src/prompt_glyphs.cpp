@@ -1,4 +1,4 @@
-// crackdown2 - KB&M outline prompt glyph manager implementation.
+// crackdown2 - KB&M prompt glyph manager implementation.
 
 #include "prompt_glyphs.h"
 
@@ -78,7 +78,7 @@ void PromptGlyphs::Initialize(const std::filesystem::path& exe_dir) {
     }
   }
   if (!glyphs_dir_.empty()) {
-    REXLOG_INFO("PromptGlyphs: using KB&M outline glyphs from '{}'", glyphs_dir_.string());
+    REXLOG_INFO("PromptGlyphs: using KB&M glyphs from '{}'", glyphs_dir_.string());
   } else {
     REXLOG_WARN("PromptGlyphs: no prompts/kbm folder found next to '{}'", exe_dir.string());
   }
@@ -132,125 +132,125 @@ void PromptGlyphs::InvalidateNativeVisibilityCache() {
 const char* PromptGlyphs::FilenameForBinding(KbmBinding b) {
   if (b.kind == KbmBindKind::kMouse) {
     switch (static_cast<rex::MouseButton>(b.code)) {
-      case rex::MouseButton::kLeft: return "mouse_left_outline.png";
-      case rex::MouseButton::kRight: return "mouse_right_outline.png";
-      case rex::MouseButton::kMiddle: return "mouse_scroll_outline.png";
-      case rex::MouseButton::kX1: return "mouse_side_back_outline.png";
-      case rex::MouseButton::kX2: return "mouse_side_forward_outline.png";
-      default: return "mouse_outline.png";
+      case rex::MouseButton::kLeft: return "mouse_left.png";
+      case rex::MouseButton::kRight: return "mouse_right.png";
+      case rex::MouseButton::kMiddle: return "mouse_scroll.png";
+      case rex::MouseButton::kX1: return "mouse_side_back.png";
+      case rex::MouseButton::kX2: return "mouse_side_forward.png";
+      default: return "mouse.png";
     }
   }
   if (b.kind == KbmBindKind::kKey) {
     switch (static_cast<rex::VirtualKey>(b.code)) {
-      case rex::VirtualKey::kA: return "keyboard_a_outline.png";
-      case rex::VirtualKey::kB: return "keyboard_b_outline.png";
-      case rex::VirtualKey::kC: return "keyboard_c_outline.png";
-      case rex::VirtualKey::kD: return "keyboard_d_outline.png";
-      case rex::VirtualKey::kE: return "keyboard_e_outline.png";
-      case rex::VirtualKey::kF: return "keyboard_f_outline.png";
-      case rex::VirtualKey::kG: return "keyboard_g_outline.png";
-      case rex::VirtualKey::kH: return "keyboard_h_outline.png";
-      case rex::VirtualKey::kI: return "keyboard_i_outline.png";
-      case rex::VirtualKey::kJ: return "keyboard_j_outline.png";
-      case rex::VirtualKey::kK: return "keyboard_k_outline.png";
-      case rex::VirtualKey::kL: return "keyboard_l_outline.png";
-      case rex::VirtualKey::kM: return "keyboard_m_outline.png";
-      case rex::VirtualKey::kN: return "keyboard_n_outline.png";
-      case rex::VirtualKey::kO: return "keyboard_o_outline.png";
-      case rex::VirtualKey::kP: return "keyboard_p_outline.png";
-      case rex::VirtualKey::kQ: return "keyboard_q_outline.png";
-      case rex::VirtualKey::kR: return "keyboard_r_outline.png";
-      case rex::VirtualKey::kS: return "keyboard_s_outline.png";
-      case rex::VirtualKey::kT: return "keyboard_t_outline.png";
-      case rex::VirtualKey::kU: return "keyboard_u_outline.png";
-      case rex::VirtualKey::kV: return "keyboard_v_outline.png";
-      case rex::VirtualKey::kW: return "keyboard_w_outline.png";
-      case rex::VirtualKey::kX: return "keyboard_x_outline.png";
-      case rex::VirtualKey::kY: return "keyboard_y_outline.png";
-      case rex::VirtualKey::kZ: return "keyboard_z_outline.png";
-      case rex::VirtualKey::k0: return "keyboard_0_outline.png";
-      case rex::VirtualKey::k1: return "keyboard_1_outline.png";
-      case rex::VirtualKey::k2: return "keyboard_2_outline.png";
-      case rex::VirtualKey::k3: return "keyboard_3_outline.png";
-      case rex::VirtualKey::k4: return "keyboard_4_outline.png";
-      case rex::VirtualKey::k5: return "keyboard_5_outline.png";
-      case rex::VirtualKey::k6: return "keyboard_6_outline.png";
-      case rex::VirtualKey::k7: return "keyboard_7_outline.png";
-      case rex::VirtualKey::k8: return "keyboard_8_outline.png";
-      case rex::VirtualKey::k9: return "keyboard_9_outline.png";
-      case rex::VirtualKey::kSpace: return "keyboard_space_outline.png";
-      case rex::VirtualKey::kControl: return "keyboard_ctrl_outline.png";
-      case rex::VirtualKey::kShift: return "keyboard_shift_outline.png";
-      case rex::VirtualKey::kMenu: return "keyboard_alt_outline.png";
-      case rex::VirtualKey::kTab: return "keyboard_tab_outline.png";
-      case rex::VirtualKey::kReturn: return "keyboard_enter_outline.png";
-      case rex::VirtualKey::kBack: return "keyboard_backspace_outline.png";
-      case rex::VirtualKey::kEscape: return "keyboard_escape_outline.png";
-      case rex::VirtualKey::kUp: return "keyboard_arrow_up_outline.png";
-      case rex::VirtualKey::kDown: return "keyboard_arrow_down_outline.png";
-      case rex::VirtualKey::kLeft: return "keyboard_arrow_left_outline.png";
-      case rex::VirtualKey::kRight: return "keyboard_arrow_right_outline.png";
-      case rex::VirtualKey::kInsert: return "keyboard_insert_outline.png";
-      case rex::VirtualKey::kDelete: return "keyboard_delete_outline.png";
-      case rex::VirtualKey::kHome: return "keyboard_home_outline.png";
-      case rex::VirtualKey::kEnd: return "keyboard_end_outline.png";
-      case rex::VirtualKey::kPrior: return "keyboard_page_up_outline.png";
-      case rex::VirtualKey::kNext: return "keyboard_page_down_outline.png";
-      case rex::VirtualKey::kCapital: return "keyboard_capslock_outline.png";
-      case rex::VirtualKey::kOem1: return "keyboard_semicolon_outline.png";
-      case rex::VirtualKey::kOemPlus: return "keyboard_equals_outline.png";
-      case rex::VirtualKey::kOemComma: return "keyboard_comma_outline.png";
-      case rex::VirtualKey::kOemMinus: return "keyboard_minus_outline.png";
-      case rex::VirtualKey::kOemPeriod: return "keyboard_period_outline.png";
-      case rex::VirtualKey::kOem2: return "keyboard_slash_forward_outline.png";
-      case rex::VirtualKey::kOem3: return "keyboard_tilde_outline.png";
-      case rex::VirtualKey::kOem4: return "keyboard_bracket_open_outline.png";
-      case rex::VirtualKey::kOem5: return "keyboard_slash_back_outline.png";
-      case rex::VirtualKey::kOem6: return "keyboard_bracket_close_outline.png";
-      case rex::VirtualKey::kOem7: return "keyboard_apostrophe_outline.png";
-      case rex::VirtualKey::kNumpad0: return "keyboard_0_outline.png";
-      case rex::VirtualKey::kNumpad1: return "keyboard_1_outline.png";
-      case rex::VirtualKey::kNumpad2: return "keyboard_2_outline.png";
-      case rex::VirtualKey::kNumpad3: return "keyboard_3_outline.png";
-      case rex::VirtualKey::kNumpad4: return "keyboard_4_outline.png";
-      case rex::VirtualKey::kNumpad5: return "keyboard_5_outline.png";
-      case rex::VirtualKey::kNumpad6: return "keyboard_6_outline.png";
-      case rex::VirtualKey::kNumpad7: return "keyboard_7_outline.png";
-      case rex::VirtualKey::kNumpad8: return "keyboard_8_outline.png";
-      case rex::VirtualKey::kNumpad9: return "keyboard_9_outline.png";
-      case rex::VirtualKey::kF1: return "keyboard_f1_outline.png";
-      case rex::VirtualKey::kF2: return "keyboard_f2_outline.png";
-      case rex::VirtualKey::kF3: return "keyboard_f3_outline.png";
-      case rex::VirtualKey::kF4: return "keyboard_f4_outline.png";
-      case rex::VirtualKey::kF5: return "keyboard_f5_outline.png";
-      case rex::VirtualKey::kF6: return "keyboard_f6_outline.png";
-      case rex::VirtualKey::kF7: return "keyboard_f7_outline.png";
-      case rex::VirtualKey::kF8: return "keyboard_f8_outline.png";
-      case rex::VirtualKey::kF9: return "keyboard_f9_outline.png";
-      case rex::VirtualKey::kF10: return "keyboard_f10_outline.png";
-      case rex::VirtualKey::kF11: return "keyboard_f11_outline.png";
-      case rex::VirtualKey::kF12: return "keyboard_f12_outline.png";
-      default: return "keyboard_outline.png";
+      case rex::VirtualKey::kA: return "keyboard_a.png";
+      case rex::VirtualKey::kB: return "keyboard_b.png";
+      case rex::VirtualKey::kC: return "keyboard_c.png";
+      case rex::VirtualKey::kD: return "keyboard_d.png";
+      case rex::VirtualKey::kE: return "keyboard_e.png";
+      case rex::VirtualKey::kF: return "keyboard_f.png";
+      case rex::VirtualKey::kG: return "keyboard_g.png";
+      case rex::VirtualKey::kH: return "keyboard_h.png";
+      case rex::VirtualKey::kI: return "keyboard_i.png";
+      case rex::VirtualKey::kJ: return "keyboard_j.png";
+      case rex::VirtualKey::kK: return "keyboard_k.png";
+      case rex::VirtualKey::kL: return "keyboard_l.png";
+      case rex::VirtualKey::kM: return "keyboard_m.png";
+      case rex::VirtualKey::kN: return "keyboard_n.png";
+      case rex::VirtualKey::kO: return "keyboard_o.png";
+      case rex::VirtualKey::kP: return "keyboard_p.png";
+      case rex::VirtualKey::kQ: return "keyboard_q.png";
+      case rex::VirtualKey::kR: return "keyboard_r.png";
+      case rex::VirtualKey::kS: return "keyboard_s.png";
+      case rex::VirtualKey::kT: return "keyboard_t.png";
+      case rex::VirtualKey::kU: return "keyboard_u.png";
+      case rex::VirtualKey::kV: return "keyboard_v.png";
+      case rex::VirtualKey::kW: return "keyboard_w.png";
+      case rex::VirtualKey::kX: return "keyboard_x.png";
+      case rex::VirtualKey::kY: return "keyboard_y.png";
+      case rex::VirtualKey::kZ: return "keyboard_z.png";
+      case rex::VirtualKey::k0: return "keyboard_0.png";
+      case rex::VirtualKey::k1: return "keyboard_1.png";
+      case rex::VirtualKey::k2: return "keyboard_2.png";
+      case rex::VirtualKey::k3: return "keyboard_3.png";
+      case rex::VirtualKey::k4: return "keyboard_4.png";
+      case rex::VirtualKey::k5: return "keyboard_5.png";
+      case rex::VirtualKey::k6: return "keyboard_6.png";
+      case rex::VirtualKey::k7: return "keyboard_7.png";
+      case rex::VirtualKey::k8: return "keyboard_8.png";
+      case rex::VirtualKey::k9: return "keyboard_9.png";
+      case rex::VirtualKey::kSpace: return "keyboard_space.png";
+      case rex::VirtualKey::kControl: return "keyboard_ctrl.png";
+      case rex::VirtualKey::kShift: return "keyboard_shift.png";
+      case rex::VirtualKey::kMenu: return "keyboard_alt.png";
+      case rex::VirtualKey::kTab: return "keyboard_tab.png";
+      case rex::VirtualKey::kReturn: return "keyboard_enter.png";
+      case rex::VirtualKey::kBack: return "keyboard_backspace.png";
+      case rex::VirtualKey::kEscape: return "keyboard_escape.png";
+      case rex::VirtualKey::kUp: return "keyboard_arrow_up.png";
+      case rex::VirtualKey::kDown: return "keyboard_arrow_down.png";
+      case rex::VirtualKey::kLeft: return "keyboard_arrow_left.png";
+      case rex::VirtualKey::kRight: return "keyboard_arrow_right.png";
+      case rex::VirtualKey::kInsert: return "keyboard_insert.png";
+      case rex::VirtualKey::kDelete: return "keyboard_delete.png";
+      case rex::VirtualKey::kHome: return "keyboard_home.png";
+      case rex::VirtualKey::kEnd: return "keyboard_end.png";
+      case rex::VirtualKey::kPrior: return "keyboard_page_up.png";
+      case rex::VirtualKey::kNext: return "keyboard_page_down.png";
+      case rex::VirtualKey::kCapital: return "keyboard_capslock.png";
+      case rex::VirtualKey::kOem1: return "keyboard_semicolon.png";
+      case rex::VirtualKey::kOemPlus: return "keyboard_equals.png";
+      case rex::VirtualKey::kOemComma: return "keyboard_comma.png";
+      case rex::VirtualKey::kOemMinus: return "keyboard_minus.png";
+      case rex::VirtualKey::kOemPeriod: return "keyboard_period.png";
+      case rex::VirtualKey::kOem2: return "keyboard_slash_forward.png";
+      case rex::VirtualKey::kOem3: return "keyboard_tilde.png";
+      case rex::VirtualKey::kOem4: return "keyboard_bracket_open.png";
+      case rex::VirtualKey::kOem5: return "keyboard_slash_back.png";
+      case rex::VirtualKey::kOem6: return "keyboard_bracket_close.png";
+      case rex::VirtualKey::kOem7: return "keyboard_apostrophe.png";
+      case rex::VirtualKey::kNumpad0: return "keyboard_0.png";
+      case rex::VirtualKey::kNumpad1: return "keyboard_1.png";
+      case rex::VirtualKey::kNumpad2: return "keyboard_2.png";
+      case rex::VirtualKey::kNumpad3: return "keyboard_3.png";
+      case rex::VirtualKey::kNumpad4: return "keyboard_4.png";
+      case rex::VirtualKey::kNumpad5: return "keyboard_5.png";
+      case rex::VirtualKey::kNumpad6: return "keyboard_6.png";
+      case rex::VirtualKey::kNumpad7: return "keyboard_7.png";
+      case rex::VirtualKey::kNumpad8: return "keyboard_8.png";
+      case rex::VirtualKey::kNumpad9: return "keyboard_9.png";
+      case rex::VirtualKey::kF1: return "keyboard_f1.png";
+      case rex::VirtualKey::kF2: return "keyboard_f2.png";
+      case rex::VirtualKey::kF3: return "keyboard_f3.png";
+      case rex::VirtualKey::kF4: return "keyboard_f4.png";
+      case rex::VirtualKey::kF5: return "keyboard_f5.png";
+      case rex::VirtualKey::kF6: return "keyboard_f6.png";
+      case rex::VirtualKey::kF7: return "keyboard_f7.png";
+      case rex::VirtualKey::kF8: return "keyboard_f8.png";
+      case rex::VirtualKey::kF9: return "keyboard_f9.png";
+      case rex::VirtualKey::kF10: return "keyboard_f10.png";
+      case rex::VirtualKey::kF11: return "keyboard_f11.png";
+      case rex::VirtualKey::kF12: return "keyboard_f12.png";
+      default: return "keyboard.png";
     }
   }
-  return "keyboard_outline.png";
+  return "keyboard.png";
 }
 
 const char* PromptGlyphs::FilenameForMenuXboxButton(uint16_t btn_mask) {
   switch (btn_mask) {
-    case kBtnA: return "keyboard_enter_outline.png";
-    case kBtnB: return "keyboard_escape_outline.png";
-    case kBtnX: return "keyboard_x_outline.png";
-    case kBtnY: return "keyboard_y_outline.png";
-    case kBtnLB: return "keyboard_q_outline.png";
-    case kBtnRB: return "keyboard_e_outline.png";
-    case kBtnBack: return "keyboard_tab_outline.png";
-    case kBtnStart: return "keyboard_enter_outline.png";
-    case kBtnDPadUp: return "keyboard_arrow_up_outline.png";
-    case kBtnDPadDown: return "keyboard_arrow_down_outline.png";
-    case kBtnDPadLeft: return "keyboard_arrow_left_outline.png";
-    case kBtnDPadRight: return "keyboard_arrow_right_outline.png";
-    default: return "keyboard_outline.png";
+    case kBtnA: return "keyboard_enter.png";
+    case kBtnB: return "keyboard_escape.png";
+    case kBtnX: return "keyboard_x.png";
+    case kBtnY: return "keyboard_y.png";
+    case kBtnLB: return "keyboard_f1.png";
+    case kBtnRB: return "keyboard_f2.png";
+    case kBtnBack: return "keyboard_tab.png";
+    case kBtnStart: return "keyboard_enter.png";
+    case kBtnDPadUp: return "keyboard_arrow_up.png";
+    case kBtnDPadDown: return "keyboard_arrow_down.png";
+    case kBtnDPadLeft: return "keyboard_arrow_left.png";
+    case kBtnDPadRight: return "keyboard_arrow_right.png";
+    default: return "keyboard.png";
   }
 }
 
@@ -262,7 +262,8 @@ uint32_t PromptGlyphs::TintForMenuXboxButton(uint16_t btn_mask) {
     case kBtnX: return PackRgba(168, 224, 255, 255);  // Soft cyan/blue
     case kBtnY: return PackRgba(255, 236, 152, 255);  // Soft yellow/gold
     case kBtnLB:
-    case kBtnRB: return PackRgba(255, 200, 140, 255);  // Soft Agency orange
+    case kBtnRB:
+    case kBtnBack: return PackRgba(255, 200, 140, 255);  // Soft Agency orange
     default: return PackRgba(244, 248, 252, 255);
   }
 }
@@ -272,6 +273,55 @@ std::filesystem::path PromptGlyphs::ResolveGlyphPath(const char* filename) const
   std::lock_guard<std::mutex> lock(mtx_);
   if (glyphs_dir_.empty()) return {};
   return glyphs_dir_ / filename;
+}
+
+void PromptGlyphs::MarkGroupRenderedInScene(uint32_t group_id) {
+  if (group_id >= kGroupCount) return;
+  in_scene_ms_[group_id].store(NowMs(), std::memory_order_relaxed);
+}
+
+void PromptGlyphs::CollectGroupQuads(uint32_t group_id, uint32_t rt_w, uint32_t rt_h,
+                                     bool use_present_vp,
+                                     std::vector<PromptRenderQuad>& out_quads) const {
+  out_quads.clear();
+  if (group_id >= kGroupCount || rt_w == 0 || rt_h == 0) return;
+  if (!IsKbmActive() || rexglue_guide::IsOpen()) return;
+
+  float dst_x = 0.0f, dst_y = 0.0f;
+  float dst_w = static_cast<float>(rt_w);
+  float dst_h = static_cast<float>(rt_h);
+  if (use_present_vp) {
+    renderer::NativeD3DDevice::Instance().GetPresentViewportRect(rt_w, rt_h, dst_x, dst_y, dst_w,
+                                                                 dst_h);
+  }
+  if (dst_w <= 1.0f || dst_h <= 1.0f) return;
+
+  const float sx = dst_w / 1280.0f;
+  const float sy = dst_h / 720.0f;
+  const float s_uniform = std::min(sx, sy);
+  const int64_t now = NowMs();
+
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (glyphs_dir_.empty()) return;
+  const auto& g = groups_[group_id];
+  if (g.items.empty() || now > g.expire_ms) return;
+  for (const auto& it : g.items) {
+    if (!it.filename || !it.filename[0] || !(it.alpha > 0.01f) || !std::isfinite(it.alpha)) {
+      continue;
+    }
+    PromptRenderQuad q{};
+    q.filename = it.filename;
+    q.x = dst_x + it.stage_x * sx;
+    q.y = dst_y + it.stage_y * sy;
+    q.size = it.stage_size * s_uniform;
+    const uint32_t base_a = (it.tint_rgba >> 24) & 0xFFu;
+    const uint32_t a = static_cast<uint32_t>(
+        std::clamp(static_cast<float>(base_a) * it.alpha, 0.0f, 255.0f));
+    q.tint_rgba = (it.tint_rgba & 0x00FFFFFFu) | (a << 24);
+    q.opaque_backing = it.opaque_backing;
+    q.arrow_side = it.arrow_side;
+    out_quads.push_back(q);
+  }
 }
 
 void PromptGlyphs::CollectRenderQuads(uint32_t rt_w, uint32_t rt_h,
@@ -294,7 +344,10 @@ void PromptGlyphs::CollectRenderQuads(uint32_t rt_w, uint32_t rt_h,
 
   std::lock_guard<std::mutex> lock(mtx_);
   if (glyphs_dir_.empty()) return;
-  for (const auto& g : groups_) {
+  for (uint32_t gi = 0; gi < kGroupCount; ++gi) {
+    const int64_t last_in_scene = in_scene_ms_[gi].load(std::memory_order_relaxed);
+    if (last_in_scene > 0 && (now - last_in_scene) <= 100) continue;
+    const auto& g = groups_[gi];
     if (g.items.empty() || now > g.expire_ms) continue;
     for (const auto& it : g.items) {
       if (!it.filename || !it.filename[0] || !(it.alpha > 0.01f) || !std::isfinite(it.alpha)) {
@@ -309,6 +362,8 @@ void PromptGlyphs::CollectRenderQuads(uint32_t rt_w, uint32_t rt_h,
       const uint32_t a = static_cast<uint32_t>(
           std::clamp(static_cast<float>(base_a) * it.alpha, 0.0f, 255.0f));
       q.tint_rgba = (it.tint_rgba & 0x00FFFFFFu) | (a << 24);
+      q.opaque_backing = it.opaque_backing;
+      q.arrow_side = it.arrow_side;
       out_quads.push_back(q);
     }
   }
