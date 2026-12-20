@@ -1052,21 +1052,6 @@ void MouseMenu::UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base) {
             submitted_opt = true;
           }
         }
-        // Compact change-only probe (capped) verifying Display gating on Credits & submenus.
-        static int s_opt_logs = 0;
-        static uint32_t s_last_opt_sig = 0xFFFFFFFFu;
-        const uint32_t sig = (static_cast<uint32_t>(opt_drawn) << 0) |
-                             (static_cast<uint32_t>(submitted_opt) << 1) |
-                             (static_cast<uint32_t>(opt_vis) << 2) |
-                             (static_cast<uint32_t>(grp_vis) << 3) |
-                             (static_cast<uint32_t>(txt_vis) << 4);
-        if (sig != s_last_opt_sig && s_opt_logs < 16) {
-          s_last_opt_sig = sig;
-          ++s_opt_logs;
-          REXLOG_INFO("OptionsVisTrace: drawn={} sub={} vis={}/{}/{} ox={:.1f}",
-                      opt_drawn ? 1 : 0, submitted_opt ? 1 : 0,
-                      opt_vis ? 1 : 0, grp_vis ? 1 : 0, txt_vis ? 1 : 0, ox);
-        }
       }
     }
     if (!submitted_opt) {
@@ -2291,19 +2276,12 @@ REX_HOOK_RAW(sub_828B04F8) {
 
 namespace {
 
-std::mutex g_gfx_trace_mtx;
-std::unordered_set<std::string> g_gfx_trace_seen;
-
 inline bool TraceValidGuest(uint32_t ea) {
   return ea >= 0x00010000u && ea < 0xF0000000u;
 }
 
 inline uint8_t TraceLoad8(uint8_t* base, uint32_t ea) {
   return (base && TraceValidGuest(ea)) ? *(base + ea) : 0u;
-}
-
-inline uint16_t TraceLoad16(uint8_t* base, uint32_t ea) {
-  return (base && TraceValidGuest(ea)) ? rex::memory::load_and_swap<uint16_t>(base + ea) : 0u;
 }
 
 inline uint32_t TraceLoad32(uint8_t* base, uint32_t ea) {
@@ -2327,99 +2305,8 @@ void ReadGuestCStr(uint8_t* base, uint32_t ea, char* out, size_t cap) {
   out[n] = '\0';
 }
 
-void ReadGuestUtf16BeAscii(uint8_t* base, uint32_t ea, char* out, size_t cap) {
-  if (!out || cap == 0) return;
-  out[0] = '\0';
-  if (!base || !TraceValidGuest(ea)) return;
-  size_t n = 0;
-  while (n + 1 < cap) {
-    const uint16_t ch = TraceLoad16(base, ea + static_cast<uint32_t>(n * 2u));
-    if (ch == 0) break;
-    out[n++] = (ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : '?';
-  }
-  out[n] = '\0';
-}
-
-bool ContainsI(const char* hay, const char* needle) {
-  if (!hay || !needle || !needle[0]) return false;
-  for (const char* p = hay; *p; ++p) {
-    size_t i = 0;
-    while (needle[i] && p[i] &&
-           std::tolower(static_cast<unsigned char>(p[i])) ==
-               std::tolower(static_cast<unsigned char>(needle[i]))) {
-      ++i;
-    }
-    if (!needle[i]) return true;
-  }
-  return false;
-}
-
 bool StartsWith(const char* s, const char* pfx) {
   return std::strncmp(s, pfx, std::strlen(pfx)) == 0;
-}
-
-bool IsIgnoredHudPath(const char* path) {
-  return StartsWith(path, "Row") || StartsWith(path, "bar") || StartsWith(path, "Menu") ||
-         StartsWith(path, "item") || StartsWith(path, "friendsBar") ||
-         StartsWith(path, "playersBar") || StartsWith(path, "tickerBar") ||
-         StartsWith(path, "aButton") || StartsWith(path, "bButton") ||
-         StartsWith(path, "xButton") || StartsWith(path, "yButton") ||
-         StartsWith(path, "option") || StartsWith(path, "UpdateMap") ||
-         StartsWith(path, "map.") || StartsWith(path, "_root.map.") ||
-         StartsWith(path, "TickerStringLength");
-}
-
-bool IsPromptKeywordMatch(const char* path, const char* extra) {
-  static constexpr const char* kKw[] = {
-      "button", "btn", "prompt", "action", "interact", "context", "glyph", "icon",
-      "enter", "exit", "pick", "drop", "hold", "vehicle", "swap", "reload",
-      "grab", "turret", "wingsuit", "press", "hint", "tutorial", "help", "hud",
-  };
-  for (const char* kw : kKw) {
-    if (ContainsI(path, kw) || ContainsI(extra, kw)) return true;
-  }
-  return false;
-}
-
-void TraceHudGfx(const char* tag, uint32_t movie, uint32_t lr, const char* path,
-                 const char* extra) {
-  if (!path || !path[0]) return;
-  if (IsIgnoredHudPath(path)) return;
-  const bool kw = IsPromptKeywordMatch(path, extra);
-  if (!kw) return;
-  {
-    std::lock_guard<std::mutex> lock(g_gfx_trace_mtx);
-    if (g_gfx_trace_seen.size() >= 600u) return;
-    std::string key(tag);
-    key.push_back(':');
-    key.append(path);
-    if (!g_gfx_trace_seen.insert(std::move(key)).second) return;
-  }
-  REXLOG_INFO("HudPromptTrace[{}]: mv=0x{:08X} lr=0x{:08X} path='{}' {}", tag, movie, lr, path,
-              extra);
-}
-
-void SummarizeGfxValue(uint8_t* base, uint32_t val_ea, char* out, size_t cap) {
-  if (!out || cap == 0) return;
-  out[0] = '\0';
-  if (!base || !TraceValidGuest(val_ea)) return;
-  const uint32_t vtype = TraceLoad32(base, val_ea + 4u);
-  if (vtype == 2u) {
-    std::snprintf(out, cap, "bool(%u)", TraceLoad8(base, val_ea + 8u) ? 1u : 0u);
-  } else if (vtype == 3u) {
-    const double d = std::bit_cast<double>(TraceLoad64(base, val_ea + 8u));
-    std::snprintf(out, cap, "num(%.2f)", d);
-  } else if (vtype == 4u) {
-    char s[48]{};
-    ReadGuestCStr(base, TraceLoad32(base, val_ea + 8u), s, sizeof(s));
-    std::snprintf(out, cap, "cstr('%s')", s);
-  } else if (vtype == 5u) {
-    char s[48]{};
-    ReadGuestUtf16BeAscii(base, TraceLoad32(base, val_ea + 8u), s, sizeof(s));
-    std::snprintf(out, cap, "wstr('%s')", s);
-  } else {
-    std::snprintf(out, cap, "t%u", vtype);
-  }
 }
 
 }  // namespace
@@ -2480,50 +2367,6 @@ REX_HOOK_RAW(sub_82287278) {
     crackdown2::g_social_btn_dirty.store(true, std::memory_order_relaxed);
   }
 
-  // Read-only tracer for vehicle/control tutorial hint boxes (capped at 48 distinct paths).
-  if (path[0] &&
-      (ContainsI(path, "tut") || ContainsI(path, "hint") || ContainsI(path, "help") ||
-       ContainsI(path, "ctrl") || ContainsI(path, "control") || ContainsI(path, "legend") ||
-       ContainsI(path, "veh") || ContainsI(path, "car") || ContainsI(path, "drive") ||
-       ContainsI(path, "trigger") || ContainsI(path, "brake") || ContainsI(path, "horn") ||
-       ContainsI(path, "accel") || ContainsI(path, "prompt") || ContainsI(path, "tip"))) {
-    static std::mutex s_tut_mtx;
-    static std::unordered_set<std::string> s_tut_seen;
-    bool log_it = false;
-    {
-      std::lock_guard<std::mutex> lock(s_tut_mtx);
-      if (s_tut_seen.size() < 48u && s_tut_seen.insert(std::string(path)).second) {
-        log_it = true;
-      }
-    }
-    if (log_it) {
-      char val_s[64]{};
-      SummarizeGfxValue(base, ctx.r5.u32, val_s, sizeof(val_s));
-      REXLOG_INFO("TutPathTrace: mv=0x{:08X} lr=0x{:08X} path='{}' val={} mode={}",
-                  ctx.r3.u32, static_cast<uint32_t>(ctx.lr), path, val_s, ctx.r6.u32);
-    }
-  }
-
-  // Read-only one-shot log of social bar & options clip paths to verify exact button clip names.
-  if (StartsWith(path, "friendsBar") || StartsWith(path, "playersBar") ||
-      StartsWith(path, "options")) {
-    static std::mutex s_bar_mtx;
-    static std::unordered_set<std::string> s_bar_seen;
-    bool log_it = false;
-    {
-      std::lock_guard<std::mutex> lock(s_bar_mtx);
-      if (s_bar_seen.size() < 48u && s_bar_seen.insert(std::string(path)).second) {
-        log_it = true;
-      }
-    }
-    if (log_it) {
-      char val_s[48]{};
-      SummarizeGfxValue(base, ctx.r5.u32, val_s, sizeof(val_s));
-      REXLOG_INFO("BarPathTrace: mv=0x{:08X} lr=0x{:08X} path='{}' val={} mode={}",
-                  ctx.r3.u32, static_cast<uint32_t>(ctx.lr), path, val_s, ctx.r6.u32);
-    }
-  }
-
   const uint32_t mv = ctx.r3.u32;
   const bool is_friends_text = (std::strcmp(path, "friendsBar.group.text.text") == 0);
   const bool is_players_text = (std::strcmp(path, "playersBar.group.text.text") == 0);
@@ -2548,29 +2391,12 @@ REX_HOOK_RAW(sub_82287278) {
       std::snprintf(var_alpha, sizeof(var_alpha), "%s.group.%s._alpha", bar, child);
       crackdown2::SetMovieBoolVar(ctx, base, mv, var_vis, !kbm, 2);
       crackdown2::SetMovieNumberVar(ctx, base, mv, var_alpha, kbm ? 0.0 : 100.0, 2);
-      static std::atomic<bool> s_probed_social_children{false};
-      if (is_friends_text && !s_probed_social_children.exchange(true, std::memory_order_relaxed)) {
-        static constexpr const char* kCandidates[] = {
-            "button", "btn", "icon", "bg", "key", "glyph", "buttonIcon", "lb", "rb", "pill",
-            "cap", "back", "frame", "sprite", "mc", "controllerButton",
-        };
-        for (const char* cname : kCandidates) {
-          char probe_path[80];
-          std::snprintf(probe_path, sizeof(probe_path), "%s.group.%s._visible", bar, cname);
-          double num = 0.0;
-          bool bv = false;
-          if (crackdown2::TryGetMovieVar(ctx, base, mv, probe_path, num, bv)) {
-            REXLOG_INFO("SocialProbe: mv=0x{:08X} '{}' EXISTS (val={})", mv, probe_path, bv ? 1 : 0);
-          }
-        }
-      }
     }
   }
 }
 
 // sub_828F2C10(screen, path, wstr, slot): Game's own string SetVariable wrapper.
-// Log (screen, fw_screen, slot, mv) once for options/friendsBar/playersBar so we know the exact
-// screen owner and movie slot (and can probe mounted coords cleanly).
+// Captures the owning screen and movie slot for friendsBar/playersBar.
 REX_HOOK_RAW(sub_828F2C10) {
   if (!crackdown2::g_in_host_gfx_call && base) {
     char path[128]{};
@@ -2582,26 +2408,6 @@ REX_HOOK_RAW(sub_828F2C10) {
         crackdown2::g_social_screen_vt.store(TraceLoad32(base, scr), std::memory_order_relaxed);
         crackdown2::g_social_slot.store(ctx.r6.u32, std::memory_order_relaxed);
         crackdown2::g_social_screen.store(scr, std::memory_order_relaxed);
-      }
-    }
-    if (StartsWith(path, "options") || StartsWith(path, "friendsBar") ||
-        StartsWith(path, "playersBar")) {
-      static std::mutex s_slot_mtx;
-      static std::unordered_set<std::string> s_slot_seen;
-      bool log_it = false;
-      {
-        std::lock_guard<std::mutex> lock(s_slot_mtx);
-        if (s_slot_seen.size() < 24u && s_slot_seen.insert(std::string(path)).second) {
-          log_it = true;
-        }
-      }
-      if (log_it) {
-        const uint32_t scr = ctx.r3.u32;
-        const uint32_t fw_scr = TraceLoad32(base, crackdown2::kGuestFrameworkScreenAddr);
-        const uint32_t slot = ctx.r6.u32;
-        const uint32_t mv = crackdown2::GetScreenMovieView(base, scr, slot);
-        REXLOG_INFO("BarSlotTrace: path='{}' screen=0x{:08X} (fw=0x{:08X}) slot={} mv=0x{:08X}",
-                    path, scr, fw_scr, slot, mv);
       }
     }
   }
@@ -2946,16 +2752,6 @@ REX_HOOK_RAW(sub_828D24C8) {
           static_cast<uint8_t>(crackdown2::KbmInput::Instance().GetGameplayContext()),
           std::memory_order_relaxed);
     }
-    if (ctrl_icon_frame != 3 && ctrl_icon_frame != 4 && ctrl_icon_frame != 5 &&
-        ctrl_icon_frame != 6 && ctrl_icon_frame != 8 && ctrl_icon_frame != 9 &&
-        ctrl_icon_frame != 10) {
-      static std::mutex s_uf_mtx;
-      static std::unordered_set<int32_t> s_uf_seen;
-      std::lock_guard<std::mutex> lock(s_uf_mtx);
-      if (s_uf_seen.insert(ctrl_icon_frame).second) {
-        REXLOG_INFO("ControlsBoxUnknownFrame: row={} frame={}", ctrl_row_idx + 1, ctrl_icon_frame);
-      }
-    }
     const bool kbm = crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
     const uint32_t vtable = TraceLoad32(base, mv);
     if (kbm && vtable && TraceValidGuest(vtable + 68u)) {
@@ -3148,51 +2944,4 @@ REX_HOOK_RAW(sub_828D2440) {
     }
   }
   __imp__sub_828D2440(ctx, base);
-}
-
-// Read-only tracer on GFxMovieView::Invoke (no nested GetVariable calls!).
-REX_HOOK_RAW(sub_82E3EE10) {
-  char method[128]{};
-  ReadGuestCStr(base, ctx.r4.u32, method, sizeof(method));
-  if (std::strcmp(method, "Setup") == 0) {
-    char a0[64]{}, a1[48]{};
-    const uint32_t args_ea = ctx.r6.u32;
-    const uint32_t argc = ctx.r7.u32;
-    if (argc >= 1u) SummarizeGfxValue(base, args_ea, a0, sizeof(a0));
-    if (argc >= 2u) SummarizeGfxValue(base, args_ea + 16u, a1, sizeof(a1));
-    static std::mutex s_setup_mtx;
-    static std::unordered_set<std::string> s_setup_seen;
-    std::string key = std::string(a0) + "|" + a1;
-    bool log_it = false;
-    {
-      std::lock_guard<std::mutex> lock(s_setup_mtx);
-      if (s_setup_seen.size() < 40u && s_setup_seen.insert(key).second) {
-        log_it = true;
-      }
-    }
-    if (log_it) {
-      REXLOG_INFO("HudSetupTrace: mv=0x{:08X} lr=0x{:08X} argc={} a0={} a1={}",
-                  ctx.r3.u32, static_cast<uint32_t>(ctx.lr), argc, a0, a1);
-    }
-  } else if (method[0]) {
-    static std::mutex s_m_mtx;
-    static std::unordered_set<std::string> s_m_seen;
-    bool log_it = false;
-    {
-      std::lock_guard<std::mutex> lock(s_m_mtx);
-      if (s_m_seen.size() < 48u && s_m_seen.insert(std::string(method)).second) {
-        log_it = true;
-      }
-    }
-    if (log_it) {
-      char a0[64]{}, a1[48]{};
-      const uint32_t args_ea = ctx.r6.u32;
-      const uint32_t argc = ctx.r7.u32;
-      if (argc >= 1u) SummarizeGfxValue(base, args_ea, a0, sizeof(a0));
-      if (argc >= 2u) SummarizeGfxValue(base, args_ea + 16u, a1, sizeof(a1));
-      REXLOG_INFO("GfxInvokeTrace: mv=0x{:08X} lr=0x{:08X} method='{}' argc={} a0={} a1={}",
-                  ctx.r3.u32, static_cast<uint32_t>(ctx.lr), method, argc, a0, a1);
-    }
-  }
-  __imp__sub_82E3EE10(ctx, base);
 }

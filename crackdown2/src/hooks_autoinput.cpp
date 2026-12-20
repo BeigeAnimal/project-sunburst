@@ -233,23 +233,7 @@ REX_HOOK_RAW(sub_8232FA18) {
         const bool heli_or_turret = !box_gnd && (cam != 0u && b593 != 0u);
         gctx = heli_or_turret ? crackdown2::GameplayContext::kHelicopterOrTurret
                               : crackdown2::GameplayContext::kGroundVehicle;
-        static uint32_t s_last_cam_vt = 0u;
-        static uint8_t s_last_b592 = 0xFFu;
-        static uint8_t s_last_b593 = 0xFFu;
-        static bool s_last_box_gnd = false;
-        static int s_veh_logs = 0;
-        if (s_veh_logs < 24 &&
-            (cam_vt != s_last_cam_vt || b592 != s_last_b592 || b593 != s_last_b593 ||
-             box_gnd != s_last_box_gnd)) {
-          s_last_cam_vt = cam_vt;
-          s_last_b592 = b592;
-          s_last_b593 = b593;
-          s_last_box_gnd = box_gnd;
-          ++s_veh_logs;
-          REXLOG_INFO("VehCtxTrace: cam=0x{:08X} vt=0x{:08X} b592=0x{:02X} b593=0x{:02X} box_gnd={} -> {}",
-                      cam, cam_vt, b592, b593, box_gnd ? 1 : 0,
-                      heli_or_turret ? "HELI/TURRET" : "GROUND");
-        }
+        (void)cam_vt;
       } else {
         crackdown2::ClearControlsBoxGroundVehicleLatch();
       }

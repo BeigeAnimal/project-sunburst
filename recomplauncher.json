@@ -181,7 +181,7 @@
       "id": "aspect_ratio",
       "label": "Aspect Ratio",
       "group": "Display",
-      "help": "Auto matches your window aspect ratio; presets force a fixed aspect.",
+      "help": "Auto matches the selected monitor's aspect ratio; presets force a fixed aspect.",
       "choices": [
         { "label": "Auto", "set": { "aspect_ratio_preset": "0" } },
         { "label": "4:3", "set": { "aspect_ratio_preset": "1" } },
@@ -200,7 +200,7 @@
       "choices": [
         { "label": "90%", "set": { "fov_preset": "0" } },
         { "label": "95%", "set": { "fov_preset": "1" } },
-        { "label": "Default (100%)", "set": { "fov_preset": "2" } },
+        { "label": "100%", "set": { "fov_preset": "2" } },
         { "label": "105%", "set": { "fov_preset": "3" } },
         { "label": "110%", "set": { "fov_preset": "4" } },
         { "label": "115%", "set": { "fov_preset": "5" } },
