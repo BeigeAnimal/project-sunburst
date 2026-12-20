@@ -1,0 +1,2131 @@
+// crackdown2 - In-game DISPLAY/GRAPHICS and CONTROLS / KB&M menu hooks
+//
+// Hooks Crackdown 2's localized string table, Options & Settings submenu, Display Options
+// submenu (reused cleanly for Controls / KB&M submenus), Scaleform panel renderer, menu screen
+// update loop, and world LOD distance evaluator using REX_HOOK_RAW without modifying sdk/ or
+// guest data files:
+//   - DISPLAY order:
+//       MONITOR, MODE, RES, ASPECT, FOV, FPS, VSYNC, GAMMA, HUD OPACITY
+//   - GRAPHICS order:
+//       DRAW DIST, SHADOWS, SHADOW DIST, AO, ANISO, AA, SHARPNESS
+//   - CONTROLS submenu:
+//       CONTROLLER (native Xbox 360 layout screen 29)
+//       KB&M -> KB&M SETTINGS (Crackdown 3 reference layout & sensitivities)
+//            -> KEY BINDINGS (18 live-rebindable actions + RESET DEFAULTS)
+
+#include "generated/default/crackdown2_init.h"
+#include "kbm_input.h"
+#include "mouse_menu.h"
+#include "renderer/d3d_device.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include "cd2_log.h"
+#include <rex/kernel/heap.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/memory/endian.h>
+#include <rex/ppc/context.h>
+#include <rex/ppc/hook.h>
+
+namespace {
+
+constexpr uint32_t kHashHudOpacity = 0x6E5F31CDu;      // "HUD OPACITY"
+constexpr uint32_t kHashHudOpacityDesc = 0xAA677519u;  // HUD OPACITY description
+constexpr uint32_t kHashGamma = 0xE11A9AD7u;           // "GAMMA"
+constexpr uint32_t kHashGammaDesc = 0xA9030623u;       // GAMMA description
+
+constexpr uint32_t kDisplayModeMagic = 0x44535030u;    // 'DSP0' tag on DISPLAY MODE MenuItem (+40)
+constexpr uint32_t kMonitorMagic = 0x4D4F4E30u;        // 'MON0' tag on MONITOR MenuItem (+40)
+constexpr uint32_t kResActionMagic = 0x52455330u;      // 'RES0' tag on RESOLUTION MenuItem (+40)
+constexpr uint32_t kRefreshRateMagic = 0x52465230u;    // 'RFR0' tag on REFRESH RATE MenuItem (+40)
+constexpr uint32_t kVsyncMagic = 0x56535930u;          // 'VSY0' tag on VSYNC MenuItem (+40)
+constexpr uint32_t kAspectRatioMagic = 0x41535030u;    // 'ASP0' tag on ASPECT RATIO MenuItem (+40)
+constexpr uint32_t kFovMagic = 0x464F5630u;            // 'FOV0' tag on FOV MenuItem (+40)
+constexpr uint32_t kAntiAliasingMagic = 0x41414D30u;   // 'AAM0' tag on ANTI-ALIASING MenuItem (+40)
+constexpr uint32_t kSharpnessMagic = 0x53485230u;      // 'SHR0' tag on SHARPNESS MenuItem (+40)
+constexpr uint32_t kRenderDistMagic = 0x52445330u;     // 'RDS0' tag on DRAW DIST MenuItem (+40)
+constexpr uint32_t kShadowResMagic = 0x53484430u;      // 'SHD0' tag on SHADOWS MenuItem (+40)
+constexpr uint32_t kShadowDistMagic = 0x53484431u;     // 'SHD1' tag on SHADOW DIST MenuItem (+40)
+constexpr uint32_t kAnisoMagic = 0x414E4930u;          // 'ANI0' tag on ANISOTROPIC MenuItem (+40)
+constexpr uint32_t kAoMagic = 0x414F4D30u;             // 'AOM0' tag on AMBIENT OCCLUSION MenuItem (+40)
+
+// Controls / Controller / KB&M menu item tags (+40, with +36 == 3 so native code stays on Screen 28).
+constexpr uint32_t kCtrlOpenSettingsMagic = 0x43544C30u; // 'CTL0' open CONTROLLER SETTINGS sub-page
+constexpr uint32_t kCtrlLookSensMagic = 0x43544C31u;     // 'CTL1' CONTROLLER LOOK SENS (1..20)
+constexpr uint32_t kCtrlAimSensMagic = 0x43544C32u;      // 'CTL2' CONTROLLER AIM SENS (1..20)
+constexpr uint32_t kCtrlVehSensMagic = 0x43544C33u;      // 'CTL3' CONTROLLER VEHICLE SENS (1..20)
+constexpr uint32_t kCtrlInvertYMagic = 0x43544C34u;      // 'CTL4' CONTROLLER INVERT Y (OFF/ON)
+constexpr uint32_t kKbmOpenSettingsMagic = 0x4B424D30u;  // 'KBM0' open KB&M SETTINGS sub-page
+constexpr uint32_t kKbmEnabledMagic = 0x4B424D31u;       // 'KBM1' KB&M INPUT ON/OFF
+constexpr uint32_t kKbmMouseSensMagic = 0x4B424D32u;     // 'KBM2' MOUSE SENSITIVITY (1..20)
+constexpr uint32_t kKbmAimSensMagic = 0x4B424D33u;       // 'KBM3' AIM SENSITIVITY (1..20)
+constexpr uint32_t kKbmVehSensMagic = 0x4B424D34u;       // 'KBM4' VEHICLE SENSITIVITY (1..20)
+constexpr uint32_t kKbmInvertYMagic = 0x4B424D35u;       // 'KBM5' INVERT MOUSE Y
+constexpr uint32_t kKbmInvertXMagic = 0x4B424D36u;       // 'KBM6' INVERT MOUSE X
+constexpr uint32_t kKbmAimModeMagic = 0x4B424D37u;       // 'KBM7' AIM MODE (HOLD/TOGGLE)
+constexpr uint32_t kKbmCrouchModeMagic = 0x4B424D38u;    // 'KBM8' CROUCH MODE (HOLD/TOGGLE)
+constexpr uint32_t kKbmSmoothMagic = 0x4B424D39u;        // 'KBM9' MOUSE SMOOTHING (OFF/LOW/MED)
+constexpr uint32_t kKbmOpenBindingsMagic = 0x4B424D41u;  // 'KBMA' open KEY BINDINGS sub-page
+constexpr uint32_t kKbmResetBindsMagic = 0x4B424D42u;    // 'KBMB' RESET DEFAULTS
+constexpr uint32_t kAimAccelMagic = 0x4B424D43u;         // 'KBMC' AIM ACCELERATION (OFF/ON)
+constexpr uint32_t kKbmRawMouseMagic = 0x4B424D44u;      // 'KBMD' RAW MOUSE INPUT (OFF/ON)
+constexpr uint32_t kKbmBindMagicBase = 0x4B424E00u;      // 'KBN\0' + action index (0..17)
+
+constexpr uint32_t kGuestLodScaleAddr = 0x8309CF18u;     // float g_LodDistanceScale (1.0f = vanilla)
+constexpr uint32_t kGuestAspectRatioAddr = 0x830A3124u;  // float g_AspectRatio (16/9 = vanilla)
+constexpr uint32_t kShadowMgrPtrAddr = 0x8380127Cu;      // shadow manager singleton ptr
+
+enum class Screen28Mode : uint32_t {
+  kDisplay = 0,
+  kControlsRoot = 1,
+  kKbmSettings = 2,
+  kKbmBindings = 3,
+  kControllerSettings = 4,
+  kGraphics = 5,
+};
+
+Screen28Mode g_screen28_mode = Screen28Mode::kDisplay;
+uint32_t g_options_screen_id = 23u;  // Screen 23 = OPTIONS AND SETTINGS (sub_828B66D8)
+uint32_t g_opt_display_item = 0;
+uint32_t g_opt_graphics_item = 0;
+uint32_t g_opt_controls_item = 0;
+uint32_t g_display_sel = 0;
+uint32_t g_graphics_sel = 0;
+uint32_t g_controls_root_sel = 0;
+uint32_t g_ctrl_settings_sel = 0;
+uint32_t g_kbm_settings_sel = 0;
+uint32_t g_kbm_bindings_sel = 0;
+
+inline uint8_t* GuestAt(uint32_t addr) {
+  auto* rt = REX_RUNTIME();
+  if (!addr || !rt) return nullptr;
+  const auto& mem = rt->GetMembase();
+  return mem.GetBase() ? mem.TranslateVirtual(addr) : nullptr;
+}
+
+inline uint32_t Load32(uint32_t addr) {
+  const uint8_t* p = GuestAt(addr);
+  return p ? rex::memory::load_and_swap<uint32_t>(p) : 0u;
+}
+
+inline void Store32(uint32_t addr, uint32_t v) {
+  if (uint8_t* p = GuestAt(addr)) rex::memory::store_and_swap<uint32_t>(p, v);
+}
+
+inline uint8_t Load8(uint32_t addr) {
+  const uint8_t* p = GuestAt(addr);
+  return p ? *p : 0u;
+}
+
+inline void Store8(uint32_t addr, uint8_t v) {
+  if (uint8_t* p = GuestAt(addr)) *p = v;
+}
+
+inline float LoadFloat(uint32_t addr) {
+  const uint32_t bits = Load32(addr);
+  float f = 0.0f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+inline void StoreFloat(uint32_t addr, float f) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &f, sizeof(bits));
+  Store32(addr, bits);
+}
+
+constexpr uint32_t kBindSlotMaxChars = 48u;  // 96 bytes per mutable UTF-16BE keybind label
+
+void WriteUtf16BEInPlace(uint32_t guest_addr, uint32_t max_chars, std::string_view ascii) {
+  uint8_t* dst = GuestAt(guest_addr);
+  if (!dst || max_chars == 0) return;
+  const size_t n = std::min(ascii.size(), static_cast<size_t>(max_chars - 1u));
+  for (size_t i = 0; i < n; ++i) {
+    dst[i * 2 + 0] = 0;
+    dst[i * 2 + 1] = static_cast<uint8_t>(ascii[i]);
+  }
+  dst[n * 2 + 0] = 0;
+  dst[n * 2 + 1] = 0;
+}
+
+constexpr const char* kShortActionLabels[crackdown2::KbmInput::kActionCount] = {
+    "FORWARD",     // kMoveForward
+    "BACK",        // kMoveBack
+    "LEFT",        // kMoveLeft
+    "RIGHT",       // kMoveRight
+    "FIRE",        // kFire
+    "AIM/LOCK",    // kAimLockOn
+    "JUMP",        // kJump
+    "MELEE/PICK",  // kMeleePickup
+    "GRENADE",     // kGrenade
+    "RELOAD",      // kReload
+    "USE/VEH",     // kInteractVehicle
+    "SWAP WPN",    // kSwapWeapon
+    "CROUCH",      // kCrouch
+    "ZOOM/BOOST",  // kZoomBoost
+    "ORB PING",    // kOrbPing
+    "CANCEL RACE", // kCancelRace
+    "PROGRESS",    // kMapHeli
+    "PAUSE",       // kPause
+};
+
+struct GuestUiStrings {
+  bool ready = false;
+  uint32_t empty_str = 0;
+  uint32_t display_options_title = 0;
+  uint32_t graphics_label = 0;
+  uint32_t graphics_desc = 0;
+  uint32_t graphics_title = 0;
+  uint32_t display_mode_labels[3]{};
+  uint32_t display_mode_desc = 0;
+  uint32_t monitor_labels[crackdown2::renderer::NativeD3DDevice::kMaxMonitorPresets]{};
+  uint32_t monitor_desc = 0;
+  uint32_t res_labels[crackdown2::renderer::NativeD3DDevice::kResolutionPresetCount]{};
+  uint32_t res_desc = 0;
+  uint32_t refresh_labels[crackdown2::renderer::NativeD3DDevice::kRefreshRatePresetCount]{};
+  uint32_t refresh_desc = 0;
+  uint32_t vsync_labels[crackdown2::renderer::NativeD3DDevice::kVsyncPresetCount]{};
+  uint32_t vsync_desc = 0;
+  uint32_t aspect_labels[6]{};
+  uint32_t aspect_desc = 0;
+  uint32_t fov_labels[crackdown2::renderer::NativeD3DDevice::kFovPresetCount]{};
+  uint32_t fov_desc = 0;
+  uint32_t aa_labels[6]{};
+  uint32_t aa_desc = 0;
+  uint32_t sharp_labels[crackdown2::renderer::NativeD3DDevice::kSharpnessPresetCount]{};
+  uint32_t sharp_desc = 0;
+  uint32_t dist_labels[5]{};
+  uint32_t dist_desc = 0;
+  uint32_t shadow_labels[5]{};
+  uint32_t shadow_desc = 0;
+  uint32_t shadow_dist_labels[5]{};
+  uint32_t shadow_dist_desc = 0;
+  uint32_t aniso_labels[5]{};
+  uint32_t aniso_desc = 0;
+  uint32_t ao_labels[4]{};
+  uint32_t ao_desc = 0;
+
+  // Controls / Controller / KB&M submenu strings
+  uint32_t controls_title = 0;
+  uint32_t controller_label = 0;
+  uint32_t controller_desc = 0;
+  uint32_t kbm_label = 0;
+  uint32_t kbm_desc = 0;
+
+  uint32_t ctrl_settings_title = 0;
+  uint32_t ctrl_look_sens_labels[crackdown2::KbmInput::kSensitivitySteps]{};
+  uint32_t ctrl_look_sens_desc = 0;
+  uint32_t ctrl_aim_sens_desc = 0;
+  uint32_t ctrl_veh_sens_desc = 0;
+  uint32_t ctrl_invert_y_desc = 0;
+  uint32_t ctrl_layout_label = 0;
+  uint32_t ctrl_layout_desc = 0;
+
+  uint32_t kbm_settings_title = 0;
+  uint32_t kbm_enabled_labels[2]{};
+  uint32_t kbm_enabled_desc = 0;
+  uint32_t kbm_mouse_sens_labels[crackdown2::KbmInput::kSensitivitySteps]{};
+  uint32_t kbm_mouse_sens_desc = 0;
+  uint32_t kbm_aim_sens_labels[crackdown2::KbmInput::kSensitivitySteps]{};
+  uint32_t kbm_aim_sens_desc = 0;
+  uint32_t kbm_veh_sens_labels[crackdown2::KbmInput::kSensitivitySteps]{};
+  uint32_t kbm_veh_sens_desc = 0;
+  uint32_t kbm_invert_y_labels[2]{};
+  uint32_t kbm_invert_y_desc = 0;
+  uint32_t kbm_invert_x_labels[2]{};
+  uint32_t kbm_invert_x_desc = 0;
+  uint32_t kbm_aim_mode_labels[2]{};
+  uint32_t kbm_aim_mode_desc = 0;
+  uint32_t kbm_crouch_mode_labels[2]{};
+  uint32_t kbm_crouch_mode_desc = 0;
+  uint32_t kbm_smooth_labels[crackdown2::KbmInput::kSmoothingPresetCount]{};
+  uint32_t kbm_smooth_desc = 0;
+  uint32_t aim_accel_labels[2]{};
+  uint32_t aim_accel_desc = 0;
+  uint32_t kbm_raw_mouse_labels[2]{};
+  uint32_t kbm_raw_mouse_desc = 0;
+  uint32_t kbm_bindings_label = 0;
+  uint32_t kbm_bindings_desc = 0;
+
+  uint32_t kbm_bindings_title = 0;
+  uint32_t kbm_bind_labels[crackdown2::KbmInput::kActionCount]{};
+  uint32_t kbm_bind_descs[crackdown2::KbmInput::kActionCount]{};
+  uint32_t kbm_capture_desc = 0;
+  uint32_t kbm_reset_label = 0;
+  uint32_t kbm_reset_desc = 0;
+};
+
+GuestUiStrings& GetGuestUiStrings() {
+  static std::mutex s_mtx;
+  static GuestUiStrings s_strs;
+  std::lock_guard<std::mutex> lock(s_mtx);
+  if (s_strs.ready) return s_strs;
+
+  auto* rt = REX_RUNTIME();
+  if (!rt) return s_strs;
+
+  constexpr uint32_t kBufBytes = 32768u;
+  const uint32_t base_guest = rt->GetGuestHeap().SystemHeapAlloc(kBufBytes);
+  if (!base_guest) return s_strs;
+
+  uint32_t cursor = base_guest;
+  auto AllocUtf16BE = [&](std::string_view ascii) -> uint32_t {
+    const uint32_t start = cursor;
+    const uint32_t need = static_cast<uint32_t>((ascii.size() + 1) * 2);
+    if (cursor - base_guest + need > kBufBytes) return 0u;
+    uint8_t* dst = rt->GetMembase().TranslateVirtual(start);
+    if (!dst) return 0u;
+    for (size_t i = 0; i < ascii.size(); ++i) {
+      dst[i * 2 + 0] = 0;
+      dst[i * 2 + 1] = static_cast<uint8_t>(ascii[i]);
+    }
+    dst[ascii.size() * 2 + 0] = 0;
+    dst[ascii.size() * 2 + 1] = 0;
+    cursor += (need + 3u) & ~3u;
+    return start;
+  };
+  auto AllocMutableUtf16BE = [&](uint32_t max_chars) -> uint32_t {
+    const uint32_t start = cursor;
+    const uint32_t need = max_chars * 2u;
+    if (cursor - base_guest + need > kBufBytes) return 0u;
+    uint8_t* dst = rt->GetMembase().TranslateVirtual(start);
+    if (!dst) return 0u;
+    std::memset(dst, 0, need);
+    cursor += (need + 3u) & ~3u;
+    return start;
+  };
+
+  s_strs.empty_str = AllocUtf16BE("");
+  s_strs.display_options_title = AllocUtf16BE("DISPLAY OPTIONS");
+  s_strs.graphics_label = AllocUtf16BE("GRAPHICS");
+  s_strs.graphics_desc = AllocUtf16BE("CHANGE ANTI-ALIASING, DRAW DISTANCE, SHADOWS, AND AO");
+  s_strs.graphics_title = AllocUtf16BE("GRAPHICS OPTIONS");
+  s_strs.display_mode_labels[0] = AllocUtf16BE("MODE: FULLSCREEN");
+  s_strs.display_mode_labels[1] = AllocUtf16BE("MODE: BORDERLESS");
+  s_strs.display_mode_labels[2] = AllocUtf16BE("MODE: WINDOWED");
+  s_strs.display_mode_desc = AllocUtf16BE("CHANGE DISPLAY MODE");
+  for (uint32_t i = 0; i < crackdown2::renderer::NativeD3DDevice::kMaxMonitorPresets; ++i) {
+    s_strs.monitor_labels[i] = AllocMutableUtf16BE(kBindSlotMaxChars);
+  }
+  s_strs.monitor_desc = AllocUtf16BE("CHOOSE WHICH MONITOR DISPLAYS THE GAME");
+  s_strs.res_labels[0] = AllocMutableUtf16BE(kBindSlotMaxChars);
+  s_strs.res_labels[1] = AllocUtf16BE("RES: 480P");
+  s_strs.res_labels[2] = AllocUtf16BE("RES: 720P");
+  s_strs.res_labels[3] = AllocUtf16BE("RES: 1080P");
+  s_strs.res_labels[4] = AllocUtf16BE("RES: 1440P");
+  s_strs.res_labels[5] = AllocUtf16BE("RES: 4K");
+  s_strs.res_desc = AllocUtf16BE("CHANGE INTERNAL RESOLUTION (AUTO MATCHES MONITOR)");
+  s_strs.refresh_labels[0] = AllocMutableUtf16BE(kBindSlotMaxChars);
+  s_strs.refresh_labels[1] = AllocUtf16BE("FPS: 30");
+  s_strs.refresh_labels[2] = AllocUtf16BE("FPS: 60");
+  s_strs.refresh_labels[3] = AllocUtf16BE("FPS: 90");
+  s_strs.refresh_labels[4] = AllocUtf16BE("FPS: 120");
+  s_strs.refresh_labels[5] = AllocUtf16BE("FPS: 144");
+  s_strs.refresh_labels[6] = AllocUtf16BE("FPS: 165");
+  s_strs.refresh_labels[7] = AllocUtf16BE("FPS: 240");
+  s_strs.refresh_labels[8] = AllocUtf16BE("FPS: UNCAPPED");
+  s_strs.refresh_desc = AllocUtf16BE("CHANGE REFRESH RATE (AUTO MATCHES MONITOR)");
+  s_strs.vsync_labels[0] = AllocUtf16BE("VSYNC: OFF");
+  s_strs.vsync_labels[1] = AllocUtf16BE("VSYNC: ON");
+  s_strs.vsync_desc = AllocUtf16BE("SYNCHRONIZE FRAMES WITH DISPLAY REFRESH RATE");
+  s_strs.aspect_labels[0] = AllocUtf16BE("ASPECT: AUTO");
+  s_strs.aspect_labels[1] = AllocUtf16BE("ASPECT: 4:3");
+  s_strs.aspect_labels[2] = AllocUtf16BE("ASPECT: 16:9");
+  s_strs.aspect_labels[3] = AllocUtf16BE("ASPECT: 16:10");
+  s_strs.aspect_labels[4] = AllocUtf16BE("ASPECT: 21:9");
+  s_strs.aspect_labels[5] = AllocUtf16BE("ASPECT: 32:9");
+  s_strs.aspect_desc = AllocUtf16BE("CHANGE ASPECT RATIO");
+  s_strs.fov_labels[0] = AllocUtf16BE("FOV: 90%");
+  s_strs.fov_labels[1] = AllocUtf16BE("FOV: 95%");
+  s_strs.fov_labels[2] = AllocUtf16BE("FOV: DEFAULT");
+  s_strs.fov_labels[3] = AllocUtf16BE("FOV: 105%");
+  s_strs.fov_labels[4] = AllocUtf16BE("FOV: 110%");
+  s_strs.fov_labels[5] = AllocUtf16BE("FOV: 115%");
+  s_strs.fov_labels[6] = AllocUtf16BE("FOV: 120%");
+  s_strs.fov_labels[7] = AllocUtf16BE("FOV: 130%");
+  s_strs.fov_desc = AllocUtf16BE("ADJUST CAMERA FIELD OF VIEW");
+  s_strs.aa_labels[0] = AllocUtf16BE("AA: OFF");
+  s_strs.aa_labels[1] = AllocUtf16BE("AA: FXAA");
+  s_strs.aa_labels[2] = AllocUtf16BE("AA: SMAA");
+  s_strs.aa_labels[3] = AllocUtf16BE("AA: DLAA");
+  s_strs.aa_labels[4] = AllocUtf16BE("AA: FSRAA");
+  s_strs.aa_labels[5] = AllocUtf16BE("AA: XESS AA");
+  s_strs.aa_desc = AllocUtf16BE("CHANGE ANTI-ALIASING MODE");
+  s_strs.sharp_labels[0] = AllocUtf16BE("SHARPNESS: OFF");
+  s_strs.sharp_labels[1] = AllocUtf16BE("SHARPNESS: 20%");
+  s_strs.sharp_labels[2] = AllocUtf16BE("SHARPNESS: 40%");
+  s_strs.sharp_labels[3] = AllocUtf16BE("SHARPNESS: 60%");
+  s_strs.sharp_labels[4] = AllocUtf16BE("SHARPNESS: 80%");
+  s_strs.sharp_labels[5] = AllocUtf16BE("SHARPNESS: 100%");
+  s_strs.sharp_desc = AllocUtf16BE("ADJUST IMAGE SHARPENING (FIDELITYFX RCAS)");
+  s_strs.dist_labels[0] = AllocUtf16BE("DRAW DIST: 1X");
+  s_strs.dist_labels[1] = AllocUtf16BE("DRAW DIST: 2X");
+  s_strs.dist_labels[2] = AllocUtf16BE("DRAW DIST: 4X");
+  s_strs.dist_labels[3] = AllocUtf16BE("DRAW DIST: 6X");
+  s_strs.dist_labels[4] = AllocUtf16BE("DRAW DIST: 8X");
+  s_strs.dist_desc = AllocUtf16BE("CHANGE LOD AND DRAW DISTANCE");
+  s_strs.shadow_labels[0] = AllocUtf16BE("SHADOWS: DEFAULT");
+  s_strs.shadow_labels[1] = AllocUtf16BE("SHADOWS: XBOX");
+  s_strs.shadow_labels[2] = AllocUtf16BE("SHADOWS: 2X");
+  s_strs.shadow_labels[3] = AllocUtf16BE("SHADOWS: 3X");
+  s_strs.shadow_labels[4] = AllocUtf16BE("SHADOWS: 4X");
+  s_strs.shadow_desc = AllocUtf16BE("CHANGE SHADOW MAP RESOLUTION");
+  s_strs.shadow_dist_labels[0] = AllocUtf16BE("SHADOW DIST: 1X");
+  s_strs.shadow_dist_labels[1] = AllocUtf16BE("SHADOW DIST: 1.5X");
+  s_strs.shadow_dist_labels[2] = AllocUtf16BE("SHADOW DIST: 2X");
+  s_strs.shadow_dist_labels[3] = AllocUtf16BE("SHADOW DIST: 3X");
+  s_strs.shadow_dist_labels[4] = AllocUtf16BE("SHADOW DIST: 4X");
+  s_strs.shadow_dist_desc = AllocUtf16BE("CHANGE SUN SHADOW CASCADE DISTANCE");
+  s_strs.aniso_labels[0] = AllocUtf16BE("ANISO: XBOX");
+  s_strs.aniso_labels[1] = AllocUtf16BE("ANISO: 2X");
+  s_strs.aniso_labels[2] = AllocUtf16BE("ANISO: 4X");
+  s_strs.aniso_labels[3] = AllocUtf16BE("ANISO: 8X");
+  s_strs.aniso_labels[4] = AllocUtf16BE("ANISO: 16X");
+  s_strs.aniso_desc = AllocUtf16BE("CHANGE ANISOTROPIC FILTERING");
+  s_strs.ao_labels[0] = AllocUtf16BE("AO: OFF");
+  s_strs.ao_labels[1] = AllocUtf16BE("AO: SSAO");
+  s_strs.ao_labels[2] = AllocUtf16BE("AO: CACAO");
+  s_strs.ao_labels[3] = AllocUtf16BE("AO: HBAO+");
+  s_strs.ao_desc = AllocUtf16BE("CHANGE AMBIENT OCCLUSION");
+
+  // Controls root submenu
+  s_strs.controls_title = AllocUtf16BE("CONTROLS");
+  s_strs.controller_label = AllocUtf16BE("CONTROLLER");
+  s_strs.controller_desc = AllocUtf16BE("CONFIGURE CONTROLLER SENSITIVITY AND LAYOUT");
+  s_strs.kbm_label = AllocUtf16BE("KB&M");
+  s_strs.kbm_desc = AllocUtf16BE("CONFIGURE KEYBOARD AND MOUSE CONTROLS");
+
+  // Controller settings submenu
+  s_strs.ctrl_settings_title = AllocUtf16BE("CONTROLLER SETTINGS");
+  char ctrl_buf[48];
+  for (uint32_t i = 0; i < crackdown2::KbmInput::kSensitivitySteps; ++i) {
+    std::snprintf(ctrl_buf, sizeof(ctrl_buf), "LOOK SENS: %u", i + 1u);
+    s_strs.ctrl_look_sens_labels[i] = AllocUtf16BE(ctrl_buf);
+  }
+  s_strs.ctrl_look_sens_desc = AllocUtf16BE("ADJUST CONTROLLER CAMERA LOOK SENSITIVITY");
+  s_strs.ctrl_aim_sens_desc = AllocUtf16BE("ADJUST CONTROLLER AIM AND LOCK-ON SENSITIVITY");
+  s_strs.ctrl_veh_sens_desc = AllocUtf16BE("ADJUST CONTROLLER VEHICLE CAMERA SENSITIVITY");
+  s_strs.ctrl_invert_y_desc = AllocUtf16BE("INVERT CONTROLLER VERTICAL LOOK (Y AXIS)");
+  s_strs.ctrl_layout_label = AllocUtf16BE("CONTROLLER LAYOUT");
+  s_strs.ctrl_layout_desc = AllocUtf16BE("VIEW XBOX 360 CONTROLLER BUTTON LAYOUT");
+
+  // KB&M settings submenu
+  s_strs.kbm_settings_title = AllocUtf16BE("KB&M SETTINGS");
+  s_strs.kbm_enabled_labels[0] = AllocUtf16BE("KB&M INPUT: OFF");
+  s_strs.kbm_enabled_labels[1] = AllocUtf16BE("KB&M INPUT: ON");
+  s_strs.kbm_enabled_desc = AllocUtf16BE("ENABLE OR DISABLE KEYBOARD AND MOUSE CONTROLS");
+
+  char buf[48];
+  for (uint32_t i = 0; i < crackdown2::KbmInput::kSensitivitySteps; ++i) {
+    std::snprintf(buf, sizeof(buf), "MOUSE SENS: %u", i + 1u);
+    s_strs.kbm_mouse_sens_labels[i] = AllocUtf16BE(buf);
+    std::snprintf(buf, sizeof(buf), "AIM SENS: %u", i + 1u);
+    s_strs.kbm_aim_sens_labels[i] = AllocUtf16BE(buf);
+    std::snprintf(buf, sizeof(buf), "VEHICLE SENS: %u", i + 1u);
+    s_strs.kbm_veh_sens_labels[i] = AllocUtf16BE(buf);
+  }
+  s_strs.kbm_mouse_sens_desc = AllocUtf16BE("ADJUST MOUSE LOOK SENSITIVITY");
+  s_strs.kbm_aim_sens_desc = AllocUtf16BE("ADJUST AIM AND LOCK-ON MOUSE SENSITIVITY");
+  s_strs.kbm_veh_sens_desc = AllocUtf16BE("ADJUST VEHICLE CAMERA MOUSE SENSITIVITY");
+
+  s_strs.kbm_invert_y_labels[0] = AllocUtf16BE("INVERT Y: OFF");
+  s_strs.kbm_invert_y_labels[1] = AllocUtf16BE("INVERT Y: ON");
+  s_strs.kbm_invert_y_desc = AllocUtf16BE("INVERT MOUSE VERTICAL LOOK (Y AXIS)");
+  s_strs.kbm_invert_x_labels[0] = AllocUtf16BE("INVERT X: OFF");
+  s_strs.kbm_invert_x_labels[1] = AllocUtf16BE("INVERT X: ON");
+  s_strs.kbm_invert_x_desc = AllocUtf16BE("INVERT MOUSE HORIZONTAL LOOK (X AXIS)");
+  s_strs.kbm_aim_mode_labels[0] = AllocUtf16BE("AIM MODE: HOLD");
+  s_strs.kbm_aim_mode_labels[1] = AllocUtf16BE("AIM MODE: TOGGLE");
+  s_strs.kbm_aim_mode_desc = AllocUtf16BE("CHOOSE HOLD OR TOGGLE FOR AIM / LOCK-ON");
+  s_strs.kbm_crouch_mode_labels[0] = AllocUtf16BE("CROUCH: HOLD");
+  s_strs.kbm_crouch_mode_labels[1] = AllocUtf16BE("CROUCH: TOGGLE");
+  s_strs.kbm_crouch_mode_desc = AllocUtf16BE("CHOOSE HOLD OR TOGGLE FOR CROUCH");
+  s_strs.kbm_smooth_labels[0] = AllocUtf16BE("SMOOTHING: OFF");
+  s_strs.kbm_smooth_labels[1] = AllocUtf16BE("SMOOTHING: LOW");
+  s_strs.kbm_smooth_labels[2] = AllocUtf16BE("SMOOTHING: MEDIUM");
+  s_strs.kbm_smooth_desc = AllocUtf16BE("SMOOTH RAW MOUSE CAMERA INPUT");
+  s_strs.aim_accel_labels[0] = AllocUtf16BE("AIM ACCEL: OFF");
+  s_strs.aim_accel_labels[1] = AllocUtf16BE("AIM ACCEL: ON");
+  s_strs.aim_accel_desc = AllocUtf16BE("TOGGLE AIM ACCELERATION FOR CONTROLLER AND MOUSE");
+  s_strs.kbm_raw_mouse_labels[0] = AllocUtf16BE("RAW MOUSE: OFF");
+  s_strs.kbm_raw_mouse_labels[1] = AllocUtf16BE("RAW MOUSE: ON");
+  s_strs.kbm_raw_mouse_desc = AllocUtf16BE("BYPASS WINDOWS POINTER SPEED AND MOUSE ACCELERATION");
+  s_strs.kbm_bindings_label = AllocUtf16BE("KEY BINDINGS");
+  s_strs.kbm_bindings_desc = AllocUtf16BE("REMAP KEYBOARD AND MOUSE CONTROLS");
+
+  // KB&M key bindings submenu
+  s_strs.kbm_bindings_title = AllocUtf16BE("KEY BINDINGS");
+  for (uint32_t i = 0; i < crackdown2::KbmInput::kActionCount; ++i) {
+    s_strs.kbm_bind_labels[i] = AllocMutableUtf16BE(kBindSlotMaxChars);
+    s_strs.kbm_bind_descs[i] = AllocUtf16BE(
+        crackdown2::KbmInput::GetActionDescription(static_cast<crackdown2::KbmAction>(i)));
+  }
+  s_strs.kbm_capture_desc = AllocUtf16BE("PRESS ANY KEY OR MOUSE BUTTON (ESC TO CANCEL)");
+  s_strs.kbm_reset_label = AllocUtf16BE("RESET DEFAULTS");
+  s_strs.kbm_reset_desc = AllocUtf16BE("RESTORE DEFAULT KEY BINDINGS");
+
+  s_strs.ready = true;
+  return s_strs;
+}
+
+void RefreshDisplayAutoLabels() {
+  const auto& s = GetGuestUiStrings();
+  if (!s.ready) return;
+  auto& dev = crackdown2::renderer::NativeD3DDevice::Instance();
+  auto& backend = crackdown2::renderer::D3D12Backend::Instance();
+  const uint32_t mon_count = dev.GetMonitorCount();
+  for (uint32_t i = 0; i < crackdown2::renderer::NativeD3DDevice::kMaxMonitorPresets; ++i) {
+    if (!s.monitor_labels[i]) continue;
+    if (i < mon_count) {
+      WriteUtf16BEInPlace(s.monitor_labels[i], kBindSlotMaxChars, dev.GetMonitorPresetLabel(i));
+    } else {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "MONITOR: %u", i + 1u);
+      WriteUtf16BEInPlace(s.monitor_labels[i], kBindSlotMaxChars, buf);
+    }
+  }
+  uint32_t mw = 1280u, mh = 720u, mhz = 60u;
+  backend.GetTargetMonitorMode(mw, mh, mhz);
+  if (s.res_labels[0]) {
+    char buf[48];
+    if (mh == 2160u) {
+      std::snprintf(buf, sizeof(buf), "RES: AUTO (4K)");
+    } else {
+      std::snprintf(buf, sizeof(buf), "RES: AUTO (%uP)", mh);
+    }
+    WriteUtf16BEInPlace(s.res_labels[0], kBindSlotMaxChars, buf);
+  }
+  if (s.refresh_labels[0]) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "FPS: AUTO (%uHZ)", mhz);
+    WriteUtf16BEInPlace(s.refresh_labels[0], kBindSlotMaxChars, buf);
+  }
+}
+
+void UpdateLiveAutoOptionLabelsInPanel(PPCContext& ctx, uint8_t* base, uint32_t panel,
+                                       uint32_t selected_mon_item) {
+  const auto& s = GetGuestUiStrings();
+  if (!s.ready || !panel) return;
+  const uint32_t items_begin = Load32(panel + 44u);
+  const uint32_t items_end = Load32(panel + 48u);
+  if (!items_begin || items_end <= items_begin) return;
+  const uint32_t count = (items_end - items_begin) >> 2;
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_r5 = ctx.r5.u64;
+  const uint64_t saved_r6 = ctx.r6.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t it = Load32(items_begin + i * 4u);
+    if (!it) continue;
+    const uint32_t tag = Load32(it + 40u);
+    if (tag == kResActionMagic && s.res_labels[0]) {
+      ctx.r3.u64 = it;
+      ctx.r4.u64 = 0u;
+      ctx.r5.u64 = s.res_labels[0];
+      ctx.r6.u64 = 0u;
+      sub_821E9E70(ctx, base);
+    } else if (tag == kRefreshRateMagic && s.refresh_labels[0]) {
+      ctx.r3.u64 = it;
+      ctx.r4.u64 = 0u;
+      ctx.r5.u64 = s.refresh_labels[0];
+      ctx.r6.u64 = 0u;
+      sub_821E9E70(ctx, base);
+    }
+  }
+
+  if (selected_mon_item) {
+    crackdown2::renderer::MonitorInfo info{};
+    const uint32_t mon_idx = crackdown2::renderer::NativeD3DDevice::Instance().GetMonitorPreset();
+    if (crackdown2::renderer::D3D12Backend::Instance().GetMonitorInfo(mon_idx, info)) {
+      char desc[64];
+      std::snprintf(desc, sizeof(desc), "DISPLAY %u%s: %uX%u @ %uHZ", mon_idx + 1u,
+                    info.is_primary ? " (PRIMARY)" : "", info.width, info.height, info.refresh_hz);
+      WriteUtf16BEInPlace(selected_mon_item + 180u, 64u, desc);
+      ctx.r3.u64 = selected_mon_item + 180u;
+      sub_828B0368(ctx, base);
+    }
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.r5.u64 = saved_r5;
+  ctx.r6.u64 = saved_r6;
+  ctx.lr = saved_lr;
+}
+
+void RefreshKbmBindingLabels() {
+  const auto& s = GetGuestUiStrings();
+  if (!s.ready) return;
+  auto& kbm = crackdown2::KbmInput::Instance();
+  const int32_t capturing = kbm.GetCapturingAction();
+  for (uint32_t i = 0; i < crackdown2::KbmInput::kActionCount; ++i) {
+    if (!s.kbm_bind_labels[i]) continue;
+    if (capturing == static_cast<int32_t>(i)) {
+      WriteUtf16BEInPlace(s.kbm_bind_labels[i], kBindSlotMaxChars, "PRESS KEY...");
+    } else {
+      const auto bind = kbm.GetBinding(static_cast<crackdown2::KbmAction>(i));
+      const std::string text =
+          std::string(kShortActionLabels[i]) + ": " + crackdown2::KbmInput::FormatBindingShort(bind);
+      WriteUtf16BEInPlace(s.kbm_bind_labels[i], kBindSlotMaxChars, text);
+    }
+  }
+}
+
+uint32_t LookupLocalizedString(PPCContext& ctx, uint8_t* base, uint32_t hash) {
+  sub_8264E5A8(ctx, base);
+  ctx.r4.u64 = hash;
+  sub_8264E728(ctx, base);
+  return ctx.r3.u32;
+}
+
+uint32_t CreateCustomMultiOptionItem(PPCContext& ctx, uint8_t* base, uint32_t panel,
+                                     const uint32_t* labels, uint32_t label_count,
+                                     uint32_t initial_idx, uint32_t desc_str, uint32_t magic) {
+  ctx.r3.u64 = panel;
+  sub_828F3260(ctx, base);
+  const uint32_t item = ctx.r3.u32;
+  if (!item) return 0u;
+
+  for (uint32_t i = 0; i < label_count; ++i) {
+    ctx.r3.u64 = item;
+    ctx.r4.u64 = 0;
+    ctx.r5.u64 = labels[i];
+    sub_828F3400(ctx, base);
+  }
+
+  Store32(item + 12u, initial_idx);
+
+  // Set bottom description banner (item + 180, max 64 UTF-16BE chars).
+  Store8(item + 178u, desc_str ? 1u : 0u);
+  Store8(item + 179u, 1u);
+  ctx.r3.u64 = item + 180u;
+  ctx.r4.u64 = 64u;
+  ctx.r5.u64 = desc_str ? desc_str : GetGuestUiStrings().empty_str;
+  sub_821D2DD0(ctx, base);
+
+  // Type 3 = stay on current menu (no screen transition); tag +40 with magic.
+  Store32(item + 36u, 3u);
+  Store32(item + 40u, magic);
+  return item;
+}
+
+uint32_t CreateActionItem(PPCContext& ctx, uint8_t* base, uint32_t panel, uint32_t label_str,
+                          uint32_t desc_str, uint32_t action_type, uint32_t action_arg) {
+  ctx.r3.u64 = panel;
+  sub_828F3260(ctx, base);
+  const uint32_t item = ctx.r3.u32;
+  if (!item) return 0u;
+
+  ctx.r3.u64 = item;
+  ctx.r4.u64 = 0;
+  ctx.r5.u64 = label_str;
+  sub_828F3400(ctx, base);
+
+  Store8(item + 178u, desc_str ? 1u : 0u);
+  Store8(item + 179u, 1u);
+  ctx.r3.u64 = item + 180u;
+  ctx.r4.u64 = 64u;
+  ctx.r5.u64 = desc_str ? desc_str : GetGuestUiStrings().empty_str;
+  sub_821D2DD0(ctx, base);
+
+  Store32(item + 36u, action_type);
+  Store32(item + 40u, action_arg);
+  return item;
+}
+
+uint32_t GetScreen28Title(Screen28Mode mode) {
+  const auto& s = GetGuestUiStrings();
+  switch (mode) {
+    case Screen28Mode::kGraphics: return s.graphics_title;
+    case Screen28Mode::kControlsRoot: return s.controls_title;
+    case Screen28Mode::kControllerSettings: return s.ctrl_settings_title;
+    case Screen28Mode::kKbmSettings: return s.kbm_settings_title;
+    case Screen28Mode::kKbmBindings: return s.kbm_bindings_title;
+    case Screen28Mode::kDisplay:
+    default: return s.display_options_title;
+  }
+}
+
+uint32_t GetSavedSelectionForMode(Screen28Mode mode) {
+  switch (mode) {
+    case Screen28Mode::kGraphics: return g_graphics_sel;
+    case Screen28Mode::kControlsRoot: return g_controls_root_sel;
+    case Screen28Mode::kControllerSettings: return g_ctrl_settings_sel;
+    case Screen28Mode::kKbmSettings: return g_kbm_settings_sel;
+    case Screen28Mode::kKbmBindings: return g_kbm_bindings_sel;
+    case Screen28Mode::kDisplay:
+    default: return g_display_sel;
+  }
+}
+
+void SaveSelectionForMode(Screen28Mode mode, uint32_t sel) {
+  switch (mode) {
+    case Screen28Mode::kGraphics: g_graphics_sel = sel; break;
+    case Screen28Mode::kControlsRoot: g_controls_root_sel = sel; break;
+    case Screen28Mode::kControllerSettings: g_ctrl_settings_sel = sel; break;
+    case Screen28Mode::kKbmSettings: g_kbm_settings_sel = sel; break;
+    case Screen28Mode::kKbmBindings: g_kbm_bindings_sel = sel; break;
+    case Screen28Mode::kDisplay:
+    default: g_display_sel = sel; break;
+  }
+}
+
+void RebuildScreen28Panel(PPCContext& ctx, uint8_t* base, uint32_t screen, Screen28Mode mode,
+                          uint32_t desired_sel, bool refresh_scaleform) {
+  const auto& s = GetGuestUiStrings();
+  if (!s.ready || !screen) return;
+
+  const uint32_t panels_begin = Load32(screen + 48u);
+  const uint32_t panels_end = Load32(screen + 52u);
+  const uint32_t panel = (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+  if (!panel) return;
+
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_r5 = ctx.r5.u64;
+  const uint64_t saved_r6 = ctx.r6.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  const uint32_t prev_sel = Load32(panel + 24u);
+  const uint32_t prev_vis = Load32(panel + 36u);
+
+  // Clear all existing items in panel 0 cleanly via native destructor.
+  ctx.r3.u64 = panel;
+  sub_8220DD28(ctx, base);
+
+  if (mode == Screen28Mode::kDisplay) {
+    auto& dev = crackdown2::renderer::NativeD3DDevice::Instance();
+    crackdown2::renderer::D3D12Backend::Instance().RefreshMonitors();
+    RefreshDisplayAutoLabels();
+    const uint32_t mon_count = dev.GetMonitorCount();
+    const uint32_t mon_sel = std::min(dev.GetMonitorPreset(), mon_count - 1u);
+    // Order: MONITOR, MODE, RES, ASPECT, FOV, FPS, VSYNC, GAMMA, HUD OPACITY.
+    const uint32_t mon_item = CreateCustomMultiOptionItem(
+        ctx, base, panel, s.monitor_labels, mon_count, mon_sel, s.monitor_desc, kMonitorMagic);
+    if (mon_item) {
+      crackdown2::renderer::MonitorInfo info{};
+      if (crackdown2::renderer::D3D12Backend::Instance().GetMonitorInfo(mon_sel, info)) {
+        char desc[64];
+        std::snprintf(desc, sizeof(desc), "DISPLAY %u%s: %uX%u @ %uHZ", mon_sel + 1u,
+                      info.is_primary ? " (PRIMARY)" : "", info.width, info.height,
+                      info.refresh_hz);
+        WriteUtf16BEInPlace(mon_item + 180u, 64u, desc);
+      }
+    }
+    CreateCustomMultiOptionItem(ctx, base, panel, s.display_mode_labels,
+                                crackdown2::renderer::NativeD3DDevice::kDisplayModePresetCount,
+                                dev.GetDisplayModePreset(), s.display_mode_desc, kDisplayModeMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.res_labels,
+                                crackdown2::renderer::NativeD3DDevice::kResolutionPresetCount,
+                                dev.GetResolutionPreset(), s.res_desc, kResActionMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aspect_labels,
+                                crackdown2::renderer::NativeD3DDevice::kAspectRatioPresetCount,
+                                dev.GetAspectRatioPreset(), s.aspect_desc, kAspectRatioMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.fov_labels,
+                                crackdown2::renderer::NativeD3DDevice::kFovPresetCount,
+                                dev.GetFovPreset(), s.fov_desc, kFovMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.refresh_labels,
+                                crackdown2::renderer::NativeD3DDevice::kRefreshRatePresetCount,
+                                dev.GetRefreshRatePreset(), s.refresh_desc, kRefreshRateMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.vsync_labels,
+                                crackdown2::renderer::NativeD3DDevice::kVsyncPresetCount,
+                                dev.GetVsyncPreset(), s.vsync_desc, kVsyncMagic);
+
+    // Native GAMMA (Screen 24) and HUD OPACITY (Screen 30).
+    const uint32_t gamma_lbl = LookupLocalizedString(ctx, base, kHashGamma);
+    const uint32_t gamma_desc = LookupLocalizedString(ctx, base, kHashGammaDesc);
+    CreateActionItem(ctx, base, panel, gamma_lbl, gamma_desc, 2u, 24u);
+
+    const uint32_t hud_lbl = LookupLocalizedString(ctx, base, kHashHudOpacity);
+    const uint32_t hud_desc = LookupLocalizedString(ctx, base, kHashHudOpacityDesc);
+    CreateActionItem(ctx, base, panel, hud_lbl, hud_desc, 2u, 30u);
+  } else if (mode == Screen28Mode::kGraphics) {
+    auto& dev = crackdown2::renderer::NativeD3DDevice::Instance();
+    // Order: DRAW DIST, SHADOWS, SHADOW DIST, AO, ANISO, AA, SHARPNESS.
+    CreateCustomMultiOptionItem(ctx, base, panel, s.dist_labels,
+                                crackdown2::renderer::NativeD3DDevice::kRenderDistancePresetCount,
+                                dev.GetRenderDistancePreset(), s.dist_desc, kRenderDistMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.shadow_labels,
+                                crackdown2::renderer::NativeD3DDevice::kShadowResPresetCount,
+                                dev.GetShadowResPreset(), s.shadow_desc, kShadowResMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.shadow_dist_labels,
+                                crackdown2::renderer::NativeD3DDevice::kShadowDistPresetCount,
+                                dev.GetShadowDistPreset(), s.shadow_dist_desc, kShadowDistMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.ao_labels,
+                                crackdown2::renderer::NativeD3DDevice::kAoPresetCount,
+                                dev.GetAoPreset(), s.ao_desc, kAoMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aniso_labels,
+                                crackdown2::renderer::NativeD3DDevice::kAnisoPresetCount,
+                                dev.GetAnisoPreset(), s.aniso_desc, kAnisoMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aa_labels,
+                                crackdown2::renderer::NativeD3DDevice::kAntiAliasingPresetCount,
+                                dev.GetAntiAliasingPreset(), s.aa_desc, kAntiAliasingMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.sharp_labels,
+                                crackdown2::renderer::NativeD3DDevice::kSharpnessPresetCount,
+                                dev.GetSharpnessPreset(), s.sharp_desc, kSharpnessMagic);
+  } else if (mode == Screen28Mode::kControlsRoot) {
+    auto& kbm = crackdown2::KbmInput::Instance();
+    CreateActionItem(ctx, base, panel, s.controller_label, s.controller_desc, 3u,
+                     kCtrlOpenSettingsMagic);
+    CreateActionItem(ctx, base, panel, s.kbm_label, s.kbm_desc, 3u, kKbmOpenSettingsMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
+                                kbm.IsAimAcceleration() ? 1u : 0u, s.aim_accel_desc,
+                                kAimAccelMagic);
+  } else if (mode == Screen28Mode::kControllerSettings) {
+    auto& kbm = crackdown2::KbmInput::Instance();
+    CreateCustomMultiOptionItem(ctx, base, panel, s.ctrl_look_sens_labels,
+                                crackdown2::KbmInput::kSensitivitySteps,
+                                kbm.GetCtrlLookSensitivityIdx(), s.ctrl_look_sens_desc,
+                                kCtrlLookSensMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_aim_sens_labels,
+                                crackdown2::KbmInput::kSensitivitySteps,
+                                kbm.GetCtrlAimSensitivityIdx(), s.ctrl_aim_sens_desc,
+                                kCtrlAimSensMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_veh_sens_labels,
+                                crackdown2::KbmInput::kSensitivitySteps,
+                                kbm.GetCtrlVehicleSensitivityIdx(), s.ctrl_veh_sens_desc,
+                                kCtrlVehSensMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_invert_y_labels, 2u,
+                                kbm.IsCtrlInvertY() ? 1u : 0u, s.ctrl_invert_y_desc,
+                                kCtrlInvertYMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
+                                kbm.IsAimAcceleration() ? 1u : 0u, s.aim_accel_desc,
+                                kAimAccelMagic);
+    CreateActionItem(ctx, base, panel, s.ctrl_layout_label, s.ctrl_layout_desc, 2u, 29u);
+  } else if (mode == Screen28Mode::kKbmSettings) {
+    auto& kbm = crackdown2::KbmInput::Instance();
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_enabled_labels, 2u,
+                                kbm.IsEnabled() ? 1u : 0u, s.kbm_enabled_desc, kKbmEnabledMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_mouse_sens_labels,
+                                crackdown2::KbmInput::kSensitivitySteps,
+                                kbm.GetMouseSensitivityIdx(), s.kbm_mouse_sens_desc,
+                                kKbmMouseSensMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_aim_sens_labels,
+                                crackdown2::KbmInput::kSensitivitySteps,
+                                kbm.GetAimSensitivityIdx(), s.kbm_aim_sens_desc,
+                                kKbmAimSensMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_veh_sens_labels,
+                                crackdown2::KbmInput::kSensitivitySteps,
+                                kbm.GetVehicleSensitivityIdx(), s.kbm_veh_sens_desc,
+                                kKbmVehSensMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_invert_y_labels, 2u,
+                                kbm.IsInvertMouseY() ? 1u : 0u, s.kbm_invert_y_desc,
+                                kKbmInvertYMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_invert_x_labels, 2u,
+                                kbm.IsInvertMouseX() ? 1u : 0u, s.kbm_invert_x_desc,
+                                kKbmInvertXMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_aim_mode_labels, 2u,
+                                kbm.IsAimToggle() ? 1u : 0u, s.kbm_aim_mode_desc,
+                                kKbmAimModeMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_crouch_mode_labels, 2u,
+                                kbm.IsCrouchToggle() ? 1u : 0u, s.kbm_crouch_mode_desc,
+                                kKbmCrouchModeMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_smooth_labels,
+                                crackdown2::KbmInput::kSmoothingPresetCount,
+                                kbm.GetMouseSmoothingPreset(), s.kbm_smooth_desc, kKbmSmoothMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.aim_accel_labels, 2u,
+                                kbm.IsAimAcceleration() ? 1u : 0u, s.aim_accel_desc,
+                                kAimAccelMagic);
+    CreateCustomMultiOptionItem(ctx, base, panel, s.kbm_raw_mouse_labels, 2u,
+                                kbm.IsRawMouseInput() ? 1u : 0u, s.kbm_raw_mouse_desc,
+                                kKbmRawMouseMagic);
+    CreateActionItem(ctx, base, panel, s.kbm_bindings_label, s.kbm_bindings_desc, 3u,
+                     kKbmOpenBindingsMagic);
+  } else if (mode == Screen28Mode::kKbmBindings) {
+    RefreshKbmBindingLabels();
+    for (uint32_t i = 0; i < crackdown2::KbmInput::kActionCount; ++i) {
+      CreateActionItem(ctx, base, panel, s.kbm_bind_labels[i], s.kbm_bind_descs[i], 3u,
+                       kKbmBindMagicBase + i);
+    }
+    CreateActionItem(ctx, base, panel, s.kbm_reset_label, s.kbm_reset_desc, 3u,
+                     kKbmResetBindsMagic);
+  }
+
+  const uint32_t items_begin = Load32(panel + 44u);
+  const uint32_t items_end = Load32(panel + 48u);
+  const uint32_t count =
+      (items_begin && items_end > items_begin) ? ((items_end - items_begin) >> 2) : 0u;
+  const uint32_t sel = (count > 0u) ? std::min(desired_sel, count - 1u) : 0u;
+  SaveSelectionForMode(mode, sel);
+
+  if (refresh_scaleform) {
+    // Force Scaleform selection update even if old index happened to equal new index across a
+    // different scroll window size (e.g. row 9 in a 19-item list -> row 9 in a 10-item list).
+    if (prev_sel == sel && count >= 2u && prev_vis != 0u) {
+      Store32(panel + 24u, sel == 0u ? 1u : 0u);
+    }
+    if (Load32(panel + 24u) != sel) {
+      ctx.r3.u64 = screen;
+      ctx.r4.u64 = panel;
+      ctx.r5.u64 = sel;
+      sub_828F1438(ctx, base);
+    } else {
+      Store32(panel + 24u, sel);
+    }
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+
+    if (const uint32_t title = GetScreen28Title(mode)) {
+      ctx.r3.u64 = title;
+      sub_828B02F0(ctx, base);
+    }
+    if (count > 0u) {
+      const uint32_t sel_item = Load32(items_begin + sel * 4u);
+      if (sel_item) {
+        ctx.r3.u64 = sel_item + 180u;
+        sub_828B0368(ctx, base);
+      }
+    }
+  } else {
+    Store32(panel + 24u, sel);
+    Store32(panel + 32u, 0u);
+    Store32(panel + 36u, sel);
+    Store8(panel + 19u, 1u);
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.r5.u64 = saved_r5;
+  ctx.r6.u64 = saved_r6;
+  ctx.lr = saved_lr;
+}
+
+void SyncCustomItemsInPanel(uint32_t panel) {
+  if (!panel) return;
+  const uint32_t items_begin = Load32(panel + 44u);
+  const uint32_t items_end = Load32(panel + 48u);
+  if (!items_begin || items_end <= items_begin) return;
+  const uint32_t count = (items_end - items_begin) >> 2;
+  auto& dev = crackdown2::renderer::NativeD3DDevice::Instance();
+  auto& kbm = crackdown2::KbmInput::Instance();
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t item = Load32(items_begin + i * 4u);
+    if (!item) continue;
+    const uint32_t tag = Load32(item + 40u);
+    if (tag == kDisplayModeMagic) {
+      Store32(item + 12u, dev.GetDisplayModePreset());
+    } else if (tag == kMonitorMagic) {
+      const uint32_t mon_count = dev.GetMonitorCount();
+      Store32(item + 12u, std::min(dev.GetMonitorPreset(), mon_count - 1u));
+    } else if (tag == kResActionMagic) {
+      Store32(item + 12u, dev.GetResolutionPreset());
+    } else if (tag == kRefreshRateMagic) {
+      Store32(item + 12u, dev.GetRefreshRatePreset());
+    } else if (tag == kVsyncMagic) {
+      Store32(item + 12u, dev.GetVsyncPreset());
+    } else if (tag == kAspectRatioMagic) {
+      Store32(item + 12u, dev.GetAspectRatioPreset());
+    } else if (tag == kFovMagic) {
+      Store32(item + 12u, dev.GetFovPreset());
+    } else if (tag == kAntiAliasingMagic) {
+      Store32(item + 12u, dev.GetAntiAliasingPreset());
+    } else if (tag == kSharpnessMagic) {
+      Store32(item + 12u, dev.GetSharpnessPreset());
+    } else if (tag == kRenderDistMagic) {
+      Store32(item + 12u, dev.GetRenderDistancePreset());
+    } else if (tag == kShadowResMagic) {
+      Store32(item + 12u, dev.GetShadowResPreset());
+    } else if (tag == kShadowDistMagic) {
+      Store32(item + 12u, dev.GetShadowDistPreset());
+    } else if (tag == kAnisoMagic) {
+      Store32(item + 12u, dev.GetAnisoPreset());
+    } else if (tag == kAoMagic) {
+      Store32(item + 12u, dev.GetAoPreset());
+    } else if (tag == kKbmEnabledMagic) {
+      Store32(item + 12u, kbm.IsEnabled() ? 1u : 0u);
+    } else if (tag == kKbmMouseSensMagic) {
+      Store32(item + 12u, kbm.GetMouseSensitivityIdx());
+    } else if (tag == kKbmAimSensMagic) {
+      Store32(item + 12u, kbm.GetAimSensitivityIdx());
+    } else if (tag == kKbmVehSensMagic) {
+      Store32(item + 12u, kbm.GetVehicleSensitivityIdx());
+    } else if (tag == kKbmInvertYMagic) {
+      Store32(item + 12u, kbm.IsInvertMouseY() ? 1u : 0u);
+    } else if (tag == kKbmInvertXMagic) {
+      Store32(item + 12u, kbm.IsInvertMouseX() ? 1u : 0u);
+    } else if (tag == kKbmAimModeMagic) {
+      Store32(item + 12u, kbm.IsAimToggle() ? 1u : 0u);
+    } else if (tag == kKbmCrouchModeMagic) {
+      Store32(item + 12u, kbm.IsCrouchToggle() ? 1u : 0u);
+    } else if (tag == kKbmSmoothMagic) {
+      Store32(item + 12u, kbm.GetMouseSmoothingPreset());
+    } else if (tag == kAimAccelMagic) {
+      Store32(item + 12u, kbm.IsAimAcceleration() ? 1u : 0u);
+    } else if (tag == kKbmRawMouseMagic) {
+      Store32(item + 12u, kbm.IsRawMouseInput() ? 1u : 0u);
+    } else if (tag == kCtrlLookSensMagic) {
+      Store32(item + 12u, kbm.GetCtrlLookSensitivityIdx());
+    } else if (tag == kCtrlAimSensMagic) {
+      Store32(item + 12u, kbm.GetCtrlAimSensitivityIdx());
+    } else if (tag == kCtrlVehSensMagic) {
+      Store32(item + 12u, kbm.GetCtrlVehicleSensitivityIdx());
+    } else if (tag == kCtrlInvertYMagic) {
+      Store32(item + 12u, kbm.IsCtrlInvertY() ? 1u : 0u);
+    }
+  }
+}
+
+void ApplyMultiOptionTag(uint32_t tag, uint32_t new_idx) {
+  auto& dev = crackdown2::renderer::NativeD3DDevice::Instance();
+  auto& kbm = crackdown2::KbmInput::Instance();
+  if (tag == kDisplayModeMagic &&
+      new_idx < crackdown2::renderer::NativeD3DDevice::kDisplayModePresetCount &&
+      new_idx != dev.GetDisplayModePreset()) {
+    dev.SetDisplayModePreset(new_idx);
+  } else if (tag == kMonitorMagic && new_idx < dev.GetMonitorCount() &&
+             new_idx != dev.GetMonitorPreset()) {
+    dev.SetMonitorPreset(new_idx);
+    RefreshDisplayAutoLabels();
+  } else if (tag == kResActionMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kResolutionPresetCount &&
+             new_idx != dev.GetResolutionPreset()) {
+    dev.SetResolutionPreset(new_idx);
+  } else if (tag == kRefreshRateMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kRefreshRatePresetCount &&
+             new_idx != dev.GetRefreshRatePreset()) {
+    dev.SetRefreshRatePreset(new_idx);
+  } else if (tag == kVsyncMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kVsyncPresetCount &&
+             new_idx != dev.GetVsyncPreset()) {
+    dev.SetVsyncPreset(new_idx);
+  } else if (tag == kAspectRatioMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kAspectRatioPresetCount &&
+             new_idx != dev.GetAspectRatioPreset()) {
+    dev.SetAspectRatioPreset(new_idx);
+  } else if (tag == kFovMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kFovPresetCount &&
+             new_idx != dev.GetFovPreset()) {
+    dev.SetFovPreset(new_idx);
+  } else if (tag == kAntiAliasingMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kAntiAliasingPresetCount &&
+             new_idx != dev.GetAntiAliasingPreset()) {
+    dev.SetAntiAliasingPreset(new_idx);
+  } else if (tag == kSharpnessMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kSharpnessPresetCount &&
+             new_idx != dev.GetSharpnessPreset()) {
+    dev.SetSharpnessPreset(new_idx);
+  } else if (tag == kRenderDistMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kRenderDistancePresetCount &&
+             new_idx != dev.GetRenderDistancePreset()) {
+    dev.SetRenderDistancePreset(new_idx);
+  } else if (tag == kShadowResMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kShadowResPresetCount &&
+             new_idx != dev.GetShadowResPreset()) {
+    dev.SetShadowResPreset(new_idx);
+  } else if (tag == kShadowDistMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kShadowDistPresetCount &&
+             new_idx != dev.GetShadowDistPreset()) {
+    dev.SetShadowDistPreset(new_idx);
+  } else if (tag == kAnisoMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kAnisoPresetCount &&
+             new_idx != dev.GetAnisoPreset()) {
+    dev.SetAnisoPreset(new_idx);
+  } else if (tag == kAoMagic &&
+             new_idx < crackdown2::renderer::NativeD3DDevice::kAoPresetCount &&
+             new_idx != dev.GetAoPreset()) {
+    dev.SetAoPreset(new_idx);
+  } else if (tag == kKbmEnabledMagic && new_idx < 2u) {
+    kbm.SetEnabled(new_idx != 0u);
+  } else if (tag == kKbmMouseSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
+    kbm.SetMouseSensitivityIdx(new_idx);
+  } else if (tag == kKbmAimSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
+    kbm.SetAimSensitivityIdx(new_idx);
+  } else if (tag == kKbmVehSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
+    kbm.SetVehicleSensitivityIdx(new_idx);
+  } else if (tag == kKbmInvertYMagic && new_idx < 2u) {
+    kbm.SetInvertMouseY(new_idx != 0u);
+  } else if (tag == kKbmInvertXMagic && new_idx < 2u) {
+    kbm.SetInvertMouseX(new_idx != 0u);
+  } else if (tag == kKbmAimModeMagic && new_idx < 2u) {
+    kbm.SetAimToggle(new_idx != 0u);
+  } else if (tag == kKbmCrouchModeMagic && new_idx < 2u) {
+    kbm.SetCrouchToggle(new_idx != 0u);
+  } else if (tag == kKbmSmoothMagic && new_idx < crackdown2::KbmInput::kSmoothingPresetCount) {
+    kbm.SetMouseSmoothingPreset(new_idx);
+  } else if (tag == kAimAccelMagic && new_idx < 2u) {
+    kbm.SetAimAcceleration(new_idx != 0u);
+  } else if (tag == kKbmRawMouseMagic && new_idx < 2u) {
+    kbm.SetRawMouseInput(new_idx != 0u);
+  } else if (tag == kCtrlLookSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
+    kbm.SetCtrlLookSensitivityIdx(new_idx);
+  } else if (tag == kCtrlAimSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
+    kbm.SetCtrlAimSensitivityIdx(new_idx);
+  } else if (tag == kCtrlVehSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
+    kbm.SetCtrlVehicleSensitivityIdx(new_idx);
+  } else if (tag == kCtrlInvertYMagic && new_idx < 2u) {
+    kbm.SetCtrlInvertY(new_idx != 0u);
+  }
+}
+
+uint32_t GetMultiOptionPresetCount(uint32_t tag) {
+  if (tag == kDisplayModeMagic) return crackdown2::renderer::NativeD3DDevice::kDisplayModePresetCount;
+  if (tag == kMonitorMagic) return crackdown2::renderer::NativeD3DDevice::Instance().GetMonitorCount();
+  if (tag == kResActionMagic) return crackdown2::renderer::NativeD3DDevice::kResolutionPresetCount;
+  if (tag == kRefreshRateMagic) return crackdown2::renderer::NativeD3DDevice::kRefreshRatePresetCount;
+  if (tag == kVsyncMagic) return crackdown2::renderer::NativeD3DDevice::kVsyncPresetCount;
+  if (tag == kAspectRatioMagic) return crackdown2::renderer::NativeD3DDevice::kAspectRatioPresetCount;
+  if (tag == kFovMagic) return crackdown2::renderer::NativeD3DDevice::kFovPresetCount;
+  if (tag == kAntiAliasingMagic) return crackdown2::renderer::NativeD3DDevice::kAntiAliasingPresetCount;
+  if (tag == kSharpnessMagic) return crackdown2::renderer::NativeD3DDevice::kSharpnessPresetCount;
+  if (tag == kRenderDistMagic) return crackdown2::renderer::NativeD3DDevice::kRenderDistancePresetCount;
+  if (tag == kShadowResMagic) return crackdown2::renderer::NativeD3DDevice::kShadowResPresetCount;
+  if (tag == kShadowDistMagic) return crackdown2::renderer::NativeD3DDevice::kShadowDistPresetCount;
+  if (tag == kAnisoMagic) return crackdown2::renderer::NativeD3DDevice::kAnisoPresetCount;
+  if (tag == kAoMagic) return crackdown2::renderer::NativeD3DDevice::kAoPresetCount;
+  if (tag == kKbmEnabledMagic || tag == kKbmInvertYMagic || tag == kKbmInvertXMagic ||
+      tag == kKbmAimModeMagic || tag == kKbmCrouchModeMagic || tag == kAimAccelMagic ||
+      tag == kKbmRawMouseMagic || tag == kCtrlInvertYMagic) {
+    return 2u;
+  }
+  if (tag == kKbmMouseSensMagic || tag == kKbmAimSensMagic || tag == kKbmVehSensMagic ||
+      tag == kCtrlLookSensMagic || tag == kCtrlAimSensMagic || tag == kCtrlVehSensMagic) {
+    return crackdown2::KbmInput::kSensitivitySteps;
+  }
+  if (tag == kKbmSmoothMagic) return crackdown2::KbmInput::kSmoothingPresetCount;
+  return 0u;
+}
+
+}  // namespace
+
+// sub_8264E728: Localized UTF-16BE string lookup by 32-bit hash (loc_mgr, hash).
+// Keep original DISPLAY and DISPLAY OPTIONS strings unmodified.
+REX_HOOK_RAW(sub_8264E728) {
+  __imp__sub_8264E728(ctx, base);
+}
+
+// sub_828B66D8: Screen 23 (OPTIONS AND SETTINGS) OnEnter.
+// Records DISPLAY and CONTROLS, inserts a separate GRAPHICS entry directly below DISPLAY
+// (reusing Screen 28 in kGraphics mode), and redirects CONTROLS from Screen 29 -> Screen 28.
+REX_HOOK_RAW(sub_828B66D8) {
+  const uint32_t screen = ctx.r3.u32;
+  __imp__sub_828B66D8(ctx, base);
+
+  if (!screen) return;
+  g_options_screen_id = Load32(screen + 12u);
+  const uint32_t panels_begin = Load32(screen + 48u);
+  const uint32_t panels_end = Load32(screen + 52u);
+  const uint32_t active_panel_idx = Load32(screen + 32u);
+  if (!panels_begin || panels_end <= panels_begin ||
+      active_panel_idx >= ((panels_end - panels_begin) >> 2)) {
+    return;
+  }
+  const uint32_t panel = Load32(panels_begin + active_panel_idx * 4u);
+  if (!panel) return;
+
+  const uint32_t items_begin = Load32(panel + 44u);
+  const uint32_t items_end = Load32(panel + 48u);
+  if (!items_begin || items_end <= items_begin) return;
+  const uint32_t count = (items_end - items_begin) >> 2;
+
+  g_opt_display_item = 0;
+  g_opt_graphics_item = 0;
+  g_opt_controls_item = 0;
+  int32_t display_idx = -1;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t item = Load32(items_begin + i * 4u);
+    if (!item) continue;
+    const uint32_t action_type = Load32(item + 36u);
+    const uint32_t target_screen = Load32(item + 40u);
+    if (action_type == 2u && target_screen == 28u) {
+      g_opt_display_item = item;
+      display_idx = static_cast<int32_t>(i);
+    } else if (action_type == 2u && target_screen == 29u) {
+      g_opt_controls_item = item;
+      Store32(item + 40u, 28u);  // Push Screen 28 in kControlsRoot mode.
+    }
+  }
+
+  const auto& s = GetGuestUiStrings();
+  if (s.ready && s.graphics_label && display_idx >= 0) {
+    const uint64_t saved_r3 = ctx.r3.u64;
+    const uint64_t saved_r4 = ctx.r4.u64;
+    const uint64_t saved_r5 = ctx.r5.u64;
+    const uint64_t saved_r6 = ctx.r6.u64;
+    const uint64_t saved_lr = ctx.lr;
+
+    g_opt_graphics_item =
+        CreateActionItem(ctx, base, panel, s.graphics_label, s.graphics_desc, 2u, 28u);
+    if (g_opt_graphics_item) {
+      // Move the newly appended GRAPHICS item immediately below DISPLAY.
+      const uint32_t new_begin = Load32(panel + 44u);
+      const uint32_t new_end = Load32(panel + 48u);
+      const uint32_t new_count = (new_begin && new_end > new_begin) ? ((new_end - new_begin) >> 2) : 0u;
+      const uint32_t insert_at = static_cast<uint32_t>(display_idx + 1);
+      if (new_count > insert_at + 1u) {
+        const uint32_t tail = new_count - 1u;
+        const uint32_t gfx_ptr = Load32(new_begin + tail * 4u);
+        for (uint32_t i = tail; i > insert_at; --i) {
+          Store32(new_begin + i * 4u, Load32(new_begin + (i - 1u) * 4u));
+        }
+        Store32(new_begin + insert_at * 4u, gfx_ptr);
+      }
+    }
+
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+
+    ctx.r3.u64 = saved_r3;
+    ctx.r4.u64 = saved_r4;
+    ctx.r5.u64 = saved_r5;
+    ctx.r6.u64 = saved_r6;
+    ctx.lr = saved_lr;
+  }
+}
+
+// sub_828B5128: Screen 28 OnLoad (creates panel 0 and default items).
+// Immediately populate panel 0 for the active Screen28Mode (without calling Scaleform yet).
+REX_HOOK_RAW(sub_828B5128) {
+  const uint32_t screen = ctx.r3.u32;
+  __imp__sub_828B5128(ctx, base);
+  RebuildScreen28Panel(ctx, base, screen, g_screen28_mode,
+                       GetSavedSelectionForMode(g_screen28_mode), /*refresh_scaleform=*/false);
+}
+
+// sub_828B52D0: Screen 28 OnEnter (sets title banner & button footer prompts).
+// Override the top banner title to match the active Screen28Mode and push the rebuilt panel
+// items to Scaleform immediately so the slide-in animation shows the right menu with no flicker.
+REX_HOOK_RAW(sub_828B52D0) {
+  const uint32_t screen = ctx.r3.u32;
+  __imp__sub_828B52D0(ctx, base);
+  if (!screen) return;
+
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  if (const uint32_t title = GetScreen28Title(g_screen28_mode)) {
+    ctx.r3.u64 = title;
+    sub_828B02F0(ctx, base);
+  }
+  const uint32_t panels_begin = Load32(screen + 48u);
+  const uint32_t panels_end = Load32(screen + 52u);
+  const uint32_t panel = (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+  if (panel) {
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.lr = saved_lr;
+}
+
+// sub_828B4C78: Screen 29 (Controller Layout) per-frame update.
+// Keeps KB&M in menu mode (cursor unlocked) while viewing Controller Layout.
+REX_HOOK_RAW(sub_828B4C78) {
+  crackdown2::KbmInput::Instance().NotifyMenuActive();
+  __imp__sub_828B4C78(ctx, base);
+}
+
+// sub_823C63B0: CMenuScreen::Update(screen).
+// Handles Screen 28 dynamic page rebuilds on Enter (state == 3), live key capture polling,
+// and in-screen Back navigation (KEY BINDINGS -> KB&M SETTINGS -> CONTROLS -> OPTIONS).
+REX_HOOK_RAW(sub_823C63B0) {
+  const uint32_t screen = ctx.r3.u32;
+  if (!screen) {
+    __imp__sub_823C63B0(ctx, base);
+    return;
+  }
+
+  const uint32_t screen_id = Load32(screen + 12u);
+  const uint32_t prev_state = Load32(screen + 4u);
+
+  if (prev_state == 6u && (screen_id == g_options_screen_id || screen_id == 23u ||
+                           screen_id == 24u || screen_id == 27u ||
+                           screen_id == 28u || screen_id == 29u || screen_id == 30u)) {
+    crackdown2::KbmInput::Instance().NotifyMenuActive();
+  }
+
+  // On Screen 28 Enter transition (state == 3), rebuild panel 0 BEFORE native state 3 reads
+  // the selected item's description and kicks off Scaleform entrance.
+  if (screen_id == 28u && prev_state == 3u) {
+    RebuildScreen28Panel(ctx, base, screen, g_screen28_mode,
+                         GetSavedSelectionForMode(g_screen28_mode), /*refresh_scaleform=*/false);
+  }
+
+  // Poll live key capture on Screen 28 (KEY BINDINGS).
+  bool capture_was_active = false;
+  if (screen_id == 28u && prev_state == 6u) {
+    auto& kbm = crackdown2::KbmInput::Instance();
+    if (kbm.IsCapturingKey()) {
+      capture_was_active = true;
+      bool assigned = false;
+      if (kbm.PollKeyCapture(assigned)) {
+        RefreshKbmBindingLabels();
+        const uint32_t panels_begin = Load32(screen + 48u);
+        const uint32_t panels_end = Load32(screen + 52u);
+        const uint32_t panel =
+            (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+        if (panel) {
+          const uint64_t saved_r3 = ctx.r3.u64;
+          const uint64_t saved_r4 = ctx.r4.u64;
+          const uint64_t saved_lr = ctx.lr;
+          ctx.r3.u64 = screen;
+          ctx.r4.u64 = panel;
+          sub_828F18B8(ctx, base);
+
+          const uint32_t items_begin = Load32(panel + 44u);
+          const uint32_t items_end = Load32(panel + 48u);
+          const uint32_t sel_idx = Load32(panel + 24u);
+          if (items_begin && items_end > items_begin &&
+              sel_idx < ((items_end - items_begin) >> 2)) {
+            const uint32_t sel_item = Load32(items_begin + sel_idx * 4u);
+            if (sel_item) {
+              ctx.r3.u64 = sel_item + 180u;
+              sub_828B0368(ctx, base);
+            }
+          }
+          ctx.r3.u64 = saved_r3;
+          ctx.r4.u64 = saved_r4;
+          ctx.lr = saved_lr;
+        }
+      }
+    }
+  }
+
+  uint32_t mouse_inject_btns = 0u;
+  if (prev_state == 6u && !capture_was_active && !crackdown2::KbmInput::Instance().IsCapturingKey()) {
+    crackdown2::MouseMenu::Instance().OnCMenuScreenPreUpdate(ctx, base, screen, mouse_inject_btns);
+  }
+  {
+    crackdown2::MouseMenu::ScopedButtonEdge mouse_edge(base, mouse_inject_btns);
+    __imp__sub_823C63B0(ctx, base);
+  }
+
+  if (screen_id != 28u || prev_state != 6u) return;
+
+  const uint32_t new_state = Load32(screen + 4u);
+  const uint32_t next_screen = Load32(screen + 36u);
+
+  // If capture was active this frame (e.g. Esc or gamepad B cancelled capture), keep Screen 28 open.
+  if (capture_was_active && new_state == 7u && next_screen == 0xFFFFFFFFu) {
+    crackdown2::KbmInput::Instance().CancelKeyCapture();
+    RefreshKbmBindingLabels();
+    Store32(screen + 4u, 6u);
+    Store32(screen + 36u, 0u);
+    Store32(screen + 40u, 0u);
+    const uint32_t panels_begin = Load32(screen + 48u);
+    const uint32_t panels_end = Load32(screen + 52u);
+    const uint32_t panel = (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+    if (panel) {
+      const uint64_t saved_r3 = ctx.r3.u64;
+      const uint64_t saved_r4 = ctx.r4.u64;
+      const uint64_t saved_lr = ctx.lr;
+      ctx.r3.u64 = screen;
+      ctx.r4.u64 = panel;
+      sub_828F18B8(ctx, base);
+      ctx.r3.u64 = saved_r3;
+      ctx.r4.u64 = saved_r4;
+      ctx.lr = saved_lr;
+    }
+    return;
+  }
+
+  // Intercept Back (B) on nested KB&M pages so Back steps up within Screen 28 cleanly.
+  if (new_state == 7u && next_screen == 0xFFFFFFFFu) {
+    if (g_screen28_mode == Screen28Mode::kKbmBindings) {
+      Store32(screen + 4u, 6u);
+      Store32(screen + 36u, 0u);
+      Store32(screen + 40u, 0u);
+      g_screen28_mode = Screen28Mode::kKbmSettings;
+      RebuildScreen28Panel(ctx, base, screen, g_screen28_mode, g_kbm_settings_sel,
+                           /*refresh_scaleform=*/true);
+    } else if (g_screen28_mode == Screen28Mode::kKbmSettings ||
+               g_screen28_mode == Screen28Mode::kControllerSettings) {
+      Store32(screen + 4u, 6u);
+      Store32(screen + 36u, 0u);
+      Store32(screen + 40u, 0u);
+      g_screen28_mode = Screen28Mode::kControlsRoot;
+      RebuildScreen28Panel(ctx, base, screen, g_screen28_mode, g_controls_root_sel,
+                           /*refresh_scaleform=*/true);
+    }
+  }
+}
+
+// sub_828F18B8(screen, panel): Scaleform panel refresh that pushes every item's text label
+// and Left/Right arrow visibility via sub_823BD5A8 using *(u32*)(item + 12).
+// Syncing our custom items here guarantees DISPLAY/GRAPHICS and KB&M SETTINGS always show
+// their live remembered values on open, re-entry, and every redraw.
+REX_HOOK_RAW(sub_828F18B8) {
+  SyncCustomItemsInPanel(ctx.r4.u32);
+  __imp__sub_828F18B8(ctx, base);
+}
+
+// sub_828F16E0(screen, panel, item, new_option_idx): Scaleform option-index switcher (Left/Right).
+REX_HOOK_RAW(sub_828F16E0) {
+  const uint32_t screen = ctx.r3.u32;
+  const uint32_t panel = ctx.r4.u32;
+  const uint32_t item = ctx.r5.u32;
+  const uint32_t new_idx = ctx.r6.u32;
+  const uint32_t tag = item ? Load32(item + 40u) : 0u;
+  if (item) {
+    ApplyMultiOptionTag(tag, new_idx);
+  }
+  __imp__sub_828F16E0(ctx, base);
+  if (tag == kMonitorMagic && screen && panel) {
+    const uint64_t saved_r3 = ctx.r3.u64;
+    const uint64_t saved_r4 = ctx.r4.u64;
+    const uint64_t saved_lr = ctx.lr;
+    UpdateLiveAutoOptionLabelsInPanel(ctx, base, panel, item);
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+    ctx.r3.u64 = saved_r3;
+    ctx.r4.u64 = saved_r4;
+    ctx.lr = saved_lr;
+  }
+}
+
+// sub_828F0CE8(screen, panel_idx, controller_idx): Menu input handler.
+// Tracks menu activity for KB&M, routes Screen 23's DISPLAY/GRAPHICS vs CONTROLS choice,
+// cycles custom presets on A, and triggers KB&M sub-pages / live key capture.
+REX_HOOK_RAW(sub_828F0CE8) {
+  const uint32_t screen = ctx.r3.u32;
+  const uint32_t panel_idx = ctx.r4.u32;
+  const int32_t ctrl_idx = ctx.r5.s32;
+
+  // Suppress menu navigation / A activation while waiting for a key/mouse press to bind.
+  if (crackdown2::KbmInput::Instance().IsCapturingKey()) {
+    crackdown2::KbmInput::Instance().NotifyMenuActive();
+    return;
+  }
+
+  __imp__sub_828F0CE8(ctx, base);
+
+  if (!screen) return;
+  const uint32_t screen_id = Load32(screen + 12u);
+  const uint32_t panels_begin = Load32(screen + 48u);
+  const uint32_t panels_end = Load32(screen + 52u);
+  if (!panels_begin || panels_end <= panels_begin ||
+      panel_idx >= ((panels_end - panels_begin) >> 2)) {
+    return;
+  }
+  const uint32_t panel = Load32(panels_begin + panel_idx * 4u);
+  if (!panel) return;
+
+  const uint32_t items_begin = Load32(panel + 44u);
+  const uint32_t items_end = Load32(panel + 48u);
+  const int32_t sel_idx = static_cast<int32_t>(Load32(panel + 24u));
+  if (!items_begin || items_end <= items_begin || sel_idx < 0) return;
+  const int32_t count = static_cast<int32_t>((items_end - items_begin) >> 2);
+  if (sel_idx >= count) return;
+
+  // Only treat an actually active, enabled, populated menu panel as a menu screen.
+  if (Load8(panel + 18u) != 0u) {
+    crackdown2::KbmInput::Instance().NotifyMenuActive();
+  }
+
+  const uint32_t item = Load32(items_begin + static_cast<uint32_t>(sel_idx) * 4u);
+  if (!item) return;
+
+  // Screen 23 (OPTIONS AND SETTINGS): determine whether user picked DISPLAY, GRAPHICS, or CONTROLS.
+  if (screen_id == g_options_screen_id) {
+    if (Load32(screen + 4u) == 7u && Load32(screen + 36u) == 28u) {
+      if (item == g_opt_controls_item) {
+        g_screen28_mode = Screen28Mode::kControlsRoot;
+        g_controls_root_sel = 0u;
+        g_ctrl_settings_sel = 0u;
+        g_kbm_settings_sel = 0u;
+        g_kbm_bindings_sel = 0u;
+      } else if (item == g_opt_graphics_item) {
+        g_screen28_mode = Screen28Mode::kGraphics;
+        g_graphics_sel = 0u;
+      } else {
+        g_screen28_mode = Screen28Mode::kDisplay;
+        g_display_sel = 0u;
+      }
+    }
+    return;
+  }
+
+  if (screen_id == 28u) {
+    SaveSelectionForMode(g_screen28_mode, static_cast<uint32_t>(sel_idx));
+  }
+
+  // Match sub_828F0CE8's A-button edge check: bit 12 of *(u32*)(0x837C2648 + (slot << 6)).
+  int32_t slot = (ctrl_idx == -1) ? static_cast<int32_t>(Load32(0x83092604u)) : ctrl_idx;
+  if (slot < 0 || slot > 3) slot = 0;
+  const uint32_t buttons = Load32(0x837C2648u + (static_cast<uint32_t>(slot) << 6));
+  if (((buttons >> 12) & 1u) == 0u) return;
+
+  const uint32_t tag = Load32(item + 40u);
+
+  if (screen_id == 28u && tag == kCtrlOpenSettingsMagic) {
+    g_controls_root_sel = static_cast<uint32_t>(sel_idx);
+    g_screen28_mode = Screen28Mode::kControllerSettings;
+    g_ctrl_settings_sel = 0u;
+    RebuildScreen28Panel(ctx, base, screen, g_screen28_mode, 0u, /*refresh_scaleform=*/true);
+    return;
+  }
+  if (screen_id == 28u && tag == kKbmOpenSettingsMagic) {
+    g_controls_root_sel = static_cast<uint32_t>(sel_idx);
+    g_screen28_mode = Screen28Mode::kKbmSettings;
+    g_kbm_settings_sel = 0u;
+    RebuildScreen28Panel(ctx, base, screen, g_screen28_mode, 0u, /*refresh_scaleform=*/true);
+    return;
+  }
+  if (screen_id == 28u && tag == kKbmOpenBindingsMagic) {
+    g_kbm_settings_sel = static_cast<uint32_t>(sel_idx);
+    g_screen28_mode = Screen28Mode::kKbmBindings;
+    g_kbm_bindings_sel = 0u;
+    RebuildScreen28Panel(ctx, base, screen, g_screen28_mode, 0u, /*refresh_scaleform=*/true);
+    return;
+  }
+  if (screen_id == 28u && tag == kKbmResetBindsMagic) {
+    crackdown2::KbmInput::Instance().ResetBindingsToDefaults();
+    RefreshKbmBindingLabels();
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+    ctx.lr = saved_lr;
+    return;
+  }
+  if (screen_id == 28u && tag >= kKbmBindMagicBase &&
+      tag < kKbmBindMagicBase + crackdown2::KbmInput::kActionCount) {
+    const uint32_t action_idx = tag - kKbmBindMagicBase;
+    crackdown2::KbmInput::Instance().StartKeyCapture(
+        static_cast<crackdown2::KbmAction>(action_idx));
+    RefreshKbmBindingLabels();
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+    const auto& s = GetGuestUiStrings();
+    if (s.kbm_capture_desc) {
+      ctx.r3.u64 = s.kbm_capture_desc;
+      sub_828B0368(ctx, base);
+    }
+    ctx.lr = saved_lr;
+    return;
+  }
+
+  const uint32_t preset_count = GetMultiOptionPresetCount(tag);
+  if (preset_count == 0u) return;
+
+  const uint32_t cur = Load32(item + 12u);
+  const uint32_t next = (cur + 1u) % preset_count;
+  const uint64_t saved_lr = ctx.lr;
+  ctx.r3.u64 = screen;
+  ctx.r4.u64 = panel;
+  ctx.r5.u64 = item;
+  ctx.r6.u64 = next;
+  sub_828F16E0(ctx, base);
+  ctx.lr = saved_lr;
+}
+
+// sub_8266C5C8: Per-frame world cLODClump batch LOD & draw-distance evaluator.
+// Divides g_LodDistanceScale (0x8309CF18) by the live Render Distance multiplier so all
+// world buildings, props, vehicles, and characters switch LODs & fade out at 1x..8x distance.
+REX_HOOK_RAW(sub_8266C5C8) {
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult > 1.0f) {
+    const float orig = LoadFloat(kGuestLodScaleAddr);
+    static std::atomic<float> s_logged_mult{1.0f};
+    if (s_logged_mult.load(std::memory_order_relaxed) != mult) {
+      s_logged_mult.store(mult, std::memory_order_relaxed);
+      REXLOG_INFO("RenderDistance: sub_8266C5C8 active mult={:.1f}x (lodScale {:.3f} -> {:.4f})",
+                  mult, orig, orig / mult);
+    }
+    StoreFloat(kGuestLodScaleAddr, orig / mult);
+    __imp__sub_8266C5C8(ctx, base);
+    StoreFloat(kGuestLodScaleAddr, orig);
+    return;
+  }
+  __imp__sub_8266C5C8(ctx, base);
+}
+
+// sub_823D75A8: Secondary world distance-fade evaluator reading g_LodDistanceScale (0x8309CF18).
+REX_HOOK_RAW(sub_823D75A8) {
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult > 1.0f) {
+    const float orig = LoadFloat(kGuestLodScaleAddr);
+    StoreFloat(kGuestLodScaleAddr, orig / mult);
+    __imp__sub_823D75A8(ctx, base);
+    StoreFloat(kGuestLodScaleAddr, orig);
+    return;
+  }
+  __imp__sub_823D75A8(ctx, base);
+}
+
+// sub_82710D28: Orb / collectable per-entity visibility radius check (*(float*)(this + 328)).
+REX_HOOK_RAW(sub_82710D28) {
+  const uint32_t self = ctx.r3.u32;
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (self && mult > 1.0f) {
+    const float orig_r = LoadFloat(self + 328u);
+    if (orig_r > 0.0f) {
+      StoreFloat(self + 328u, orig_r * mult);
+      __imp__sub_82710D28(ctx, base);
+      StoreFloat(self + 328u, orig_r);
+      return;
+    }
+  }
+  __imp__sub_82710D28(ctx, base);
+}
+
+// sub_828094D8(zone, ..., float dist, bool is_render_dist):
+// Updates each cZone's stream distance (zone + 612) and render/activation distance (zone + 616).
+// Dividing dist by mult preserves relative zone priority while keeping distant zones (and their
+// orbs, enemies, and props) streamed in & active up to 2x..8x further away.
+REX_HOOK_RAW(sub_828094D8) {
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult > 1.0f && ctx.f1.f64 > 0.0) {
+    static std::atomic<float> s_logged_zone_mult{1.0f};
+    if (s_logged_zone_mult.load(std::memory_order_relaxed) != mult) {
+      s_logged_zone_mult.store(mult, std::memory_order_relaxed);
+      REXLOG_INFO("RenderDistance: cZone streaming hook sub_828094D8 active mult={:.1f}x", mult);
+    }
+    ctx.f1.f64 /= static_cast<double>(mult);
+  }
+  __imp__sub_828094D8(ctx, base);
+}
+
+// sub_8228CA50(zone_mgr, zone, ...):
+// Also scales zone->player_dist at zone + 108 consistently with sub_828094D8.
+REX_HOOK_RAW(sub_8228CA50) {
+  const uint32_t zone = ctx.r4.u32;
+  __imp__sub_8228CA50(ctx, base);
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (zone && mult > 1.0f) {
+    const float d = LoadFloat(zone + 108u);
+    if (d > 0.0f) StoreFloat(zone + 108u, d / mult);
+  }
+}
+
+// sub_823925F8(pickup_mgr):
+// cPickupManager::Update scans only the 3x3 cells around the player in the 50x50 world pickup
+// grid (~50m per cell) and passes each cell to sub_823447B8 (which keeps audio hum gated to
+// 0x82139930 while culling visuals purely by camera frustum). Expand the scanned cell radius
+// linearly with the live Render Distance multiplier so Agility, Hidden, and Online Orbs (and
+// Audio Logs) stay visible at 2x..8x distance without pulling their close-range hum out.
+REX_HOOK_RAW(sub_823925F8) {
+  const uint32_t mgr = ctx.r3.u32;
+  const uint64_t saved_lr = ctx.lr;
+  const uint32_t saved_r1 = ctx.r1.u32;
+  __imp__sub_823925F8(ctx, base);
+
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult <= 1.0f || !mgr) {
+    ctx.lr = saved_lr;
+    return;
+  }
+
+  const uint32_t player = Load32(0x83800F88u);
+  const uint32_t cam = player ? Load32(player + 3864u) : 0u;
+  if (!cam) {
+    ctx.lr = saved_lr;
+    return;
+  }
+
+  // Compute the player's 50x50 grid cell using the game's own sub_8239F9B8 (leaf function using
+  // red-zone [r1 - 32 .. r1 - 1]). Stage inputs/outputs above the lowered r1, then restore r1
+  // before invoking sub_823447B8 for each extra non-empty cell.
+  ctx.r1.u32 = saved_r1 - 64u;
+  const uint32_t pos_addr = ctx.r1.u32 + 16u;
+  const uint32_t gx_addr = ctx.r1.u32 + 32u;
+  const uint32_t gz_addr = ctx.r1.u32 + 36u;
+  const uint8_t* src_pos = GuestAt(cam + 192u);
+  uint8_t* dst_pos = GuestAt(pos_addr);
+  if (!src_pos || !dst_pos) {
+    ctx.r1.u32 = saved_r1;
+    ctx.lr = saved_lr;
+    return;
+  }
+
+  std::memcpy(dst_pos, src_pos, 16);
+  ctx.r3.u64 = pos_addr;
+  ctx.r4.u64 = gx_addr;
+  ctx.r5.u64 = gz_addr;
+  sub_8239F9B8(ctx, base);
+
+  const int32_t gx = static_cast<int32_t>(Load32(gx_addr));
+  const int32_t gz = static_cast<int32_t>(Load32(gz_addr));
+  ctx.r1.u32 = saved_r1;
+
+  const int32_t radius = std::clamp(static_cast<int32_t>(std::lround(mult)), 1, 12);
+  const int32_t r2_limit = radius * radius + 1;
+  uint32_t extra_cells_scanned = 0;
+
+  for (int32_t dx = -radius; dx <= radius; ++dx) {
+    for (int32_t dz = -radius; dz <= radius; ++dz) {
+      if (std::abs(dx) <= 1 && std::abs(dz) <= 1) continue;
+      if (dx * dx + dz * dz > r2_limit) continue;
+      const int32_t cx = gx + dx;
+      const int32_t cz = gz + dz;
+      if (cx < 0 || cx > 49 || cz < 0 || cz > 49) continue;
+
+      // Fast skip empty cells: sub_823447B8 reads *(u32*)(mgr + (cx*50 + cz + 1036)*4).
+      const uint32_t head = Load32(mgr + static_cast<uint32_t>(cx * 50 + cz + 1036) * 4u);
+      if (!head) continue;
+
+      ctx.r3.u64 = mgr;
+      ctx.r4.s64 = cx;
+      ctx.r5.s64 = cz;
+      sub_823447B8(ctx, base);
+      ++extra_cells_scanned;
+    }
+  }
+
+  static std::atomic<float> s_logged_orb_mult{1.0f};
+  if (s_logged_orb_mult.load(std::memory_order_relaxed) != mult) {
+    s_logged_orb_mult.store(mult, std::memory_order_relaxed);
+    const uint32_t vfx_mgr = Load32(0x8388D18Cu);
+    const uint32_t vfx_begin = vfx_mgr ? Load32(vfx_mgr + 220u) : 0u;
+    const uint32_t vfx_end = vfx_mgr ? Load32(vfx_mgr + 224u) : 0u;
+    const uint32_t vfx_active =
+        (vfx_begin && vfx_end >= vfx_begin) ? (vfx_end - vfx_begin) / 4u : 0u;
+    const uint32_t vfx_cap = vfx_mgr ? Load32(vfx_mgr + 128u) : 0u;
+    REXLOG_INFO("RenderDistance: Orb grid sub_823925F8 mult={:.1f}x radius={} cell=({},{}) extraCells={} vfx={}/{}",
+                mult, radius, gx, gz, extra_cells_scanned, vfx_active, vfx_cap);
+  }
+
+  ctx.lr = saved_lr;
+}
+
+// sub_82883548(race, player):
+// Controls visibility of all 30 Road & Rooftop Race start beacons ([0x83801614]).
+// Vanilla checks |race_pos - cam_pos|^2 < *(float*)0x820EED2C to switch race+904 between 2
+// (hidden) and 3 (visible, spawning beacon via sub_82883740), and checks < *(float*)0x82139930
+// for the close-range narrator VO cue. Extend only the visual beacon threshold by mult^2
+// without touching .rdata or extending the narrator VO radius.
+REX_HOOK_RAW(sub_82883548) {
+  const uint32_t race = ctx.r3.u32;
+  const uint32_t player = ctx.r4.u32;
+  const uint64_t saved_lr = ctx.lr;
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+
+  if (mult > 1.0f && race && player) {
+    const float orig_vis_sq = LoadFloat(0x820EED2Cu);
+    const uint32_t cam = Load32(player + 3864u);
+    if (orig_vis_sq > 0.0f && cam) {
+      const float dx = LoadFloat(race + 176u) - LoadFloat(cam + 192u);
+      const float dy = LoadFloat(race + 180u) - LoadFloat(cam + 196u);
+      const float dz = LoadFloat(race + 184u) - LoadFloat(cam + 200u);
+      const float dist_sq = dx * dx + dy * dy + dz * dz;
+      const float scaled_vis_sq = orig_vis_sq * mult * mult;
+
+      if (dist_sq >= orig_vis_sq && dist_sq < scaled_vis_sq) {
+        const uint32_t race_mgr = Load32(0x83801614u);
+        if (!race_mgr || Load8(race_mgr + 406u) == 0u) {
+          ctx.lr = saved_lr;
+          return;
+        }
+        if (Load32(0x838009CCu) != 0u) {
+          ctx.r3.u64 = race_mgr;
+          sub_8248C3F0(ctx, base);
+          if ((ctx.r3.u32 & 0xFFu) != 0u) {
+            ctx.lr = saved_lr;
+            return;
+          }
+        }
+        const uint32_t old_state = Load32(race + 904u);
+        if (old_state == 0u) {
+          ctx.lr = saved_lr;
+          return;
+        }
+        ctx.r3.u64 = race_mgr;
+        sub_822CA300(ctx, base);
+        const uint32_t active_race = ctx.r3.u32;
+        if (active_race != 0u && Load32(active_race + 596u) == 1u) {
+          // A race is currently active: defer to vanilla so other race beacons hide cleanly.
+          ctx.r3.u64 = race;
+          ctx.r4.u64 = player;
+          ctx.lr = saved_lr;
+          __imp__sub_82883548(ctx, base);
+          return;
+        }
+
+        // Extended visibility band: keep beacon spawned (state 3) and narrator cue cleared.
+        Store8(race + 930u, 0u);
+        Store32(race + 904u, 3u);
+        if (old_state != 3u) {
+          static std::atomic<float> s_logged_race_mult{1.0f};
+          if (s_logged_race_mult.load(std::memory_order_relaxed) != mult) {
+            s_logged_race_mult.store(mult, std::memory_order_relaxed);
+            REXLOG_INFO("RenderDistance: Race beacon sub_82883548 mult={:.1f}x ({:.1f}m -> {:.1f}m)",
+                        mult, std::sqrt(orig_vis_sq), std::sqrt(scaled_vis_sq));
+          }
+          ctx.r3.u64 = race;
+          sub_82883740(ctx, base);
+        }
+        ctx.lr = saved_lr;
+        return;
+      }
+    }
+  }
+
+  ctx.r3.u64 = race;
+  ctx.r4.u64 = player;
+  ctx.lr = saved_lr;
+  __imp__sub_82883548(ctx, base);
+}
+
+namespace {
+thread_local bool g_in_race_sys1_scale = false;
+
+template <typename Fn>
+void RunWithScaledRaceSys1Distances(uint32_t race, PPCContext& ctx, uint8_t* base, Fn&& fn) {
+  if (!race || g_in_race_sys1_scale) {
+    fn(ctx, base);
+    return;
+  }
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult <= 1.0f) {
+    fn(ctx, base);
+    return;
+  }
+  const float orig148 = LoadFloat(race + 148u);
+  const float orig152 = LoadFloat(race + 152u);
+  const float orig156 = LoadFloat(race + 156u);
+  const float orig160 = LoadFloat(race + 160u);
+  if (orig148 > 0.0f) StoreFloat(race + 148u, orig148 * mult);
+  if (orig152 > 0.0f) StoreFloat(race + 152u, orig152 * mult);
+  if (orig156 > 0.0f) StoreFloat(race + 156u, orig156 * mult);
+  if (orig160 > 0.0f) StoreFloat(race + 160u, orig160 * mult);
+  g_in_race_sys1_scale = true;
+  fn(ctx, base);
+  g_in_race_sys1_scale = false;
+  StoreFloat(race + 148u, orig148);
+  StoreFloat(race + 152u, orig152);
+  StoreFloat(race + 156u, orig156);
+  StoreFloat(race + 160u, orig160);
+}
+}  // namespace
+
+// Race checkpoint/ring activation & preview fade distances (race + 148, 152, 156, 160).
+REX_HOOK_RAW(sub_822AFF20) {
+  const uint32_t race = (ctx.r3.u32 >= 24u) ? (ctx.r3.u32 - 24u) : 0u;
+  RunWithScaledRaceSys1Distances(race, ctx, base, __imp__sub_822AFF20);
+}
+
+REX_HOOK_RAW(sub_82712C28) {
+  RunWithScaledRaceSys1Distances(ctx.r3.u32, ctx, base, __imp__sub_82712C28);
+}
+
+REX_HOOK_RAW(sub_82712D78) {
+  RunWithScaledRaceSys1Distances(ctx.r3.u32, ctx, base, __imp__sub_82712D78);
+}
+
+// sub_827F8378(&out_vfx, vfx_id, xform, f1=max_view_dist, f2=fade_out, f3=priority, f4=fade_in):
+// Distance-gated VFX spawner used by Vehicle & Wingsuit Stunt Rings (sub_82713820, sub_822736B0)
+// and world/objective beacons. Scale ONLY f1 (max view distance); leave f3 (eviction priority)
+// and fade timings untouched.
+REX_HOOK_RAW(sub_827F8378) {
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult > 1.0f && ctx.f1.f64 > 0.0) {
+    static std::atomic<float> s_logged_stunt_mult{1.0f};
+    if (s_logged_stunt_mult.load(std::memory_order_relaxed) != mult) {
+      s_logged_stunt_mult.store(mult, std::memory_order_relaxed);
+      REXLOG_INFO("RenderDistance: Stunt/beacon VFX sub_827F8378 mult={:.1f}x ({:.1f}m -> {:.1f}m)",
+                  mult, ctx.f1.f64, ctx.f1.f64 * static_cast<double>(mult));
+    }
+    ctx.f1.f64 *= static_cast<double>(mult);
+  }
+  __imp__sub_827F8378(ctx, base);
+}
+
+// sub_82713460(ring, f1=max_dist):
+// Stunt Ring & Race Ring trigger/base-VFX activation distance gate (skips if xz_dist > f1).
+REX_HOOK_RAW(sub_82713460) {
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (mult > 1.0f && ctx.f1.f64 > 0.0) {
+    ctx.f1.f64 *= static_cast<double>(mult);
+  }
+  __imp__sub_82713460(ctx, base);
+}
+
+// sub_8220FCD8(renegade_orb, dt):
+// cRenegadeOrb::Update compares squared player distance (f29) against *(float*)(cfg + 104)
+// (cfg = *(u32*)(orb + 92)) to fade the orb's visibility in/out and toggle state 2 <-> 1.
+// Scale cfg + 104 by mult^2 during the update and restore it immediately afterward so
+// Renegade Orbs stay visible at 2x..8x distance without altering their collection radius
+// (0x820E...) or flee LOS/trigger radius (sub_827582A8 vtable[476]).
+REX_HOOK_RAW(sub_8220FCD8) {
+  static thread_local bool t_in_renegade_dist_scale = false;
+  const uint32_t orb = ctx.r3.u32;
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (orb && mult > 1.0f && !t_in_renegade_dist_scale) {
+    const uint32_t cfg = Load32(orb + 92u);
+    if (cfg) {
+      const uint32_t orig_bits = Load32(cfg + 104u);
+      float orig_sq = 0.0f;
+      std::memcpy(&orig_sq, &orig_bits, sizeof(orig_sq));
+      if (std::isfinite(orig_sq) && orig_sq > 0.0f && orig_sq < 1.0e8f) {
+        const float scaled_sq = orig_sq * mult * mult;
+        static std::atomic<float> s_logged_renegade_mult{1.0f};
+        if (s_logged_renegade_mult.load(std::memory_order_relaxed) != mult) {
+          s_logged_renegade_mult.store(mult, std::memory_order_relaxed);
+          REXLOG_INFO(
+              "RenderDistance: Renegade Orb sub_8220FCD8 mult={:.1f}x ({:.1f}m -> {:.1f}m)",
+              mult, std::sqrt(orig_sq), std::sqrt(scaled_sq));
+        }
+        StoreFloat(cfg + 104u, scaled_sq);
+        t_in_renegade_dist_scale = true;
+        __imp__sub_8220FCD8(ctx, base);
+        t_in_renegade_dist_scale = false;
+        Store32(cfg + 104u, orig_bits);
+        return;
+      }
+    }
+  }
+  __imp__sub_8220FCD8(ctx, base);
+}
+
+// sub_82709930(pickup_component):
+// cPickupBase::Update checks 2D XZ dist_sq < 10000.0f (100m) to set fade-in alpha (r31 + 172) = 1.0f.
+// Extend that 100m threshold by mult without touching shared .rdata constants.
+REX_HOOK_RAW(sub_82709930) {
+  const uint32_t comp = ctx.r3.u32;
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  if (comp >= 24u && mult > 1.0f) {
+    const uint32_t self = comp - 24u;
+    const uint8_t* active_p = GuestAt(comp + 144u);
+    const uint8_t* flag_p = GuestAt(self + 176u);
+    if (active_p && *active_p != 0u && flag_p && *flag_p == 0u) {
+      const uint32_t player = Load32(0x83800F88u);
+      const uint32_t p_xform = player ? Load32(player + 3864u) : 0u;
+      if (p_xform) {
+        const float px = LoadFloat(p_xform + 192u);
+        const float pz = LoadFloat(p_xform + 200u);
+        const float ox = LoadFloat(self + 144u);
+        const float oz = LoadFloat(self + 152u);
+        const float dx = px - ox;
+        const float dz = pz - oz;
+        const float max_d = 100.0f * mult;
+        if (dx * dx + dz * dz < max_d * max_d) {
+          StoreFloat(self + 172u, 1.0f);
+        }
+      }
+    }
+  }
+  __imp__sub_82709930(ctx, base);
+}
+
+// ---------------------------------------------------------------------------
+// Live Shadow Cascade Distance hooks (sub_827C8250 / sub_827C9B68)
+// ---------------------------------------------------------------------------
+// Crackdown 2's cascaded sun-shadow manager (*(u32*)0x8380127C) stores cascade split/far
+// distances in meters at offsets +2484 (max far), +2496 (split 0->1), and +2500 (split 1->2),
+// the light-camera pullback distance at +2540 (200m default), initial ortho far plane at
+// +2544 (1000m default), and per-cascade bounding-sphere center distances along cam_fwd at
+// +2560/+2564/+2568 (1X init values; sub_827C8250 recomputes radii at +2572/+2576/+2580 around
+// (near+far)*0.5 without updating the centers). Offsets +2504 (current bias scratch) and
+// +2508/+2512/+2516 are per-cascade depth bias values passed to D3DRS_DEPTHBIAS / shader bias
+// constants and must NOT be scaled. Scale the distance fields (including pullback, init_far,
+// and cascade sphere centers so the light camera stays centered on and outside the scaled
+// cascade volumes for both CPU frustum culling and GPU projection) during both shadow-map
+// rendering (sub_827C8250 -> sub_827C5B80) and shadow resolve/apply (sub_827C9B68 ->
+// sub_827C88C0), then restore originals afterwards (without clobbering mode-transition writes
+// made inside sub_827C8250).
+namespace {
+thread_local bool g_in_shadow_dist_scale = false;
+
+template <typename Fn>
+void RunWithScaledShadowDistance(const char* fn_name, PPCContext& ctx, uint8_t* base, Fn&& fn) {
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetShadowDistMultiplier();
+  if (mult <= 1.0f || g_in_shadow_dist_scale) {
+    fn(ctx, base);
+    return;
+  }
+  const uint32_t mgr = Load32(kShadowMgrPtrAddr);
+  if (!mgr) {
+    fn(ctx, base);
+    return;
+  }
+
+  static constexpr uint32_t kOffsets[8] = {
+      2484u, 2496u, 2500u, 2540u, 2544u, 2560u, 2564u, 2568u};
+  uint32_t orig_bits[8]{};
+  uint32_t scaled_bits[8]{};
+  bool modified[8]{};
+
+  for (size_t i = 0; i < 8; ++i) {
+    const uint32_t addr = mgr + kOffsets[i];
+    orig_bits[i] = Load32(addr);
+    float v = 0.0f;
+    std::memcpy(&v, &orig_bits[i], sizeof(v));
+    if (std::isfinite(v) && v > 0.0f && v < 50000.0f) {
+      const float sv = v * mult;
+      std::memcpy(&scaled_bits[i], &sv, sizeof(sv));
+      Store32(addr, scaled_bits[i]);
+      modified[i] = true;
+    }
+  }
+
+  static std::atomic<float> s_logged_shadow_mult{1.0f};
+  if (s_logged_shadow_mult.load(std::memory_order_relaxed) != mult) {
+    s_logged_shadow_mult.store(mult, std::memory_order_relaxed);
+    float f2484 = 0.0f, f2496 = 0.0f, f2500 = 0.0f, f2540 = 0.0f, f2544 = 0.0f;
+    float f2560 = 0.0f, f2564 = 0.0f, f2568 = 0.0f;
+    std::memcpy(&f2484, &orig_bits[0], sizeof(f2484));
+    std::memcpy(&f2496, &orig_bits[1], sizeof(f2496));
+    std::memcpy(&f2500, &orig_bits[2], sizeof(f2500));
+    std::memcpy(&f2540, &orig_bits[3], sizeof(f2540));
+    std::memcpy(&f2544, &orig_bits[4], sizeof(f2544));
+    std::memcpy(&f2560, &orig_bits[5], sizeof(f2560));
+    std::memcpy(&f2564, &orig_bits[6], sizeof(f2564));
+    std::memcpy(&f2568, &orig_bits[7], sizeof(f2568));
+    REXLOG_INFO(
+        "ShadowDistance: {} active mult={:.1f}x (far={:.1f}->{:.1f}, s0={:.1f}->{:.1f}, "
+        "s1={:.1f}->{:.1f}, bias=[{:.5f},{:.5f},{:.5f}], pullback={:.1f}->{:.1f}, "
+        "init_far={:.1f}->{:.1f}, centers=[{:.1f},{:.1f},{:.1f}]->[{:.1f},{:.1f},{:.1f}], "
+        "near_k={:.3f}, count={}, mode={})",
+        fn_name, mult, f2484, f2484 * mult, f2496, f2496 * mult, f2500, f2500 * mult,
+        LoadFloat(mgr + 2508u), LoadFloat(mgr + 2512u), LoadFloat(mgr + 2516u),
+        f2540, f2540 * mult, f2544, f2544 * mult,
+        f2560, f2564, f2568, f2560 * mult, f2564 * mult, f2568 * mult,
+        LoadFloat(mgr + 2600u), Load32(mgr + 1844u), Load8(mgr + 1884u));
+  }
+
+  g_in_shadow_dist_scale = true;
+  fn(ctx, base);
+  g_in_shadow_dist_scale = false;
+
+  for (size_t i = 0; i < 8; ++i) {
+    if (!modified[i]) continue;
+    const uint32_t addr = mgr + kOffsets[i];
+    if (Load32(addr) == scaled_bits[i]) {
+      Store32(addr, orig_bits[i]);
+    }
+  }
+}
+}  // namespace
+
+REX_HOOK_RAW(sub_827C8250) {
+  RunWithScaledShadowDistance("sub_827C8250", ctx, base, __imp__sub_827C8250);
+}
+
+REX_HOOK_RAW(sub_827C9B68) {
+  RunWithScaledShadowDistance("sub_827C9B68", ctx, base, __imp__sub_827C9B68);
+}
+
+// sub_827C5B80 computes each cascade's ortho half-width f31 from max(|min.x|, |max.x|, |min.y|,
+// |max.y|) in light space (ignoring Z extents), then sets near = max(0, pullback - near_k * f31)
+// and far = pullback + f31 before calling sub_82B89380 (lr == 0x827C63A4). On receivers further
+// along the sun ray than center + f31 (especially in Cascade 0 when elevated or with extended
+// shadow distance), shadow_z exceeds 1.0; because the resolve PS (9681ae3b...) compares
+// shadow_z > depth_map without clamping to [0, 1], those pixels turn into solid dark triangles
+// that move with the camera. Extend far well past center + f31 (D32_FLOAT retains sub-millimeter
+// precision) while keeping near and light-camera pullback untouched.
+REX_HOOK_RAW(sub_82B89380) {
+  if (ctx.lr == 0x827C63A4u && ctx.r3.u32) {
+    const uint32_t cam = ctx.r3.u32;
+    if (Load32(cam + 108u) == 2u) {
+      const float half_w = LoadFloat(cam + 92u);
+      const float near_z = LoadFloat(cam + 112u);
+      const float far_z = LoadFloat(cam + 116u);
+      if (std::isfinite(half_w) && half_w > 0.0f && half_w < 20000.0f &&
+          std::isfinite(near_z) && std::isfinite(far_z) && far_z > near_z) {
+        const float extra_far = std::max(half_w * 1.5f, 300.0f);
+        const float new_far = far_z + extra_far;
+        StoreFloat(cam + 116u, new_far);
+        static std::atomic<uint32_t> s_log_count{0};
+        if (s_log_count.load(std::memory_order_relaxed) < 3u &&
+            s_log_count.fetch_add(1u, std::memory_order_relaxed) < 3u) {
+          REXLOG_INFO("ShadowCascadeFar: half_w={:.1f} near={:.1f} far={:.1f}->{:.1f}",
+                      half_w, near_z, far_z, new_far);
+        }
+      }
+    }
+  }
+  __imp__sub_82B89380(ctx, base);
+}
+
+// ---------------------------------------------------------------------------
+// Live Hor+ Aspect Ratio hooks (AUTO / 4:3 / 16:9 / 16:10 / 21:9 / 32:9)
+// ---------------------------------------------------------------------------
+// Crackdown 2's 3D camera projections (sub_825D35D8, sub_825D3728, sub_8224FA70) and
+// frustum culling (sub_82285A00, sub_82291B40) are natively Hor+ and read g_AspectRatio
+// at 0x830A3124 (halfWidth = halfHeight * aspect). Keep 0x830A3124 synced before every
+// camera build so 3D projection and frustum culling match the active aspect ratio live.
+namespace {
+inline void SyncGuestAspectRatio() {
+  const float aspect = crackdown2::renderer::NativeD3DDevice::Instance().GetEffectiveAspectRatio();
+  StoreFloat(kGuestAspectRatioAddr, aspect);
+}
+
+inline void Fix2DAspectPair(uint32_t obj, uint32_t x_off, uint32_t y_off) {
+  if (!obj) return;
+  const float x = LoadFloat(obj + x_off);
+  const float aspect = crackdown2::renderer::NativeD3DDevice::Instance().GetEffectiveAspectRatio();
+  if (x != 0.0f && aspect > 0.1f) {
+    StoreFloat(obj + y_off, x / aspect);
+  }
+}
+}  // namespace
+
+REX_HOOK_RAW(sub_825D35D8) {
+  SyncGuestAspectRatio();
+  __imp__sub_825D35D8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_825D3728) {
+  SyncGuestAspectRatio();
+  __imp__sub_825D3728(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8224FA70) {
+  SyncGuestAspectRatio();
+  __imp__sub_8224FA70(ctx, base);
+}
+
+// The 5 XGetVideoMode 2D screen-space element builders compute (s, s / 1.7778) from
+// 0x820F8D18 so circular flares/reticles/icons stay round on widescreen displays.
+// Recompute s / effective_aspect so they stay round at 4:3, 16:10, 16:9, 21:9, and 32:9.
+REX_HOOK_RAW(sub_822BB158) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_822BB158(ctx, base);
+  Fix2DAspectPair(self, 176u, 180u);
+}
+
+REX_HOOK_RAW(sub_822B4620) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_822B4620(ctx, base);
+  Fix2DAspectPair(self, 272u, 276u);
+}
+
+REX_HOOK_RAW(sub_822D8348) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_822D8348(ctx, base);
+  Fix2DAspectPair(self, 144u, 148u);
+}
+
+REX_HOOK_RAW(sub_827F8118) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_827F8118(ctx, base);
+  Fix2DAspectPair(self, 176u, 180u);
+}
+
+REX_HOOK_RAW(sub_827F66D8) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_827F66D8(ctx, base);
+  Fix2DAspectPair(self, 208u, 212u);
+}
+
+// sub_8224B5D8: tan(half_fov_rad) helper. Scale only at the 3 camera projection call sites
+// (sub_825D35D8 @ 0x825D3668, sub_8224FA70 @ 0x8224FB1C, sub_825D3728 @ 0x825D3814) so 3D
+// projection, frustum culling, Hor+ aspect ratio, and AO depth reconstruction all stay in sync
+// without compounding or affecting shadows/UI.
+REX_HOOK_RAW(sub_8224B5D8) {
+  if (ctx.lr == 0x825D3668u || ctx.lr == 0x8224FB1Cu || ctx.lr == 0x825D3814u) {
+    const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetFovMultiplier();
+    if (mult != 1.0f && std::isfinite(ctx.f1.f64) && ctx.f1.f64 > 0.01 && ctx.f1.f64 < 1.4) {
+      ctx.f1.f64 = std::clamp(ctx.f1.f64 * static_cast<double>(mult), 0.05, 1.35);
+    }
+  }
+  __imp__sub_8224B5D8(ctx, base);
+}

@@ -1,0 +1,484 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Project Sunburst",
+  "repo": "BeigeAnimal/project-sunburst",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Crackdown 2 (World) Xbox 360 disc image (.iso) or extracted game folder",
+      "help": "World multi-language Xbox 360 dump (Title ID 4D5308BC).",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": {
+        "ids": ["4D5308BC"]
+      }
+    },
+    {
+      "id": "update",
+      "label": "Title Update 0.0.5.1 (TU_16L625S_...)",
+      "help": "Required. Found in Content\\0000000000000000\\4D5308BC\\000B0000 on your Xbox 360.",
+      "role": "update",
+      "formats": [
+        { "type": "file" }
+      ]
+    },
+    {
+      "id": "dlc_toybox",
+      "label": "Toy Box Pack DLC (optional)",
+      "help": "Xbox 360 STFS package from Content\\0000000000000000\\4D5308BC\\00000002 (or a ZIP containing it).",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file" }
+      ]
+    },
+    {
+      "id": "dlc_deluge",
+      "label": "Deluge Pack DLC (optional)",
+      "help": "Xbox 360 STFS package from Content\\0000000000000000\\4D5308BC\\00000002 (or a ZIP containing it).",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file" }
+      ]
+    },
+    {
+      "id": "dlc_preorder",
+      "label": "Pre-Order Armor DLC (optional)",
+      "help": "Xbox 360 STFS package from Content\\0000000000000000\\4D5308BC\\00000002 (or a ZIP containing it).",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        { "type": "file" }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": ["ProjectSunburst.exe"],
+    "args": [
+      "--prepare",
+      "--data={data}",
+      "--game={input:game}",
+      "--update={input:update}",
+      "--dlc-toybox={input:dlc_toybox}",
+      "--dlc-deluge={input:dlc_deluge}",
+      "--dlc-preorder={input:dlc_preorder}"
+    ],
+    "label": "Extracting game files, Title Update 0.0.5.1, and DLC",
+    "done": [
+      "{data}/prepared.ver",
+      "{data}/game/default.xex",
+      "{data}/tu/default.xexp"
+    ],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["cd2/ProjectSunburst-Game.exe"],
+    "args": [
+      "--title.game_root={data}/game",
+      "--title.update_root={data}/tu"
+    ]
+  },
+  "saves": [
+    "{data}/user"
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{data}/user/graphics.ini" }
+      ],
+      "new": {
+        "display_mode_preset": "2",
+        "monitor_index": "0",
+        "resolution_preset": "0",
+        "aspect_ratio_preset": "0",
+        "fov_preset": "2",
+        "render_distance_preset": "0",
+        "shadow_res_preset": "0",
+        "shadow_dist_preset": "0",
+        "aniso_preset": "0",
+        "aa_preset": "0",
+        "sharpness_preset": "0",
+        "ao_preset": "0",
+        "refresh_rate_preset": "0",
+        "vsync_preset": "0"
+      }
+    },
+    {
+      "id": "kbm",
+      "format": "ini",
+      "file": [
+        { "path": "{data}/user/kbm_settings.ini" }
+      ],
+      "new": {
+        "enabled": "1",
+        "raw_mouse_input": "1",
+        "aim_acceleration": "0",
+        "invert_mouse_y": "0",
+        "invert_mouse_x": "0",
+        "aim_toggle": "0",
+        "crouch_toggle": "0",
+        "mouse_smoothing": "0",
+        "ctrl_invert_y": "0"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "monitor",
+      "label": "Monitor",
+      "group": "Display",
+      "help": "Select which display monitor the game opens on (Monitor 1 is primary). Also configurable in-game.",
+      "choices": [
+        { "label": "Monitor 1 (Primary)", "set": { "monitor_index": "0" } },
+        { "label": "Monitor 2", "set": { "monitor_index": "1" } },
+        { "label": "Monitor 3", "set": { "monitor_index": "2" } },
+        { "label": "Monitor 4", "set": { "monitor_index": "3" } }
+      ],
+      "defaults": { "monitor_index": "0" }
+    },
+    {
+      "id": "display_mode",
+      "label": "Display Mode",
+      "group": "Display",
+      "help": "Choose how the game window is presented on your screen.",
+      "choices": [
+        { "label": "Fullscreen", "set": { "display_mode_preset": "0" } },
+        { "label": "Borderless", "set": { "display_mode_preset": "1" } },
+        { "label": "Windowed", "set": { "display_mode_preset": "2" } }
+      ],
+      "defaults": { "display_mode_preset": "2" }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Display",
+      "help": "Internal rendering resolution. Auto matches the selected monitor's native height.",
+      "choices": [
+        { "label": "Auto (Monitor)", "set": { "resolution_preset": "0" } },
+        { "label": "480p", "set": { "resolution_preset": "1" } },
+        { "label": "720p (Xbox)", "set": { "resolution_preset": "2" } },
+        { "label": "1080p", "set": { "resolution_preset": "3" } },
+        { "label": "1440p", "set": { "resolution_preset": "4" } },
+        { "label": "4K (2160p)", "set": { "resolution_preset": "5" } }
+      ],
+      "defaults": { "resolution_preset": "0" }
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect Ratio",
+      "group": "Display",
+      "help": "Auto matches your window aspect ratio; presets force a fixed aspect.",
+      "choices": [
+        { "label": "Auto", "set": { "aspect_ratio_preset": "0" } },
+        { "label": "4:3", "set": { "aspect_ratio_preset": "1" } },
+        { "label": "16:9", "set": { "aspect_ratio_preset": "2" } },
+        { "label": "16:10", "set": { "aspect_ratio_preset": "3" } },
+        { "label": "21:9", "set": { "aspect_ratio_preset": "4" } },
+        { "label": "32:9", "set": { "aspect_ratio_preset": "5" } }
+      ],
+      "defaults": { "aspect_ratio_preset": "0" }
+    },
+    {
+      "id": "fov",
+      "label": "Field of View",
+      "group": "Display",
+      "help": "Scale the camera field of view relative to the game default.",
+      "choices": [
+        { "label": "90%", "set": { "fov_preset": "0" } },
+        { "label": "95%", "set": { "fov_preset": "1" } },
+        { "label": "Default (100%)", "set": { "fov_preset": "2" } },
+        { "label": "105%", "set": { "fov_preset": "3" } },
+        { "label": "110%", "set": { "fov_preset": "4" } },
+        { "label": "115%", "set": { "fov_preset": "5" } },
+        { "label": "120%", "set": { "fov_preset": "6" } },
+        { "label": "130%", "set": { "fov_preset": "7" } }
+      ],
+      "defaults": { "fov_preset": "2" }
+    },
+    {
+      "id": "refresh_rate",
+      "label": "Refresh Rate",
+      "group": "Display",
+      "help": "Target frame rate cap. Auto matches the selected monitor's refresh rate. Game logic stays tied to original 30 Hz speed.",
+      "choices": [
+        { "label": "Auto (Monitor)", "set": { "refresh_rate_preset": "0" } },
+        { "label": "30 FPS", "set": { "refresh_rate_preset": "1" } },
+        { "label": "60 FPS", "set": { "refresh_rate_preset": "2" } },
+        { "label": "90 FPS", "set": { "refresh_rate_preset": "3" } },
+        { "label": "120 FPS", "set": { "refresh_rate_preset": "4" } },
+        { "label": "144 FPS", "set": { "refresh_rate_preset": "5" } },
+        { "label": "165 FPS", "set": { "refresh_rate_preset": "6" } },
+        { "label": "240 FPS", "set": { "refresh_rate_preset": "7" } },
+        { "label": "Uncapped", "set": { "refresh_rate_preset": "8" } }
+      ],
+      "defaults": { "refresh_rate_preset": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Display",
+      "help": "Synchronize presented frames with your display refresh rate to eliminate screen tearing.",
+      "choices": [
+        { "label": "Off", "set": { "vsync_preset": "0" } },
+        { "label": "On", "set": { "vsync_preset": "1" } }
+      ],
+      "defaults": { "vsync_preset": "0" }
+    },
+    {
+      "id": "render_distance",
+      "label": "Render Distance",
+      "group": "Graphics",
+      "help": "Increases world, orb (including Renegade Orbs), race, and stunt-jump draw distances. Higher values use more CPU.",
+      "choices": [
+        { "label": "Default (1x)", "set": { "render_distance_preset": "0" } },
+        { "label": "2x", "set": { "render_distance_preset": "1" } },
+        { "label": "4x", "set": { "render_distance_preset": "2" } },
+        { "label": "6x", "set": { "render_distance_preset": "3" } },
+        { "label": "8x", "set": { "render_distance_preset": "4" } }
+      ],
+      "defaults": { "render_distance_preset": "0" }
+    },
+    {
+      "id": "shadow_resolution",
+      "label": "Shadow Resolution",
+      "group": "Graphics",
+      "help": "Scales shadow map resolution for sharper shadows.",
+      "choices": [
+        { "label": "Default", "set": { "shadow_res_preset": "0" } },
+        { "label": "Xbox (1x)", "set": { "shadow_res_preset": "1" } },
+        { "label": "2x", "set": { "shadow_res_preset": "2" } },
+        { "label": "3x", "set": { "shadow_res_preset": "3" } },
+        { "label": "4x", "set": { "shadow_res_preset": "4" } }
+      ],
+      "defaults": { "shadow_res_preset": "0" }
+    },
+    {
+      "id": "shadow_distance",
+      "label": "Shadow Distance",
+      "group": "Graphics",
+      "help": "Scales sun shadow cascade draw distance. Higher Shadow Resolution helps keep distant shadows sharp.",
+      "choices": [
+        { "label": "Default (1x)", "set": { "shadow_dist_preset": "0" } },
+        { "label": "1.5x", "set": { "shadow_dist_preset": "1" } },
+        { "label": "2x", "set": { "shadow_dist_preset": "2" } },
+        { "label": "3x", "set": { "shadow_dist_preset": "3" } },
+        { "label": "4x", "set": { "shadow_dist_preset": "4" } }
+      ],
+      "defaults": { "shadow_dist_preset": "0" }
+    },
+    {
+      "id": "ambient_occlusion",
+      "label": "Ambient Occlusion",
+      "group": "Graphics",
+      "help": "Adds contact shadows to 3D geometry before the HUD is drawn.",
+      "choices": [
+        { "label": "Off", "set": { "ao_preset": "0" } },
+        { "label": "SSAO", "set": { "ao_preset": "1" } },
+        { "label": "CACAO", "set": { "ao_preset": "2" } },
+        { "label": "HBAO+", "set": { "ao_preset": "3" } }
+      ],
+      "defaults": { "ao_preset": "0" }
+    },
+    {
+      "id": "anisotropic_filtering",
+      "label": "Anisotropic Filtering",
+      "group": "Graphics",
+      "help": "Sharpens textures viewed at steep angles.",
+      "choices": [
+        { "label": "Xbox", "set": { "aniso_preset": "0" } },
+        { "label": "2x", "set": { "aniso_preset": "1" } },
+        { "label": "4x", "set": { "aniso_preset": "2" } },
+        { "label": "8x", "set": { "aniso_preset": "3" } },
+        { "label": "16x", "set": { "aniso_preset": "4" } }
+      ],
+      "defaults": { "aniso_preset": "0" }
+    },
+    {
+      "id": "anti_aliasing",
+      "label": "Anti-Aliasing",
+      "group": "Graphics",
+      "help": "DLAA requires an NVIDIA RTX GPU and XeSS AA requires a Shader Model 6.4 GPU (both fall back to SMAA otherwise). FSRAA works on any DirectX 12 GPU.",
+      "choices": [
+        { "label": "Off", "set": { "aa_preset": "0" } },
+        { "label": "FXAA", "set": { "aa_preset": "1" } },
+        { "label": "SMAA", "set": { "aa_preset": "2" } },
+        { "label": "DLAA", "set": { "aa_preset": "3" } },
+        { "label": "FSRAA", "set": { "aa_preset": "4" } },
+        { "label": "XeSS AA", "set": { "aa_preset": "5" } }
+      ],
+      "defaults": { "aa_preset": "0" }
+    },
+    {
+      "id": "sharpness",
+      "label": "Sharpness",
+      "group": "Graphics",
+      "help": "AMD FidelityFX RCAS image sharpening, great for pairing with temporal anti-aliasing.",
+      "choices": [
+        { "label": "Off", "set": { "sharpness_preset": "0" } },
+        { "label": "20%", "set": { "sharpness_preset": "1" } },
+        { "label": "40%", "set": { "sharpness_preset": "2" } },
+        { "label": "60%", "set": { "sharpness_preset": "3" } },
+        { "label": "80%", "set": { "sharpness_preset": "4" } },
+        { "label": "100%", "set": { "sharpness_preset": "5" } }
+      ],
+      "defaults": { "sharpness_preset": "0" }
+    },
+    {
+      "id": "kbm_enabled",
+      "label": "Keyboard & Mouse",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Enable native keyboard & mouse controls and menu cursor.",
+      "choices": [
+        { "label": "On", "set": { "enabled": "1" } },
+        { "label": "Off", "set": { "enabled": "0" } }
+      ],
+      "defaults": { "enabled": "1" }
+    },
+    {
+      "id": "raw_mouse",
+      "label": "Raw Mouse Input",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Read unscaled hardware mouse deltas directly.",
+      "choices": [
+        { "label": "On", "set": { "raw_mouse_input": "1" } },
+        { "label": "Off", "set": { "raw_mouse_input": "0" } }
+      ],
+      "defaults": { "raw_mouse_input": "1" }
+    },
+    {
+      "id": "aim_accel",
+      "label": "Aim Acceleration",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Toggle the game's built-in camera aim acceleration.",
+      "choices": [
+        { "label": "Off", "set": { "aim_acceleration": "0" } },
+        { "label": "On", "set": { "aim_acceleration": "1" } }
+      ],
+      "defaults": { "aim_acceleration": "0" }
+    },
+    {
+      "id": "invert_mouse_y",
+      "label": "Invert Mouse Y",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Invert vertical mouse look.",
+      "choices": [
+        { "label": "Off", "set": { "invert_mouse_y": "0" } },
+        { "label": "On", "set": { "invert_mouse_y": "1" } }
+      ],
+      "defaults": { "invert_mouse_y": "0" }
+    },
+    {
+      "id": "invert_mouse_x",
+      "label": "Invert Mouse X",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Invert horizontal mouse look.",
+      "choices": [
+        { "label": "Off", "set": { "invert_mouse_x": "0" } },
+        { "label": "On", "set": { "invert_mouse_x": "1" } }
+      ],
+      "defaults": { "invert_mouse_x": "0" }
+    },
+    {
+      "id": "mouse_smoothing",
+      "label": "Mouse Smoothing",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Smooth raw mouse input across frames.",
+      "choices": [
+        { "label": "Off", "set": { "mouse_smoothing": "0" } },
+        { "label": "Low", "set": { "mouse_smoothing": "1" } },
+        { "label": "Medium", "set": { "mouse_smoothing": "2" } }
+      ],
+      "defaults": { "mouse_smoothing": "0" }
+    },
+    {
+      "id": "aim_toggle",
+      "label": "Aim Mode",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Choose whether aim/lock-on is held or toggled with KB&M.",
+      "choices": [
+        { "label": "Hold", "set": { "aim_toggle": "0" } },
+        { "label": "Toggle", "set": { "aim_toggle": "1" } }
+      ],
+      "defaults": { "aim_toggle": "0" }
+    },
+    {
+      "id": "crouch_toggle",
+      "label": "Crouch Mode",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Choose whether crouch is held or toggled with KB&M.",
+      "choices": [
+        { "label": "Hold", "set": { "crouch_toggle": "0" } },
+        { "label": "Toggle", "set": { "crouch_toggle": "1" } }
+      ],
+      "defaults": { "crouch_toggle": "0" }
+    },
+    {
+      "id": "ctrl_invert_y",
+      "label": "Invert Controller Y",
+      "group": "Controls",
+      "in": "kbm",
+      "help": "Invert vertical look on controller.",
+      "choices": [
+        { "label": "Off", "set": { "ctrl_invert_y": "0" } },
+        { "label": "On", "set": { "ctrl_invert_y": "1" } }
+      ],
+      "defaults": { "ctrl_invert_y": "0" }
+    }
+  ],
+  "folders": {
+    "game": [
+      { "path": "{data}/game" }
+    ],
+    "saves": [
+      { "path": "{data}/user" }
+    ],
+    "logs": [
+      { "path": "{data}/logs" }
+    ],
+    "data": [
+      { "path": "{data}" }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "help": "Open your profile saves and settings folder.",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "help": "Open the game logs folder for troubleshooting.",
+      "open": "logs"
+    },
+    {
+      "id": "cache",
+      "label": "Clear Shader Cache",
+      "help": "Clears compiled shaders and pipeline cache. Only needed if graphics look wrong after an update.",
+      "clear": "data/cache"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d12": "12_0"
+      }
+    }
+  }
+}
