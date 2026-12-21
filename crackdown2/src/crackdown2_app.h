@@ -92,6 +92,7 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
         .player_for_controller = [](int controller) {
           return crackdown2::GetSettings().input_all_pads_user0.Get() ? 0 : controller;
         },
+        .build = "V0.1.1",
     });
     return rex::Ok();
   }
