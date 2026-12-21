@@ -79,7 +79,10 @@
     "program": ["cd2/ProjectSunburst-Game.exe"],
     "args": [
       "--title.game_root={data}/game",
-      "--title.update_root={data}/tu"
+      "--title.update_root={data}/tu",
+      "--app.user_root={data}/user",
+      "--app.cache_root={data}/cache",
+      "--app.log_root={data}/logs"
     ]
   },
   "saves": [

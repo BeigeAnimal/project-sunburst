@@ -92,7 +92,7 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
         .player_for_controller = [](int controller) {
           return crackdown2::GetSettings().input_all_pads_user0.Get() ? 0 : controller;
         },
-        .build = "V0.1.3",
+        .build = "V0.1.4",
     });
     return rex::Ok();
   }
@@ -180,7 +180,9 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
 
     crackdown2::ap::Initialize(user_root);
 
-    crackdown2::renderer::ShaderCache::Instance().Initialize(user_root);
+    const auto cache_root = REX_PATHS().cache_root.Get();
+    const bool separate_cache = !cache_root.empty() && cache_root != (user_root / "cache");
+    crackdown2::renderer::ShaderCache::Instance().Initialize(separate_cache ? cache_root : user_root);
     crackdown2::renderer::NativeD3DDevice::Instance().LoadGraphicsSettings(user_root);
     crackdown2::KbmInput::Instance().LoadSettings(user_root);
 
