@@ -10,7 +10,7 @@ An unofficial native Windows PC (x64) version of **Crackdown 2** (Xbox 360, 2010
 - **Original Game & Platform:** *Crackdown 2* (Xbox 360, 2010)
 - **Target Platform & Architecture:** Windows 10 / 11 (x64)
 - **Approach:** Ahead-of-time static recompilation built on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) (`sdk/`, v0.15.0) with a native DirectX 12 renderer (`XenosRecomp` shader translation + custom D3D12 backend) — not a runtime emulator.
-- **Status:** Playable V0.1.1 (active development)
+- **Status:** Playable V0.1.2 (active development)
 - **Main Goals & Key Features:**
   - **High-resolution DirectX 12 rendering:** Auto (matches selected monitor), 480p, 720p, 1080p, 1440p, and 4K internal resolution; Monitor selection; Display Mode (Fullscreen, Borderless, Windowed); Aspect Ratio presets (Auto, 4:3, 16:9, 16:10, 21:9, 32:9); and FOV scaling (90%–130%).
   - **High frame rate with original simulation timing:** Auto (matches selected monitor), 30 / 60 / 90 / 120 / 144 / 165 / 240 FPS, or Uncapped, plus VSync toggle — backed by a measured simulation clock (`sim_game_clock`) that keeps gameplay, physics, and distant crowd/NPC movement at original 30 Hz speed.
@@ -101,7 +101,7 @@ All recompilation addresses target the **Title Update 0.0.5.1** patched binary (
 
 ### Option A: Using the Standalone Release Package & Launcher (Recommended)
 
-1. Download `ProjectSunburst-Windows-V0.1.1.zip` from the [Releases](https://github.com/BeigeAnimal/project-sunburst/releases) page and extract the **entire** archive into a writable folder (e.g., `Documents\Crackdown2`, not `Program Files`).
+1. Download `ProjectSunburst-Windows-V0.1.2.zip` from the [Releases](https://github.com/BeigeAnimal/project-sunburst/releases) page and extract the **entire** archive into a writable folder (e.g., `Documents\Crackdown2`, not `Program Files`).
 2. Run `ProjectSunburst.exe` (the game executable lives in `cd2\ProjectSunburst-Game.exe` next to it).
 3. Complete the guided first-run setup:
    - **Install Game:** Select your Crackdown 2 World ISO or extracted game folder.

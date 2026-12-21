@@ -2732,23 +2732,28 @@ void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[
   }
   // When drawing under single-tile predication (0x3 = Tile 0, 0xC = Tile 1), clip to that tile's
   // screen rect so per-tile deferred shadow/decal passes never bleed or double-draw across tiles.
-  // Only apply to full-screen targets; half-res tile targets (e.g. 640x242) use their own scissor.
+  // Apply to both full-screen targets and upgraded half-res tiled targets (e.g. 640x242 -> 640x360)
+  // so rows 480..483 (240..241 at half-res) never double-blend into a bright horizontal seam.
+  const bool is_upgraded_half_res =
+      (active_rt_tile_h > 0u && active_rt_h > active_rt_tile_h && active_rt_w == guest_width_ / 2u);
   if (tiling_count_ > 1 && pred_mask_ != 0 &&
-      active_rt_w >= guest_width_ && active_rt_h >= guest_height_) {
+      ((active_rt_w >= guest_width_ && active_rt_h >= guest_height_) || is_upgraded_half_res)) {
     const int single_tile = (pred_mask_ == 0x3u) ? 0 : (pred_mask_ == 0xCu ? 1 : -1);
     if (single_tile >= 0 && static_cast<uint32_t>(single_tile) < tiling_count_) {
       D3D12_RECT tr = tile_rects_[single_tile];
       // Xbox 360 Tile 0 includes a 4-pixel EDRAM guard band overlapping Tile 1 (0..484 vs 480..720).
-      // Trim Tile 0 at Tile 1's top edge so additive passes (e.g. deferred point lights) don't
+      // Trim Tile 0 at Tile 1's top edge so additive passes (e.g. deferred point/spot lights) don't
       // double-blend rows 480..483 into a bright horizontal seam across the screen.
       if (single_tile == 0 && tile_rects_[1].top > tr.top && tr.bottom > tile_rects_[1].top) {
         tr.bottom = tile_rects_[1].top;
       }
-      if (active_rt_scaled) {
-        tr.left = static_cast<LONG>(std::lround(tr.left * rt_sx));
-        tr.top = static_cast<LONG>(std::lround(tr.top * rt_sy));
-        tr.right = static_cast<LONG>(std::lround(tr.right * rt_sx));
-        tr.bottom = static_cast<LONG>(std::lround(tr.bottom * rt_sy));
+      const double coord_sx = (is_upgraded_half_res ? 0.5 : 1.0) * (active_rt_scaled ? rt_sx : 1.0);
+      const double coord_sy = (is_upgraded_half_res ? 0.5 : 1.0) * (active_rt_scaled ? rt_sy : 1.0);
+      if (is_upgraded_half_res || active_rt_scaled) {
+        tr.left = static_cast<LONG>(std::lround(tr.left * coord_sx));
+        tr.top = static_cast<LONG>(std::lround(tr.top * coord_sy));
+        tr.right = static_cast<LONG>(std::lround(tr.right * coord_sx));
+        tr.bottom = static_cast<LONG>(std::lround(tr.bottom * coord_sy));
       }
       if (tr.right > tr.left && tr.bottom > tr.top) {
         sc.left = std::max(sc.left, tr.left);
@@ -3806,14 +3811,17 @@ void NativeD3DDevice::Clear(uint32_t device_addr, uint32_t /*count*/, uint32_t /
       }
       if (flags & D3DCLEAR_STENCIL) cf |= D3D12_CLEAR_FLAG_STENCIL;
       cmd->ClearDepthStencilView(ds->dsv.cpu, cf, z, static_cast<UINT8>(stencil), 0, nullptr);
-      // On Xbox 360, full-screen EDRAM depth surfaces (e.g. 0x30845000 and 0x832BCB20) alias
-      // the same EDRAM tiles. Mirror full-screen depth/stencil clears across aliased full-screen
-      // depth surfaces so post-tiling passes (e.g. WORLD_BB#4 with ZFUNC=GREATEREQUAL) see the
-      // cleared depth buffer.
+      // On Xbox 360, full-screen EDRAM depth surfaces (e.g. 0x30845000 and 0x832BCB20) and
+      // half-res deferred light depth surfaces (e.g. 640x360) alias the same EDRAM tiles. Mirror
+      // full-screen depth/stencil clears across both so post-tiling and half-res spotlight passes
+      // never fail depth tests against stale geometry from previous frames.
       if (ds->width == guest_width_ && ds->height == guest_height_) {
         for (auto& [other_addr, other] : surfaces_) {
           if (other_addr == depth_stencil_ || !other.is_depth || !other.resource || !other.dsv.cpu.ptr) continue;
-          if (other.width != guest_width_ || other.height != guest_height_) continue;
+          const bool is_full_res = (other.width == guest_width_ && other.height == guest_height_);
+          const bool is_half_res =
+              (other.width == guest_width_ / 2u && other.height == guest_height_ / 2u);
+          if (!is_full_res && !is_half_res) continue;
           if (other.state != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
             backend.TransitionResource(other.resource.Get(), other.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             other.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -5576,6 +5584,75 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
             dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst_loc.SubresourceIndex = 0;
             backend.cmd_list()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+          }
+        }
+        // For upgraded half-res tiled targets (640x242 / 640x120 -> 640x360), also snapshot the
+        // active tile slice into tile_variants[hr_tile] so predicated Tile 1 readers sample rows
+        // 480..720 directly instead of having bit 29 rescale tile-local UVs into rows 0..484.
+        if (is_half_res_upgraded && tiling_count_ > 1) {
+          const int hr_tile = (pred_mask_ == 0x3u) ? 0 : (pred_mask_ == 0xCu ? 1 : -1);
+          if (hr_tile >= 0) {
+            const uint32_t sw = static_cast<uint32_t>(sdesc.Width);
+            const uint32_t sh = static_cast<uint32_t>(sdesc.Height);
+            const uint32_t tv_y0 =
+                (hr_tile == 1 && tile_rects_[1].top > 0)
+                    ? static_cast<uint32_t>(
+                          std::lround((tile_rects_[1].top / 2.0) * src_surf->scale_y))
+                    : 0u;
+            const uint32_t tv_h =
+                (hr_tile == 1)
+                    ? (sh > tv_y0 ? sh - tv_y0 : 0u)
+                    : std::min(sh, src_surf->scaled ? ScaleY(dst_tex->height) : dst_tex->height);
+            if (sw > 0 && tv_h > 0 && tv_y0 + tv_h <= sh) {
+              auto& tv = dst_tex->tile_variants[hr_tile];
+              if (tv.resource) {
+                const auto tvdesc = tv.resource->GetDesc();
+                if (tvdesc.Width != sw || tvdesc.Height != tv_h || tvdesc.Format != sdesc.Format) {
+                  backend.TrackFrameResource(std::move(tv.resource));
+                  tv.state = D3D12_RESOURCE_STATE_COMMON;
+                }
+              }
+              if (!tv.resource) {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC trd = ddesc;
+                trd.Width = sw;
+                trd.Height = tv_h;
+                trd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                if (SUCCEEDED(backend.device()->CreateCommittedResource(
+                        &hp, D3D12_HEAP_FLAG_NONE, &trd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                        IID_PPV_ARGS(&tv.resource)))) {
+                  tv.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                  if (!tv.srv.valid()) tv.srv = backend.AllocateSrv();
+                  if (tv.srv.valid()) {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+                    srvd.Format = trd.Format;
+                    srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    srvd.Texture2D.MipLevels = 1;
+                    backend.device()->CreateShaderResourceView(tv.resource.Get(), &srvd, tv.srv.cpu);
+                  }
+                }
+              }
+              if (tv.resource) {
+                backend.TransitionResource(tv.resource.Get(), tv.state,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                tv.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                D3D12_TEXTURE_COPY_LOCATION src_loc{};
+                src_loc.pResource = src_surf->resource.Get();
+                src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src_loc.SubresourceIndex = 0;
+                D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+                dst_loc.pResource = tv.resource.Get();
+                dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst_loc.SubresourceIndex = 0;
+                D3D12_BOX box{0u, tv_y0, 0u, sw, tv_y0 + tv_h, 1u};
+                backend.cmd_list()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
+                backend.TransitionResource(tv.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                           D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+                tv.state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+              }
+            }
           }
         }
         backend.TransitionResource(target_res, D3D12_RESOURCE_STATE_COPY_DEST,
