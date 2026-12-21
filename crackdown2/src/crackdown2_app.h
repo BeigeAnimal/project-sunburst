@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <fstream>
 #include <memory>
+#include <string>
 
 #include <rex/app/title_app.h>
 #include <rex/gpu/graphics_system.h>
@@ -92,7 +95,7 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
         .player_for_controller = [](int controller) {
           return crackdown2::GetSettings().input_all_pads_user0.Get() ? 0 : controller;
         },
-        .build = "V0.1.4",
+        .build = "V0.1.5",
     });
     return rex::Ok();
   }
@@ -147,7 +150,46 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
           std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, fec);
           if (!fec) std::filesystem::last_write_time(dst, src_tm, fec);
         };
-        uint32_t synced_packs = 0;
+        // Register DLC in-place via SDK *.package.toml manifests instead of copying hundreds of
+        // MB into user_root (which bloated RecompLauncher cloud saves and duplicated disk usage).
+        auto escape_toml = [](const std::filesystem::path& p) {
+          const auto u8 = p.lexically_normal().generic_u8string();
+          std::string out;
+          out.reserve(u8.size() + 8);
+          for (char8_t ch : u8) {
+            const char c = static_cast<char>(ch);
+            if (c == '\\' || c == '"') out.push_back('\\');
+            out.push_back(c);
+          }
+          return out;
+        };
+        auto write_if_changed = [](const std::filesystem::path& dst, const std::string& content) {
+          std::error_code ec;
+          if (std::filesystem::is_regular_file(dst, ec) && !ec) {
+            std::ifstream in(dst, std::ios::binary);
+            if (in) {
+              std::string existing((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+              if (existing == content) return;
+            }
+          }
+          std::filesystem::create_directories(dst.parent_path(), ec);
+          std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+          if (out) out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        };
+        auto read_license_mask = [](const std::filesystem::path& hdr) -> uint32_t {
+          std::error_code ec;
+          if (!std::filesystem::is_regular_file(hdr, ec) || ec) return 0;
+          if (std::filesystem::file_size(hdr, ec) < 0x148 + 4 || ec) return 0;
+          std::ifstream in(hdr, std::ios::binary);
+          if (!in) return 0;
+          in.seekg(0x148);
+          uint8_t b[4]{};
+          if (!in.read(reinterpret_cast<char*>(b), 4)) return 0;
+          return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+                 (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        };
+        uint32_t registered_packs = 0;
         std::error_code dir_ec;
         for (const auto& entry : std::filesystem::directory_iterator(dlc_src, dir_ec)) {
           std::error_code e_ec;
@@ -155,23 +197,38 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
           const auto name = entry.path().filename().string();
           if (name.starts_with(".install-") || name.starts_with(".dlc-zip-")) continue;
           const auto dst_pack = dst_packs / entry.path().filename();
-          std::error_code rec_ec;
-          for (const auto& sub : std::filesystem::recursive_directory_iterator(
-                   entry.path(), std::filesystem::directory_options::skip_permission_denied, rec_ec)) {
-            std::error_code s_ec;
-            if (!sub.is_regular_file(s_ec)) continue;
-            const auto rel = std::filesystem::relative(sub.path(), entry.path(), s_ec);
-            if (!s_ec) sync_file(sub.path(), dst_pack / rel);
+          std::error_code eq_ec;
+          const bool same_dir = std::filesystem::exists(dst_pack, eq_ec) && !eq_ec &&
+                                std::filesystem::equivalent(entry.path(), dst_pack, eq_ec) &&
+                                !eq_ec;
+          if (!same_dir) {
+            std::error_code p_ec;
+            std::filesystem::create_directories(dst_pack, p_ec);
+            // Remove payload files copied by older builds now that the SDK mounts dlc_src in-place.
+            for (const auto& old_entry : std::filesystem::directory_iterator(dst_pack, p_ec)) {
+              std::error_code rm_ec;
+              std::filesystem::remove_all(old_entry.path(), rm_ec);
+            }
           }
           const auto src_hdr = dlc_src / (name + ".header");
           std::error_code h_ec;
+          uint32_t license_mask = 0;
           if (std::filesystem::is_regular_file(src_hdr, h_ec)) {
             sync_file(src_hdr, dst_headers / (name + ".header"));
+            license_mask = read_license_mask(src_hdr);
           }
-          ++synced_packs;
+          std::string manifest =
+              "title_id = 1297287356\n"
+              "content_type = 2\n";
+          if (license_mask != 0) {
+            manifest += "license_mask = " + std::to_string(license_mask) + "\n";
+          }
+          manifest += "source = \"" + escape_toml(entry.path()) + "\"\n";
+          write_if_changed(dst_headers / (name + ".package.toml"), manifest);
+          ++registered_packs;
         }
-        REXLOG_INFO("Crackdown2App: synced {} DLC pack(s) from '{}' -> '{}'",
-                    synced_packs, dlc_src.string(), dst_packs.string());
+        REXLOG_INFO("Crackdown2App: registered {} DLC pack(s) in-place from '{}' -> '{}'",
+                    registered_packs, dlc_src.string(), dst_packs.string());
       } else {
         REXLOG_INFO("Crackdown2App: no local dlc/ folder found (checked '{}', game_root='{}')",
                     exe_dlc.string(), game_root.string());
