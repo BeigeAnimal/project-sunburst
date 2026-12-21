@@ -881,13 +881,14 @@ std::atomic<uint32_t> g_tracked_opt_mv{0};
 std::atomic<int64_t> g_opt_last_draw_ms{0};
 std::atomic<uint32_t> g_tracked_social_mv{0};
 std::atomic<int64_t> g_social_last_draw_ms{0};
-// Floating world interaction prompts (Enter Vehicle [Y], Pick Up [B], Equip [X]).
-// Verified from crackdown2_314.log: Setup(text, btn_id) maps 0=A, 1=B, 2=Y, 3=X, and
-// aButton/bButton/xButton/yButton sit at local (26.50, 25.00), 28.6x28.6 inside a 1000x50 movie.
+// Floating world interaction prompts (Enter Vehicle [Y], Pick Up [B], Equip [X],
+// Call Helicopter [BACK]). Verified from crackdown2_314/318/325/326/330.log: Setup(text, btn_id)
+// maps 0=A (aButton), 1=B (bButton), 2=Y (yButton), 3=X (xButton), 4=BACK (bckButton, kMapHeli).
+// Button clips sit at local (26.50, 25.00) (bckButton at 25.90, 24.60) inside a 1000x50 movie.
 struct WorldPromptSlot {
   std::atomic<uint32_t> obj{0};
   std::atomic<uint32_t> mv{0};
-  std::atomic<int32_t> btn_id{-1};  // 0=A, 1=B, 2=Y, 3=X
+  std::atomic<int32_t> btn_id{-1};  // 0=A, 1=B, 2=Y, 3=X, 4=BACK
   std::atomic<int32_t> vp_x{0};
   std::atomic<int32_t> vp_y{0};
   std::atomic<int32_t> vp_w{1000};
@@ -2309,6 +2310,28 @@ bool StartsWith(const char* s, const char* pfx) {
   return std::strncmp(s, pfx, std::strlen(pfx)) == 0;
 }
 
+void ApplyWorldPromptNativeVis(PPCContext& ctx, uint8_t* base, uint32_t mv, int32_t bid,
+                               bool kbm) {
+  static constexpr const char* kBtns[5] = {
+      "aButton", "bButton", "yButton", "xButton", "bckButton",
+  };
+  if (kbm) {
+    for (const char* name : kBtns) {
+      char vp[32], ap[32];
+      std::snprintf(vp, sizeof(vp), "%s._visible", name);
+      std::snprintf(ap, sizeof(ap), "%s._alpha", name);
+      crackdown2::SetMovieBoolVar(ctx, base, mv, vp, false, 0);
+      crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 0.0, 0);
+    }
+  } else if (bid >= 0 && bid < 5) {
+    char vp[32], ap[32];
+    std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[bid]);
+    std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[bid]);
+    crackdown2::SetMovieBoolVar(ctx, base, mv, vp, true, 0);
+    crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 100.0, 0);
+  }
+}
+
 }  // namespace
 
 // Full volatile register save/restore for diagnostic GFxMovieView::GetVariable probes.
@@ -2626,7 +2649,7 @@ REX_HOOK_RAW(sub_822EF5F0) {
             const int32_t bid = slot.btn_id.load(std::memory_order_relaxed);
             const int64_t lrm = slot.last_render_ms.load(std::memory_order_relaxed);
             const float sa = slot.last_alpha.load(std::memory_order_relaxed);
-            if (bid < 0 || bid > 3 || lrm <= 0 || (now_ms - lrm) > 45 || sa <= 0.01f) continue;
+            if (bid < 0 || bid > 4 || lrm <= 0 || (now_ms - lrm) > 45 || sa <= 0.01f) continue;
             const int32_t vx = slot.vp_x.load(std::memory_order_relaxed);
             const int32_t vy = slot.vp_y.load(std::memory_order_relaxed);
             const int32_t vw = slot.vp_w.load(std::memory_order_relaxed);
@@ -2646,6 +2669,9 @@ REX_HOOK_RAW(sub_822EF5F0) {
             } else if (bid == 3) {
               mask = crackdown2::kBtnX;
               act = crackdown2::KbmAction::kSwapWeapon;
+            } else if (bid == 4) {
+              mask = 0x0020u /*kBtnBack*/;
+              act = crackdown2::KbmAction::kMapHeli;
             }
             const auto bind = crackdown2::KbmInput::Instance().GetBinding(act);
             crackdown2::PromptGlyphSubmit g{};
@@ -2682,7 +2708,7 @@ REX_HOOK_RAW(sub_822EF5F0) {
 }
 
 // CHudMovie::Invoke (sub_828D24C8): track floating world interaction prompts Setup(text, btn_id)
-// where 0=A, 1=B, 2=Y, 3=X, and context-sensitive control hint boxes (_root.controls<i>.icon),
+// where 0=A, 1=B, 2=Y, 3=X, 4=BACK, and context-sensitive control hint boxes (_root.controls<i>.icon),
 // hiding native Xbox button icons in KB&M mode.
 REX_HOOK_RAW(sub_828D24C8) {
   bool is_setup2 = false;
@@ -2704,7 +2730,7 @@ REX_HOOK_RAW(sub_828D24C8) {
         const double dv = std::bit_cast<double>(crackdown2::Load64(base, a1_ea + 8u));
         if (std::isfinite(dv)) {
           const int32_t iv = static_cast<int32_t>(std::lround(dv));
-          if (iv >= 0 && iv <= 3) {
+          if (iv >= 0 && iv <= 4) {
             is_setup2 = true;
             btn_id = iv;
           }
@@ -2869,22 +2895,7 @@ REX_HOOK_RAW(sub_828D24C8) {
     if (vtable && TraceValidGuest(vtable + 68u)) {
       TraceScopedRegs reg_guard(ctx);
       crackdown2::ScopedHostGfxFlag host_guard;
-      static constexpr const char* kBtns[4] = {"aButton", "bButton", "yButton", "xButton"};
-      if (kbm) {
-        for (int i = 0; i < 4; ++i) {
-          char vp[32], ap[32];
-          std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[i]);
-          std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[i]);
-          crackdown2::SetMovieBoolVar(ctx, base, mv, vp, false, 0);
-          crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 0.0, 0);
-        }
-      } else {
-        char vp[32], ap[32];
-        std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[btn_id]);
-        std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[btn_id]);
-        crackdown2::SetMovieBoolVar(ctx, base, mv, vp, true, 0);
-        crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 100.0, 0);
-      }
+      ApplyWorldPromptNativeVis(ctx, base, mv, btn_id, kbm);
     }
   }
 }
@@ -2916,27 +2927,12 @@ REX_HOOK_RAW(sub_828D2440) {
             crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
         const int32_t bid = slot.btn_id.load(std::memory_order_relaxed);
         if (slot.kbm_hidden.exchange(kbm, std::memory_order_relaxed) != kbm && mv && bid >= 0 &&
-            bid <= 3) {
+            bid <= 4) {
           const uint32_t vtable = TraceLoad32(base, mv);
           if (vtable && TraceValidGuest(vtable + 68u)) {
             TraceScopedRegs reg_guard(ctx);
             crackdown2::ScopedHostGfxFlag host_guard;
-            static constexpr const char* kBtns[4] = {"aButton", "bButton", "yButton", "xButton"};
-            if (kbm) {
-              for (int i = 0; i < 4; ++i) {
-                char vp[32], ap[32];
-                std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[i]);
-                std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[i]);
-                crackdown2::SetMovieBoolVar(ctx, base, mv, vp, false, 0);
-                crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 0.0, 0);
-              }
-            } else {
-              char vp[32], ap[32];
-              std::snprintf(vp, sizeof(vp), "%s._visible", kBtns[bid]);
-              std::snprintf(ap, sizeof(ap), "%s._alpha", kBtns[bid]);
-              crackdown2::SetMovieBoolVar(ctx, base, mv, vp, true, 0);
-              crackdown2::SetMovieNumberVar(ctx, base, mv, ap, 100.0, 0);
-            }
+            ApplyWorldPromptNativeVis(ctx, base, mv, bid, kbm);
           }
         }
         break;
