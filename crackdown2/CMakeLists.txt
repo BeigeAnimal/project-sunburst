@@ -49,6 +49,16 @@ endif()
 rexglue_setup_target(crackdown2)
 set_target_properties(crackdown2 PROPERTIES OUTPUT_NAME ProjectSunburst-Game)
 
+# Optional x86-64-v3 (AVX2/BMI2/FMA/LZCNT) for renderer and recompiled guest code.
+# Leaves xxHash untouched (it uses runtime DISPATCH=ON AVX2/SSE2 selection).
+option(CD2_ENABLE_X86_64_V3 "Build crackdown2 with -march=x86-64-v3 (AVX2/BMI2/FMA)" ON)
+if(CD2_ENABLE_X86_64_V3 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(crackdown2 PRIVATE -march=x86-64-v3)
+    if(TARGET crackdown2_recompiled)
+        target_compile_options(crackdown2_recompiled PRIVATE -march=x86-64-v3)
+    endif()
+endif()
+
 # XenosRecomp (reblue-XenosRecomp) runtime Xbox 360 shader translator + DXC
 set(XENOS_RECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/XenosRecomp")
 if(NOT TARGET fmt::fmt)
@@ -63,6 +73,7 @@ if(NOT TARGET Microsoft::DirectXShaderCompiler)
 endif()
 if(NOT TARGET xxHash::xxhash)
     set(XXHASH_BUILD_XXHSUM OFF CACHE BOOL "" FORCE)
+    set(DISPATCH ON CACHE BOOL "" FORCE)
     add_subdirectory("${XENOS_RECOMP_ROOT}/thirdparty/xxHash/cmake_unofficial" "${CMAKE_CURRENT_BINARY_DIR}/xenos_xxhash" EXCLUDE_FROM_ALL)
 endif()
 if(NOT TARGET smolv)

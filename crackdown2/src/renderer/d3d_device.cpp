@@ -16,6 +16,7 @@
 #endif
 
 #include <xxhash.h>
+#include <xxh_x86dispatch.h>
 
 #include "cd2_log.h"
 #include "prompt_glyphs.h"
@@ -28,6 +29,26 @@
 namespace crackdown2::renderer {
 
 namespace {
+
+// Opt-in verification of hardware dirty bitmasks (CDevice+0 / +8) via CD2_VERIFY_CB_DIRTY=1.
+bool VerifyCbDirtyEnabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    char* val = nullptr;
+    size_t len = 0;
+    bool on = false;
+    if (_dupenv_s(&val, &len, "CD2_VERIFY_CB_DIRTY") == 0 && val) {
+      on = (val[0] == '1');
+      std::free(val);
+    }
+    return on;
+#else
+    const char* val = std::getenv("CD2_VERIFY_CB_DIRTY");
+    return val && val[0] == '1';
+#endif
+  }();
+  return enabled;
+}
 
 // Opt-in stutter telemetry via CD2_PERF_LOG=1 (zero overhead when disabled).
 bool PerfLogEnabled() {
@@ -241,6 +262,46 @@ void CopySwap32Avx2(uint8_t* dst, const uint8_t* src, uint32_t byte_count) {
   }
   if (i < byte_count) {
     std::memcpy(dst + i, src + i, byte_count - i);
+  }
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2")))
+#endif
+void SwapDirtyChunksAvx2(uint8_t* dst, const uint8_t* src, uint64_t dirty_mask, uint32_t max_bytes) {
+  const __m256i mask = _mm256_setr_epi8(
+      3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+      3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+  while (dirty_mask != 0ull) {
+    const uint32_t c = static_cast<uint32_t>(__builtin_clzll(dirty_mask));
+    const uint32_t off = c << 6;
+    if (off >= max_bytes) break;
+    const uint64_t shifted = dirty_mask << c;
+    const uint32_t run = (shifted == ~0ull) ? (64u - c) : static_cast<uint32_t>(__builtin_clzll(~shifted));
+    const uint32_t end = std::min<uint32_t>(off + (run << 6), max_bytes);
+    for (uint32_t i = off; i + 64u <= end; i += 64u) {
+      __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+      __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_shuffle_epi8(v0, mask));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32), _mm256_shuffle_epi8(v1, mask));
+    }
+    dirty_mask = (c + run >= 64u) ? 0ull : (dirty_mask & (~0ull >> (c + run)));
+  }
+}
+
+void CopySwap32(void* dst, const void* src, uint32_t byte_count);
+
+void SwapDirtyChunks(uint8_t* dst, const uint8_t* src, uint64_t dirty_mask, uint32_t max_bytes) {
+  if (CpuHasAvx2()) {
+    SwapDirtyChunksAvx2(dst, src, dirty_mask, max_bytes);
+    return;
+  }
+  while (dirty_mask != 0ull) {
+    const uint32_t c = static_cast<uint32_t>(__builtin_clzll(dirty_mask));
+    const uint32_t off = c << 6;
+    if (off >= max_bytes) break;
+    CopySwap32(dst + off, src + off, 64u);
+    dirty_mask &= ~(0x8000000000000000ull >> c);
   }
 }
 
@@ -1404,8 +1465,9 @@ uint32_t NativeD3DDevice::CreateVertexBuffer(uint32_t length, uint32_t usage) {
   WriteBE32(guest_base_, obj + 24, (data & ~3u) | 3u);
   WriteBE32(guest_base_, obj + 28, (alloc_size + 3u) / 4u);
   vertex_buffers_[obj] = {obj, data, alloc_size, usage};
-  for (uint32_t k = 0; k < 4u; ++k) {
-    if (hot_vb_addr_[k] == obj) { hot_vb_addr_[k] = 0; hot_vb_ptr_[k] = nullptr; }
+  {
+    const size_t hvi = HotVbIndex(obj);
+    if (hot_vb_addr_[hvi] == obj) { hot_vb_addr_[hvi] = 0; hot_vb_ptr_[hvi] = nullptr; }
   }
   return obj;
 }
@@ -1767,8 +1829,9 @@ uint32_t NativeD3DDevice::ResourceRelease(uint32_t res_addr) {
     for (uint32_t k = 0; k < 5u; ++k) {
       if (hot_surf_addr_[k] == res_addr) { hot_surf_addr_[k] = 0; hot_surf_ptr_[k] = nullptr; }
     }
-    for (uint32_t k = 0; k < 4u; ++k) {
-      if (hot_vb_addr_[k] == res_addr) { hot_vb_addr_[k] = 0; hot_vb_ptr_[k] = nullptr; }
+    {
+      const size_t hvi = HotVbIndex(res_addr);
+      if (hot_vb_addr_[hvi] == res_addr) { hot_vb_addr_[hvi] = 0; hot_vb_ptr_[hvi] = nullptr; }
     }
     if (hot_ib_addr_ == res_addr) { hot_ib_addr_ = 0; hot_ib_ptr_ = nullptr; }
     pending_write_unlocks_.erase(res_addr);
@@ -1786,15 +1849,13 @@ void NativeD3DDevice::ResetFrameVFetchTable() {
 
 const GuestVertexBuffer* NativeD3DDevice::FindVertexBuffer(uint32_t vb_addr) {
   if (!vb_addr || vertex_buffers_.empty()) return nullptr;
-  for (uint32_t k = 0; k < 4u; ++k) {
-    if (hot_vb_addr_[k] == vb_addr && hot_vb_ptr_[k]) return hot_vb_ptr_[k];
-  }
+  const size_t hvi = HotVbIndex(vb_addr);
+  if (hot_vb_addr_[hvi] == vb_addr && hot_vb_ptr_[hvi]) return hot_vb_ptr_[hvi];
   auto it = vertex_buffers_.find(vb_addr);
   if (it == vertex_buffers_.end()) return nullptr;
   const GuestVertexBuffer* ptr = &it->second;
-  const uint32_t slot = hot_vb_cursor_++ & 3u;
-  hot_vb_addr_[slot] = vb_addr;
-  hot_vb_ptr_[slot] = ptr;
+  hot_vb_addr_[hvi] = vb_addr;
+  hot_vb_ptr_[hvi] = ptr;
   return ptr;
 }
 
@@ -3009,6 +3070,9 @@ void NativeD3DDevice::SetVertexShaderConstantF(uint32_t device_addr, uint32_t st
   if (dev) {
     std::memcpy(GuestVirtPtr(guest_base_, dev + CDeviceOffset::kVsConstants + start_reg * 16u),
                 src, count * 16u);
+    const uint32_t c0 = start_reg >> 2;
+    const uint32_t c1 = (start_reg + count - 1u) >> 2;
+    vs_dirty_bits_ |= (~0ull >> c0) & (~0ull << (63u - c1));
   } else {
     CopySwap32(&vs_const_f_[start_reg * 4], src, count * 16u);
   }
@@ -3024,6 +3088,9 @@ void NativeD3DDevice::SetPixelShaderConstantF(uint32_t device_addr, uint32_t sta
   if (dev) {
     std::memcpy(GuestVirtPtr(guest_base_, dev + CDeviceOffset::kPsConstants + start_reg * 16u),
                 src, count * 16u);
+    const uint32_t c0 = start_reg >> 2;
+    const uint32_t c1 = (start_reg + count - 1u) >> 2;
+    ps_dirty_bits_ |= (~0ull >> c0) & (~0ull << (63u - c1));
   } else {
     CopySwap32(&ps_const_f_[start_reg * 4], src, count * 16u);
   }
@@ -3558,7 +3625,7 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
                  (static_cast<uint64_t>(key.ds_fmt) << 49) ^
                  static_cast<uint64_t>(key.topo_type);
   const size_t hot_slot =
-      static_cast<size_t>((mix * 11400714819323198485ull) >> 54) & (kHotPsoSlots - 1u);
+      static_cast<size_t>((mix * 11400714819323198485ull) >> 52) & (kHotPsoSlots - 1u);
   auto& hot_entry = hot_pso_cache_[hot_slot];
   if (hot_entry.pso && hot_entry.key_size == sizeof(PsoKey) &&
       std::memcmp(&key, hot_entry.key_words, sizeof(PsoKey)) == 0) {
@@ -4173,7 +4240,10 @@ void NativeD3DDevice::FlushPsoLibrary() {
 }
 
 GuestTexture* NativeD3DDevice::ResolveTextureAlias(GuestTexture* tex) {
-  if (!tex || !tex->data_addr) return tex;
+  if (!tex || !tex->data_addr || resolved_by_data_addr_.empty()) return tex;
+  if (tex->data_addr < resolved_data_addr_min_ || tex->data_addr > resolved_data_addr_max_) {
+    return tex;
+  }
   auto rit = resolved_by_data_addr_.find(tex->data_addr);
   if (rit == resolved_by_data_addr_.end()) return tex;
   auto tit = textures_.find(rit->second);
@@ -4642,23 +4712,62 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
           ? (guest_base_ + device_guest_addr_ + CDeviceOffset::kPsConstants)
           : reinterpret_cast<const uint8_t*>(ps_const_f_.data());
 
+  uint8_t* dev_mut =
+      (device_guest_addr_ && guest_base_) ? (guest_base_ + device_guest_addr_) : nullptr;
+
   const uint32_t vs_need_bytes =
       std::min<uint32_t>(vs_sh->compiled->max_const_bytes, static_cast<uint32_t>(sizeof(vs_const_f_)));
   D3D12_GPU_VIRTUAL_ADDRESS vs_gpu_addr = 0;
-  {
-    auto& last = vs_cb_ring_[last_vs_cb_slot_];
-    if (last.frame == stat_swaps_ && last.bytes == vs_need_bytes &&
-        std::memcmp(vs_src_ptr, last.raw.data(), vs_need_bytes) == 0) {
-      vs_gpu_addr = last.gpu_addr;
+  if (dev_mut) {
+    uint64_t raw_vs_dirty = 0ull;
+    std::memcpy(&raw_vs_dirty, dev_mut, 8);
+    if (raw_vs_dirty != 0ull) {
+      vs_dirty_bits_ |= _byteswap_uint64(raw_vs_dirty);
+      std::memset(dev_mut, 0, 8);
+    }
+    const uint32_t n_chunks = (vs_need_bytes + 63u) >> 6;
+    const uint64_t need_mask =
+        (n_chunks == 0u) ? 0ull : ((n_chunks >= 64u) ? ~0ull : (~0ull << (64u - n_chunks)));
+    const uint64_t active_dirty = vs_dirty_bits_ & need_mask;
+    if (active_dirty == 0ull && vs_last_frame_ == stat_swaps_ &&
+        vs_last_need_bytes_ >= vs_need_bytes && vs_last_gpu_addr_) {
+      vs_gpu_addr = vs_last_gpu_addr_;
+      if (VerifyCbDirtyEnabled() && vs_need_bytes > 0u) {
+        alignas(32) uint8_t chk[256 * 16];
+        CopySwap32(chk, vs_src_ptr, vs_need_bytes);
+        if (std::memcmp(chk, vs_shadow_le_, vs_need_bytes) != 0) {
+          static bool warned = false;
+          if (!warned) {
+            warned = true;
+            REXLOG_ERROR("CB_DIRTY MISMATCH (VS): unhooked guest write missed CDevice+0!");
+          }
+          std::memcpy(vs_shadow_le_, chk, vs_need_bytes);
+          vs_gpu_addr = 0;
+        }
+      }
     } else {
-      const uint64_t h = XXH3_64bits(vs_src_ptr, vs_need_bytes);
+      SwapDirtyChunks(vs_shadow_le_, vs_src_ptr, active_dirty, sizeof(vs_shadow_le_));
+      vs_dirty_bits_ &= ~need_mask;
+      if (VerifyCbDirtyEnabled() && vs_need_bytes > 0u) {
+        alignas(32) uint8_t chk[256 * 16];
+        CopySwap32(chk, vs_src_ptr, vs_need_bytes);
+        if (std::memcmp(chk, vs_shadow_le_, vs_need_bytes) != 0) {
+          static bool warned = false;
+          if (!warned) {
+            warned = true;
+            REXLOG_ERROR("CB_DIRTY MISMATCH (VS dirty): unhooked guest write missed CDevice+0!");
+          }
+          std::memcpy(vs_shadow_le_, chk, vs_need_bytes);
+        }
+      }
+      const uint64_t h = XXH3_64bits(vs_shadow_le_, vs_need_bytes);
       const uint32_t hb = static_cast<uint32_t>(h) & 255u;
       const uint8_t hint = vs_cb_ht_[hb];
       if (hint != 0u) {
         const uint32_t k = hint - 1u;
         auto& s = vs_cb_ring_[k];
         if (s.frame == stat_swaps_ && s.bytes == vs_need_bytes && s.hash == h &&
-            std::memcmp(vs_src_ptr, s.raw.data(), vs_need_bytes) == 0) {
+            std::memcmp(vs_shadow_le_, s.raw.data(), vs_need_bytes) == 0) {
           vs_gpu_addr = s.gpu_addr;
           last_vs_cb_slot_ = k;
         }
@@ -4670,7 +4779,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
           const uint32_t k = h2 - 1u;
           auto& s = vs_cb_ring_[k];
           if (s.frame == stat_swaps_ && s.bytes == vs_need_bytes && s.hash == h &&
-              std::memcmp(vs_src_ptr, s.raw.data(), vs_need_bytes) == 0) {
+              std::memcmp(vs_shadow_le_, s.raw.data(), vs_need_bytes) == 0) {
             vs_gpu_addr = s.gpu_addr;
             last_vs_cb_slot_ = k;
             break;
@@ -4682,12 +4791,8 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         if (!vs_up.cpu_ptr) return false;
         const uint32_t idx = vs_cb_cursor_++ & (kVsCbRingSlots - 1u);
         auto& dst = vs_cb_ring_[idx];
-        if (dev_ptr) {
-          CopyRawAndSwap32(vs_up.cpu_ptr, dst.raw.data(), vs_src_ptr, vs_need_bytes);
-        } else {
-          std::memcpy(vs_up.cpu_ptr, vs_src_ptr, vs_need_bytes);
-          std::memcpy(dst.raw.data(), vs_src_ptr, vs_need_bytes);
-        }
+        std::memcpy(vs_up.cpu_ptr, vs_shadow_le_, vs_need_bytes);
+        std::memcpy(dst.raw.data(), vs_shadow_le_, vs_need_bytes);
         dst.frame = stat_swaps_;
         dst.hash = h;
         dst.bytes = vs_need_bytes;
@@ -4696,6 +4801,28 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         last_vs_cb_slot_ = idx;
         vs_cb_ht_[hb] = static_cast<uint8_t>(idx + 1u);
       }
+      vs_last_frame_ = stat_swaps_;
+      vs_last_need_bytes_ = vs_need_bytes;
+      vs_last_gpu_addr_ = vs_gpu_addr;
+    }
+  } else {
+    auto& last = vs_cb_ring_[last_vs_cb_slot_];
+    if (last.frame == stat_swaps_ && last.bytes == vs_need_bytes &&
+        std::memcmp(vs_src_ptr, last.raw.data(), vs_need_bytes) == 0) {
+      vs_gpu_addr = last.gpu_addr;
+    } else {
+      auto vs_up = backend.AllocateUpload(vs_need_bytes, 256);
+      if (!vs_up.cpu_ptr) return false;
+      const uint32_t idx = vs_cb_cursor_++ & (kVsCbRingSlots - 1u);
+      auto& dst = vs_cb_ring_[idx];
+      std::memcpy(vs_up.cpu_ptr, vs_src_ptr, vs_need_bytes);
+      std::memcpy(dst.raw.data(), vs_src_ptr, vs_need_bytes);
+      dst.frame = stat_swaps_;
+      dst.hash = 0;
+      dst.bytes = vs_need_bytes;
+      dst.gpu_addr = vs_up.gpu_addr;
+      vs_gpu_addr = vs_up.gpu_addr;
+      last_vs_cb_slot_ = idx;
     }
   }
 
@@ -4704,20 +4831,56 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
                                        static_cast<uint32_t>(sizeof(ps_const_f_)))
                   : 256u;
   D3D12_GPU_VIRTUAL_ADDRESS ps_gpu_addr = 0;
-  {
-    auto& last = ps_cb_ring_[last_ps_cb_slot_];
-    if (last.frame == stat_swaps_ && last.bytes == ps_need_bytes &&
-        std::memcmp(ps_src_ptr, last.raw.data(), ps_need_bytes) == 0) {
-      ps_gpu_addr = last.gpu_addr;
+  if (dev_mut) {
+    uint64_t raw_ps_dirty = 0ull;
+    std::memcpy(&raw_ps_dirty, dev_mut + 8, 8);
+    if (raw_ps_dirty != 0ull) {
+      ps_dirty_bits_ |= _byteswap_uint64(raw_ps_dirty);
+      std::memset(dev_mut + 8, 0, 8);
+    }
+    const uint32_t n_chunks = (ps_need_bytes + 63u) >> 6;
+    const uint64_t need_mask =
+        (n_chunks == 0u) ? 0ull : ((n_chunks >= 64u) ? ~0ull : (~0ull << (64u - n_chunks)));
+    const uint64_t active_dirty = ps_dirty_bits_ & need_mask;
+    if (active_dirty == 0ull && ps_last_frame_ == stat_swaps_ &&
+        ps_last_need_bytes_ >= ps_need_bytes && ps_last_gpu_addr_) {
+      ps_gpu_addr = ps_last_gpu_addr_;
+      if (VerifyCbDirtyEnabled() && ps_need_bytes > 0u) {
+        alignas(32) uint8_t chk[224 * 16];
+        CopySwap32(chk, ps_src_ptr, ps_need_bytes);
+        if (std::memcmp(chk, ps_shadow_le_, ps_need_bytes) != 0) {
+          static bool warned = false;
+          if (!warned) {
+            warned = true;
+            REXLOG_ERROR("CB_DIRTY MISMATCH (PS): unhooked guest write missed CDevice+8!");
+          }
+          std::memcpy(ps_shadow_le_, chk, ps_need_bytes);
+          ps_gpu_addr = 0;
+        }
+      }
     } else {
-      const uint64_t h = XXH3_64bits(ps_src_ptr, ps_need_bytes);
+      SwapDirtyChunks(ps_shadow_le_, ps_src_ptr, active_dirty, sizeof(ps_shadow_le_));
+      ps_dirty_bits_ &= ~need_mask;
+      if (VerifyCbDirtyEnabled() && ps_need_bytes > 0u) {
+        alignas(32) uint8_t chk[224 * 16];
+        CopySwap32(chk, ps_src_ptr, ps_need_bytes);
+        if (std::memcmp(chk, ps_shadow_le_, ps_need_bytes) != 0) {
+          static bool warned = false;
+          if (!warned) {
+            warned = true;
+            REXLOG_ERROR("CB_DIRTY MISMATCH (PS dirty): unhooked guest write missed CDevice+8!");
+          }
+          std::memcpy(ps_shadow_le_, chk, ps_need_bytes);
+        }
+      }
+      const uint64_t h = XXH3_64bits(ps_shadow_le_, ps_need_bytes);
       const uint32_t hb = static_cast<uint32_t>(h) & 255u;
       const uint8_t hint = ps_cb_ht_[hb];
       if (hint != 0u) {
         const uint32_t k = hint - 1u;
         auto& s = ps_cb_ring_[k];
         if (s.frame == stat_swaps_ && s.bytes == ps_need_bytes && s.hash == h &&
-            std::memcmp(ps_src_ptr, s.raw.data(), ps_need_bytes) == 0) {
+            std::memcmp(ps_shadow_le_, s.raw.data(), ps_need_bytes) == 0) {
           ps_gpu_addr = s.gpu_addr;
           last_ps_cb_slot_ = k;
         }
@@ -4729,7 +4892,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
           const uint32_t k = h2 - 1u;
           auto& s = ps_cb_ring_[k];
           if (s.frame == stat_swaps_ && s.bytes == ps_need_bytes && s.hash == h &&
-              std::memcmp(ps_src_ptr, s.raw.data(), ps_need_bytes) == 0) {
+              std::memcmp(ps_shadow_le_, s.raw.data(), ps_need_bytes) == 0) {
             ps_gpu_addr = s.gpu_addr;
             last_ps_cb_slot_ = k;
             break;
@@ -4741,12 +4904,8 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         if (!ps_up.cpu_ptr) return false;
         const uint32_t idx = ps_cb_cursor_++ & (kPsCbRingSlots - 1u);
         auto& dst = ps_cb_ring_[idx];
-        if (dev_ptr) {
-          CopyRawAndSwap32(ps_up.cpu_ptr, dst.raw.data(), ps_src_ptr, ps_need_bytes);
-        } else {
-          std::memcpy(ps_up.cpu_ptr, ps_src_ptr, ps_need_bytes);
-          std::memcpy(dst.raw.data(), ps_src_ptr, ps_need_bytes);
-        }
+        std::memcpy(ps_up.cpu_ptr, ps_shadow_le_, ps_need_bytes);
+        std::memcpy(dst.raw.data(), ps_shadow_le_, ps_need_bytes);
         dst.frame = stat_swaps_;
         dst.hash = h;
         dst.bytes = ps_need_bytes;
@@ -4755,6 +4914,28 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         last_ps_cb_slot_ = idx;
         ps_cb_ht_[hb] = static_cast<uint8_t>(idx + 1u);
       }
+      ps_last_frame_ = stat_swaps_;
+      ps_last_need_bytes_ = ps_need_bytes;
+      ps_last_gpu_addr_ = ps_gpu_addr;
+    }
+  } else {
+    auto& last = ps_cb_ring_[last_ps_cb_slot_];
+    if (last.frame == stat_swaps_ && last.bytes == ps_need_bytes &&
+        std::memcmp(ps_src_ptr, last.raw.data(), ps_need_bytes) == 0) {
+      ps_gpu_addr = last.gpu_addr;
+    } else {
+      auto ps_up = backend.AllocateUpload(ps_need_bytes, 256);
+      if (!ps_up.cpu_ptr) return false;
+      const uint32_t idx = ps_cb_cursor_++ & (kPsCbRingSlots - 1u);
+      auto& dst = ps_cb_ring_[idx];
+      std::memcpy(ps_up.cpu_ptr, ps_src_ptr, ps_need_bytes);
+      std::memcpy(dst.raw.data(), ps_src_ptr, ps_need_bytes);
+      dst.frame = stat_swaps_;
+      dst.hash = 0;
+      dst.bytes = ps_need_bytes;
+      dst.gpu_addr = ps_up.gpu_addr;
+      ps_gpu_addr = ps_up.gpu_addr;
+      last_ps_cb_slot_ = idx;
     }
   }
 
@@ -5138,56 +5319,53 @@ void NativeD3DDevice::BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd,
          stat_vfetch_slice_static_bytes_ >= 160ull * 1024ull * 1024ull) &&
         vfetch_slice_last_prune_frame_ != stat_swaps_) {
       vfetch_slice_last_prune_frame_ = stat_swaps_;
-      const size_t nbuckets = vfetch_slice_cache_.bucket_count();
-      if (nbuckets > 0u) {
-        if (vfetch_slice_prune_bucket_ >= nbuckets) vfetch_slice_prune_bucket_ = 0u;
-        uint32_t to_erase[64]{};
-        size_t erase_n = 0u;
-        const size_t scan_buckets = std::min<size_t>(nbuckets, 128u);
-        for (size_t bi = 0; bi < scan_buckets && erase_n < 64u; ++bi) {
-          const size_t b = (vfetch_slice_prune_bucket_ + bi) % nbuckets;
-          for (auto it = vfetch_slice_cache_.begin(b); it != vfetch_slice_cache_.end(b); ++it) {
-            const auto& e = it->second;
+      const size_t nslots = vfetch_slice_cache_.table.size();
+      if (nslots > 0u) {
+        if (vfetch_slice_prune_cursor_ >= nslots) vfetch_slice_prune_cursor_ = 0u;
+        size_t scanned = 0u;
+        size_t erased = 0u;
+        const size_t max_scan = std::min<size_t>(nslots, 512u);
+        size_t idx = vfetch_slice_prune_cursor_;
+        while (scanned < max_scan && erased < 64u) {
+          const auto slot = vfetch_slice_cache_.table[idx];
+          if (slot.idx_plus_1 != 0u) {
+            auto& e = vfetch_slice_cache_.pool[slot.idx_plus_1 - 1u];
             const bool prune_dyn = (!e.static_gpu_addr && stat_swaps_ > e.last_seen_frame + 120ull);
             const bool prune_promo = (e.static_gpu_addr && stat_swaps_ > e.last_seen_frame + 600ull);
             if (prune_dyn || prune_promo) {
-              to_erase[erase_n++] = it->first;
-              if (erase_n >= 64u) break;
-            }
-          }
-        }
-        vfetch_slice_prune_bucket_ = (vfetch_slice_prune_bucket_ + scan_buckets) % nbuckets;
-        for (size_t ei = 0; ei < erase_n; ++ei) {
-          const uint32_t ek = to_erase[ei];
-          auto eit = vfetch_slice_cache_.find(ek);
-          if (eit != vfetch_slice_cache_.end()) {
-            auto& e = eit->second;
-            if (e.static_gpu_addr) {
-              const uint32_t acap = e.arena_capacity ? e.arena_capacity : e.capacity;
-              stat_vfetch_slice_static_bytes_ -=
-                  std::min<uint64_t>(stat_vfetch_slice_static_bytes_, acap);
-              if (e.resource) {
-                backend.TrackFrameResource(std::move(e.resource));
-              } else {
-                for (const auto& a : static_buffer_arenas_) {
-                  if (e.static_gpu_addr >= a.gpu_base &&
-                      e.static_gpu_addr < a.gpu_base + a.capacity) {
-                    retired_vfetch_slices_.push_back(
-                        {stat_swaps_, a.resource.Get(), e.static_gpu_addr - a.gpu_base,
-                         e.static_gpu_addr, e.arena_capacity ? e.arena_capacity : e.capacity});
-                    break;
+              const uint32_t ek = slot.key;
+              if (e.static_gpu_addr) {
+                const uint32_t acap = e.arena_capacity ? e.arena_capacity : e.capacity;
+                stat_vfetch_slice_static_bytes_ -=
+                    std::min<uint64_t>(stat_vfetch_slice_static_bytes_, acap);
+                if (e.resource) {
+                  backend.TrackFrameResource(std::move(e.resource));
+                } else {
+                  for (const auto& a : static_buffer_arenas_) {
+                    if (e.static_gpu_addr >= a.gpu_base &&
+                        e.static_gpu_addr < a.gpu_base + a.capacity) {
+                      retired_vfetch_slices_.push_back(
+                          {stat_swaps_, a.resource.Get(), e.static_gpu_addr - a.gpu_base,
+                           e.static_gpu_addr, e.arena_capacity ? e.arena_capacity : e.capacity});
+                      break;
+                    }
                   }
                 }
               }
+              auto& hs = hot_vf_slice_cache_[HotVfSliceIndex(ek)];
+              if (hs.idx_plus_1 == slot.idx_plus_1 || hs.key == ek) {
+                hs.key = 0;
+                hs.idx_plus_1 = 0;
+              }
+              vfetch_slice_cache_.EraseAtTableSlot(idx);
+              ++erased;
+              continue;  // backward-shift may have moved a new entry into idx
             }
-            auto& hs = hot_vf_slice_cache_[(ek ^ (ek >> 8) ^ (ek >> 16)) & 255u];
-            if (hs.entry == &e || hs.key == ek) {
-              hs.key = 0;
-              hs.entry = nullptr;
-            }
-            vfetch_slice_cache_.erase(eit);
           }
+          idx = (idx + 1u) & (nslots - 1u);
+          ++scanned;
         }
+        vfetch_slice_prune_cursor_ = idx;
       }
     }
   }
@@ -5492,14 +5670,14 @@ void NativeD3DDevice::BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd,
                 gpu_addr = fit->gpu_addr;
                 stream_bytes[s] = fit->bytes;
               } else if (!known_virtual && bytes <= 4u * 1024u * 1024u) {
-                auto& hs = hot_vf_slice_cache_[(fkey ^ (fkey >> 8) ^ (fkey >> 16)) & 255u];
-                VFetchSliceEntry* sl_ptr = (hs.entry && hs.key == fkey) ? hs.entry : nullptr;
-                if (!sl_ptr) {
-                  sl_ptr = &vfetch_slice_cache_[fkey];
+                auto& hs = hot_vf_slice_cache_[HotVfSliceIndex(fkey)];
+                uint32_t sl_idx_plus_1 = (hs.idx_plus_1 != 0u && hs.key == fkey) ? hs.idx_plus_1 : 0u;
+                if (sl_idx_plus_1 == 0u) {
+                  sl_idx_plus_1 = vfetch_slice_cache_.GetOrCreateIdxPlus1(fkey);
                   hs.key = fkey;
-                  hs.entry = sl_ptr;
+                  hs.idx_plus_1 = sl_idx_plus_1;
                 }
-                auto& sl = *sl_ptr;
+                auto& sl = vfetch_slice_cache_.pool[sl_idx_plus_1 - 1u];
                 const bool size_ok = (sl.capacity >= bytes && sl.capacity <= avail);
                 const uint32_t check_bytes = size_ok ? sl.capacity : bytes;
                 const uint64_t check_period = (sl.unchanged_frames < 8u)
@@ -6579,6 +6757,7 @@ void NativeD3DDevice::EndVertices(uint32_t device_addr) {
       std::memcpy(bv_live_vs_const_f_.data(), vs_cf_ptr, bv_live_vs_const_f_.size());
       std::memcpy(vs_cf_ptr, begin_vertices_.saved_vs_const_f.data(),
                   begin_vertices_.saved_vs_const_f.size());
+      vs_dirty_bits_ = ~0ull;
     }
     uint8_t* ps_cf_ptr = guest_base_ + reg_dev + CDeviceOffset::kPsConstants;
     if (std::memcmp(ps_cf_ptr, begin_vertices_.saved_ps_const_f.data(),
@@ -6587,6 +6766,7 @@ void NativeD3DDevice::EndVertices(uint32_t device_addr) {
       std::memcpy(bv_live_ps_const_f_.data(), ps_cf_ptr, bv_live_ps_const_f_.size());
       std::memcpy(ps_cf_ptr, begin_vertices_.saved_ps_const_f.data(),
                   begin_vertices_.saved_ps_const_f.size());
+      ps_dirty_bits_ = ~0ull;
     }
   }
   if (indexed) {
@@ -6619,10 +6799,12 @@ void NativeD3DDevice::EndVertices(uint32_t device_addr) {
     if (diff_vs_cf) {
       std::memcpy(guest_base_ + reg_dev + CDeviceOffset::kVsConstants, bv_live_vs_const_f_.data(),
                   bv_live_vs_const_f_.size());
+      vs_dirty_bits_ = ~0ull;
     }
     if (diff_ps_cf) {
       std::memcpy(guest_base_ + reg_dev + CDeviceOffset::kPsConstants, bv_live_ps_const_f_.data(),
                   bv_live_ps_const_f_.size());
+      ps_dirty_bits_ = ~0ull;
     }
   }
 }
@@ -7298,6 +7480,12 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
           auto rit = resolved_by_data_addr_.find(dst_tex->data_addr);
           if (rit == resolved_by_data_addr_.end() || rit->second != dest_tex_addr) {
             resolved_by_data_addr_[dst_tex->data_addr] = dest_tex_addr;
+            if (dst_tex->data_addr < resolved_data_addr_min_) {
+              resolved_data_addr_min_ = dst_tex->data_addr;
+            }
+            if (dst_tex->data_addr > resolved_data_addr_max_) {
+              resolved_data_addr_max_ = dst_tex->data_addr;
+            }
             alias_changed = true;
           }
         }
@@ -7414,6 +7602,12 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
             auto rit = resolved_by_data_addr_.find(dst_tex->data_addr);
             if (rit == resolved_by_data_addr_.end() || rit->second != dest_tex_addr) {
               resolved_by_data_addr_[dst_tex->data_addr] = dest_tex_addr;
+              if (dst_tex->data_addr < resolved_data_addr_min_) {
+                resolved_data_addr_min_ = dst_tex->data_addr;
+              }
+              if (dst_tex->data_addr > resolved_data_addr_max_) {
+                resolved_data_addr_max_ = dst_tex->data_addr;
+              }
               alias_changed = true;
             }
           }
@@ -9091,6 +9285,10 @@ void NativeD3DDevice::ApplyPendingResolutionChange() {
   rt_state_valid_ = false;
   last_rt_fast_.valid = false;
   last_pso_fast_.valid = false;
+  vs_dirty_bits_ = ~0ull;
+  ps_dirty_bits_ = ~0ull;
+  vs_last_frame_ = UINT64_MAX;
+  ps_last_frame_ = UINT64_MAX;
   REXLOG_INFO(
       "NativeD3DDevice: applied live graphics res={} aspect={} ({:.4f}, {}x{}) shadows={} ({:.2f}x)",
       GetResolutionPresetName(res_preset_), GetAspectRatioPresetName(aspect_preset_), target_aspect,

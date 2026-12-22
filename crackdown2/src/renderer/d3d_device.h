@@ -525,6 +525,8 @@ class NativeD3DDevice {
   // D3DTexture headers pointing at the same resolve buffer (e.g. UNORM write + GPUSIGN_BIAS read)
   // share the live GPU resolve target and its per-tile snapshots.
   std::unordered_map<uint32_t, uint32_t> resolved_by_data_addr_;
+  uint32_t resolved_data_addr_min_ = UINT32_MAX;
+  uint32_t resolved_data_addr_max_ = 0;
   uint64_t resolve_gen_counter_ = 0;
   uint64_t tex_resolve_seq_ = 0;
   GuestTexture* ResolveTextureAlias(GuestTexture* tex);
@@ -586,7 +588,7 @@ class NativeD3DDevice {
     size_t key_size = 0;
     ID3D12PipelineState* pso = nullptr;
   };
-  static constexpr size_t kHotPsoSlots = 1024;
+  static constexpr size_t kHotPsoSlots = 4096;
   HotPsoEntry hot_pso_cache_[kHotPsoSlots]{};
   struct LastPsoFast {
     bool valid = false;
@@ -618,10 +620,10 @@ class NativeD3DDevice {
     uint32_t raw_dw5 = 0;
     GuestTexture* ptr = nullptr;
   };
-  static constexpr size_t kHotTexSlots = 512;
+  static constexpr size_t kHotTexSlots = 2048;
   std::array<HotTexSlot, kHotTexSlots> hot_tex_cache_{};
   static size_t HotTexIndex(uint32_t addr) {
-    return static_cast<size_t>((addr * 2654435761u) >> 23) & (kHotTexSlots - 1u);
+    return static_cast<size_t>((addr * 2654435761u) >> 21) & (kHotTexSlots - 1u);
   }
   void InvalidateHotTex(uint32_t addr) {
     auto& slot = hot_tex_cache_[HotTexIndex(addr)];
@@ -659,10 +661,11 @@ class NativeD3DDevice {
   std::vector<PlacedTexHeap> tex_heaps_;
 
   struct SliceMinMaxCache {
+    static constexpr uint32_t kInlineCap = 4u;
     uint64_t last_key = UINT64_MAX;
     uint64_t last_val = 0;
-    uint64_t inline_keys[8]{};
-    uint64_t inline_vals[8]{};
+    uint64_t inline_keys[kInlineCap]{};
+    uint64_t inline_vals[kInlineCap]{};
     uint32_t inline_count = 0;
     struct Slot {
       uint64_t key = 0;  // empty iff (key & 0xFFFFFFFFull) == 0 (index_count > 0 for valid entries)
@@ -685,7 +688,7 @@ class NativeD3DDevice {
       }
       if (!overflow.empty()) {
         const size_t mask = overflow.size() - 1u;
-        size_t idx = static_cast<size_t>((key * 11400714819323198485ull) >> 48) & mask;
+        size_t idx = static_cast<size_t>((key * 11400714819323198485ull) >> 32) & mask;
         for (;;) {
           const auto& s = overflow[idx];
           if ((s.key & 0xFFFFFFFFull) == 0ull) return false;
@@ -709,7 +712,7 @@ class NativeD3DDevice {
           return;
         }
       }
-      if (inline_count < 8u) {
+      if (inline_count < kInlineCap) {
         inline_keys[inline_count] = key;
         inline_vals[inline_count] = val;
         ++inline_count;
@@ -749,7 +752,7 @@ class NativeD3DDevice {
       const size_t mask = new_cap - 1u;
       for (const auto& s : overflow) {
         if ((s.key & 0xFFFFFFFFull) == 0ull) continue;
-        size_t idx = static_cast<size_t>((s.key * 11400714819323198485ull) >> 48) & mask;
+        size_t idx = static_cast<size_t>((s.key * 11400714819323198485ull) >> 32) & mask;
         while ((nt[idx].key & 0xFFFFFFFFull) != 0ull) idx = (idx + 1u) & mask;
         nt[idx] = s;
       }
@@ -775,10 +778,15 @@ class NativeD3DDevice {
       uint64_t key = 0;
       uint32_t idx_plus_1 = 0;
     };
-    std::deque<CachedGpuBuffer> pool;  // pointer-stable across growth/rehash
+    static constexpr size_t kChunkSize = 256u;
+    std::vector<std::unique_ptr<std::array<CachedGpuBuffer, kChunkSize>>> chunks;
+    size_t count = 0;
     std::vector<Slot> table;
+    CachedGpuBuffer* At(size_t i) {
+      return &(*chunks[i >> 8])[i & (kChunkSize - 1u)];
+    }
     static size_t HashSlot(uint64_t key, size_t mask) {
-      return static_cast<size_t>((key * 11400714819323198485ull) >> 48) & mask;
+      return static_cast<size_t>((key * 11400714819323198485ull) >> 40) & mask;
     }
     CachedGpuBuffer* Find(uint64_t key) {
       if (table.empty()) return nullptr;
@@ -787,14 +795,14 @@ class NativeD3DDevice {
       for (;;) {
         const auto& s = table[idx];
         if (s.idx_plus_1 == 0u) return nullptr;
-        if (s.key == key) return &pool[s.idx_plus_1 - 1u];
+        if (s.key == key) return At(s.idx_plus_1 - 1u);
         idx = (idx + 1u) & mask;
       }
     }
     CachedGpuBuffer* GetOrCreate(uint64_t key) {
       if (table.empty()) {
         table.resize(256u);
-      } else if ((pool.size() + 1u) * 10u >= table.size() * 6u) {
+      } else if ((count + 1u) * 10u >= table.size() * 6u) {
         Rehash(table.size() * 2u);
       }
       const size_t mask = table.size() - 1u;
@@ -802,13 +810,17 @@ class NativeD3DDevice {
       for (;;) {
         auto& s = table[idx];
         if (s.idx_plus_1 == 0u) {
-          pool.emplace_back();
-          const uint32_t p = static_cast<uint32_t>(pool.size());
+          const size_t ci = count >> 8;
+          if (ci >= chunks.size()) {
+            chunks.push_back(std::make_unique<std::array<CachedGpuBuffer, kChunkSize>>());
+          }
+          CachedGpuBuffer* ptr = &(*chunks[ci])[count & (kChunkSize - 1u)];
+          ++count;
           s.key = key;
-          s.idx_plus_1 = p;
-          return &pool[p - 1u];
+          s.idx_plus_1 = static_cast<uint32_t>(count);
+          return ptr;
         }
-        if (s.key == key) return &pool[s.idx_plus_1 - 1u];
+        if (s.key == key) return At(s.idx_plus_1 - 1u);
         idx = (idx + 1u) & mask;
       }
     }
@@ -830,11 +842,11 @@ class NativeD3DDevice {
     uint64_t key = UINT64_MAX;
     CachedGpuBuffer* entry = nullptr;
   };
-  static constexpr size_t kHotBufSlots = 1024u;
+  static constexpr size_t kHotBufSlots = 4096u;
   std::array<HotBufSlot, kHotBufSlots> hot_ib_cache_{};
   std::array<HotBufSlot, kHotBufSlots> hot_vb_cache_{};
   CachedGpuBuffer* LookupStaticIb(uint64_t key) {
-    auto& slot = hot_ib_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 54)];
+    auto& slot = hot_ib_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 52)];
     if (slot.entry && slot.key == key) return slot.entry;
     CachedGpuBuffer* ptr = static_ib_cache_.GetOrCreate(key);
     slot.key = key;
@@ -842,7 +854,7 @@ class NativeD3DDevice {
     return ptr;
   }
   CachedGpuBuffer* LookupStaticVb(uint64_t key) {
-    auto& slot = hot_vb_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 54)];
+    auto& slot = hot_vb_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 52)];
     if (slot.entry && slot.key == key) return slot.entry;
     CachedGpuBuffer* ptr = static_vb_cache_.GetOrCreate(key);
     slot.key = key;
@@ -979,6 +991,17 @@ class NativeD3DDevice {
   std::array<PsCbSlot, kPsCbRingSlots> ps_cb_ring_{};
   std::array<ShCbSlot, kShCbRingSlots> sh_cb_ring_{};
   std::array<VfCbSlot, kVfCbRingSlots> vf_cb_ring_{};
+  // Per-frame dirty-chunk shadow state for Xbox 360 VS/PS float constants (CDevice+0 / +8).
+  uint64_t vs_dirty_bits_ = ~0ull;
+  uint64_t ps_dirty_bits_ = ~0ull;
+  alignas(32) uint8_t vs_shadow_le_[256 * 16]{};
+  alignas(32) uint8_t ps_shadow_le_[224 * 16]{};
+  uint64_t vs_last_frame_ = UINT64_MAX;
+  uint64_t ps_last_frame_ = UINT64_MAX;
+  uint32_t vs_last_need_bytes_ = 0;
+  uint32_t ps_last_need_bytes_ = 0;
+  D3D12_GPU_VIRTUAL_ADDRESS vs_last_gpu_addr_ = 0;
+  D3D12_GPU_VIRTUAL_ADDRESS ps_last_gpu_addr_ = 0;
   uint32_t last_vs_cb_slot_ = 0;
   uint32_t vs_cb_cursor_ = 0;
   uint32_t last_ps_cb_slot_ = 0;
@@ -997,9 +1020,12 @@ class NativeD3DDevice {
   std::array<uint32_t, 5> hot_surf_addr_{};  // 0..3 rotating color RTs, 4 = depth
   std::array<GuestSurface*, 5> hot_surf_ptr_{};
   uint32_t hot_surf_cursor_ = 0;
-  std::array<uint32_t, 4> hot_vb_addr_{};
-  std::array<const GuestVertexBuffer*, 4> hot_vb_ptr_{};
-  uint32_t hot_vb_cursor_ = 0;
+  static constexpr size_t kHotVbSlots = 256u;
+  std::array<uint32_t, kHotVbSlots> hot_vb_addr_{};
+  std::array<const GuestVertexBuffer*, kHotVbSlots> hot_vb_ptr_{};
+  static size_t HotVbIndex(uint32_t addr) {
+    return static_cast<size_t>((addr * 2654435761u) >> 24) & (kHotVbSlots - 1u);
+  }
   uint32_t hot_ib_addr_ = 0;
   const GuestIndexBuffer* hot_ib_ptr_ = nullptr;
   // Reusable scratch buffers for DrawVerticesUP(D3DPT_RECTLIST) and texture uploads.
@@ -1120,7 +1146,7 @@ class NativeD3DDevice {
   };
   struct HotVfSliceSlot {
     uint32_t key = 0;
-    VFetchSliceEntry* entry = nullptr;
+    uint32_t idx_plus_1 = 0;
   };
   struct RetiredVFetchSlice {
     uint64_t retire_frame = 0;
@@ -1129,11 +1155,88 @@ class NativeD3DDevice {
     D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
     uint32_t capacity = 0;
   };
-  std::unordered_map<uint32_t, VFetchSliceEntry> vfetch_slice_cache_;
-  std::array<HotVfSliceSlot, 256> hot_vf_slice_cache_{};
+  struct FlatVfSliceMap {
+    struct Slot {
+      uint32_t key = 0;
+      uint32_t idx_plus_1 = 0;
+    };
+    std::vector<VFetchSliceEntry> pool;
+    std::vector<uint32_t> free_list;
+    std::vector<Slot> table;
+    size_t count = 0;
+    static size_t HashSlot(uint32_t key, size_t mask) {
+      return static_cast<size_t>((static_cast<uint64_t>(key) * 11400714819323198485ull) >> 32) &
+             mask;
+    }
+    size_t size() const { return count; }
+    uint32_t GetOrCreateIdxPlus1(uint32_t key) {
+      if (table.empty()) {
+        table.resize(1024u);
+      } else if ((count + 1u) * 10u >= table.size() * 6u) {
+        Rehash(table.size() * 2u);
+      }
+      const size_t mask = table.size() - 1u;
+      size_t idx = HashSlot(key, mask);
+      for (;;) {
+        auto& s = table[idx];
+        if (s.idx_plus_1 == 0u) {
+          uint32_t pool_idx = 0u;
+          if (!free_list.empty()) {
+            pool_idx = free_list.back();
+            free_list.pop_back();
+            pool[pool_idx] = VFetchSliceEntry{};
+          } else {
+            pool_idx = static_cast<uint32_t>(pool.size());
+            pool.emplace_back();
+          }
+          ++count;
+          s.key = key;
+          s.idx_plus_1 = pool_idx + 1u;
+          return s.idx_plus_1;
+        }
+        if (s.key == key) return s.idx_plus_1;
+        idx = (idx + 1u) & mask;
+      }
+    }
+    void EraseAtTableSlot(size_t hole) {
+      const uint32_t pool_idx = table[hole].idx_plus_1 - 1u;
+      pool[pool_idx] = VFetchSliceEntry{};
+      free_list.push_back(pool_idx);
+      --count;
+      const size_t mask = table.size() - 1u;
+      size_t cur = (hole + 1u) & mask;
+      while (table[cur].idx_plus_1 != 0u) {
+        const size_t ideal = HashSlot(table[cur].key, mask);
+        if ((hole <= cur) ? (ideal <= hole || ideal > cur) : (ideal <= hole && ideal > cur)) {
+          table[hole] = table[cur];
+          hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+      }
+      table[hole] = {};
+    }
+    void Rehash(size_t new_cap) {
+      std::vector<Slot> nt(new_cap);
+      const size_t mask = new_cap - 1u;
+      for (const auto& s : table) {
+        if (s.idx_plus_1 == 0u) continue;
+        size_t idx = HashSlot(s.key, mask);
+        while (nt[idx].idx_plus_1 != 0u) idx = (idx + 1u) & mask;
+        nt[idx] = s;
+      }
+      table.swap(nt);
+    }
+  };
+  static constexpr size_t kHotVfSliceSlots = 4096u;
+  static size_t HotVfSliceIndex(uint32_t key) {
+    return static_cast<size_t>((static_cast<uint64_t>(key) * 11400714819323198485ull) >> 52) &
+           (kHotVfSliceSlots - 1u);
+  }
+  FlatVfSliceMap vfetch_slice_cache_;
+  std::array<HotVfSliceSlot, kHotVfSliceSlots> hot_vf_slice_cache_{};
   std::vector<RetiredVFetchSlice> retired_vfetch_slices_;
   std::vector<RetiredVFetchSlice> free_vfetch_slices_;
-  size_t vfetch_slice_prune_bucket_ = 0;
+  size_t vfetch_slice_prune_cursor_ = 0;
   uint64_t stat_vfetch_slice_static_bytes_ = 0;
   uint64_t vfetch_slice_last_prune_frame_ = UINT64_MAX;
 
