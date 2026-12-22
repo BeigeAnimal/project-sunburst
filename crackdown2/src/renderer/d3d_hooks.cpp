@@ -1442,6 +1442,989 @@ REX_HOOK_RAW(sub_82B8B6E0) {
   StoreBEVec4(base, out_addr + 48u, r3);
 }
 
+// Fast native replacement for sub_8278AC30 (frustum-cull + FLOAT16_4/RGB pack + draw pass).
+// Eliminates PPC VMX byte-swaps and per-item vector shuffles inside the inner culling loop.
+REX_HOOK_RAW(sub_8278AC30) {
+  using namespace crackdown2::renderer;
+  const uint32_t cam_pos_addr = ctx.r3.u32;
+  const uint32_t pass_desc = ctx.r4.u32;
+  const uint8_t flag_byte = static_cast<uint8_t>(ctx.r5.u32 & 0xFFu);
+
+  constexpr uint32_t kRingIdxAddr = 0x838010C0u;
+  constexpr uint32_t kVbPairAddr = 0x8377B0B0u;
+  constexpr uint32_t kCountAddr = 0x8388C650u;
+  constexpr uint32_t kEntry0Addr = 0x8388C6A0u;
+  constexpr uint32_t kViewIdxAddr = 0x8309CF28u;
+  constexpr uint32_t kPlaneCountAddr = 0x83800CB4u;
+  constexpr uint32_t kPlanesAddr = 0x8383F400u;
+  constexpr uint32_t kColorScaleAddr = 0x820F8CE4u;
+  constexpr uint32_t kConstOneAddr = 0x8208E84Cu;
+  constexpr uint32_t kConstZeroAddr = 0x820F7680u;
+  constexpr uint32_t kConstF26Addr = 0x820F8FD4u;
+  constexpr uint32_t kConstF29Addr = 0x820008C4u;
+  constexpr uint32_t kSlotIdxAddr = 0x83801168u;
+  constexpr uint32_t kRectsBaseAddr = 0x83096534u;
+  constexpr uint32_t kLoopCntBaseAddr = 0x820E6AD8u;
+  constexpr uint32_t kFallbackVecAddr = 0x83852A04u;
+  constexpr uint32_t kObj4292Addr = 0x838010C4u;
+  constexpr uint32_t kObj4296Addr = 0x838010C8u;
+
+  auto read_f32 = [&](uint32_t addr) -> float {
+    return std::bit_cast<float>(ReadBE32(base, addr));
+  };
+  auto write_f32 = [&](uint32_t addr, float v) {
+    WriteBE32(base, addr, std::bit_cast<uint32_t>(v));
+  };
+  auto pack_half = [](float v) -> uint32_t {
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t mag = bits & 0x7FFFFFFFu;
+    if (mag > 0x477FE000u) return sign | 0x7FFFu;
+    const uint32_t exp = mag >> 23;
+    if (exp <= 0x70u) return sign;
+    return sign | (((exp - 0x70u) << 10) + ((mag & 0x7FE000u) >> 13));
+  };
+  auto fctiwz_u32 = [](float v) -> uint32_t {
+    const double d = static_cast<double>(v);
+    if (std::isnan(d)) return 0x80000000u;
+    if (d >= 2147483647.0) return 0x7FFFFFFFu;
+    return static_cast<uint32_t>(static_cast<int32_t>(d));
+  };
+
+  const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+  const int32_t next_idx = static_cast<int32_t>(ReadBE32(base, kRingIdxAddr) + 1u) % 2;
+  const uint32_t ring_idx = static_cast<uint32_t>(next_idx);
+  WriteBE32(base, kRingIdxAddr, ring_idx);
+
+  const uint32_t vb_obj = ReadBE32(base, kVbPairAddr + ring_idx * 4u);
+  const uint32_t vb_off = ReadBE32(base, vb_obj + 24u) & 0xFFFFFFFCu;
+  const uint32_t vb_size = ReadBE32(base, vb_obj + 28u) & 0x03FFFFFCu;
+
+  const uint32_t saved_r1 = ctx.r1.u32;
+  const uint32_t saved_lr = static_cast<uint32_t>(ctx.lr);
+  ctx.r3.u64 = vb_obj;
+  ctx.r4.u64 = 10u;
+  ctx.r5.u64 = 0u;
+  ctx.r6.u64 = vb_off;
+  ctx.r7.u64 = 0u;
+  ctx.r8.u64 = vb_off;
+  ctx.r9.u64 = vb_size;
+  ctx.r10.u64 = 0u;
+  sub_82917780(ctx, base);
+  const uint32_t vb_base = ctx.r3.u32;
+
+  const float const_one = read_f32(kConstOneAddr);
+  const float const_zero = read_f32(kConstZeroAddr);
+  const int32_t count = static_cast<int32_t>(ReadBE32(base, kCountAddr));
+  uint32_t out_count = 0u;
+
+  if (count > 0) {
+    const float color_scale = read_f32(kColorScaleAddr);
+    const uint32_t view_idx = ReadBE32(base, kViewIdxAddr);
+    const int32_t plane_count = static_cast<int32_t>(ReadBE32(base, kPlaneCountAddr));
+    const float cam_x = read_f32(cam_pos_addr + 0u);
+    const float cam_y = read_f32(cam_pos_addr + 4u);
+    const float cam_z = read_f32(cam_pos_addr + 8u);
+
+    Vec4f planes_stack[16];
+    const bool use_stack_planes = (plane_count > 0 && plane_count <= 16);
+    if (use_stack_planes) {
+      for (int32_t p = 0; p < plane_count; ++p) {
+        planes_stack[p] = LoadBEVec4(base, kPlanesAddr + static_cast<uint32_t>(p) * 16u);
+      }
+    }
+
+    uint32_t cur = kEntry0Addr;
+    for (int32_t i = 0; i < count; ++i, cur += 128u) {
+      if (base[cur + 32u] == 0u) continue;
+      const uint32_t ptr_slot = cur - 48u;
+      const uint32_t ptr = (ptr_slot != 0u) ? ReadBE32(base, ptr_slot) : 0u;
+      Vec4f pos{};
+      Vec4f basis0{};
+      const uint32_t xform_obj = ptr + view_idx * 800u;
+      if (ptr != 0u && base[xform_obj + 201u] != 0u && (xform_obj + 128u) != 0u) {
+        const uint32_t mat_addr = xform_obj + 128u;
+        const Vec4f m0 = LoadBEVec4(base, mat_addr + 0u);
+        const Vec4f m1 = LoadBEVec4(base, mat_addr + 16u);
+        const Vec4f m2 = LoadBEVec4(base, mat_addr + 32u);
+        const Vec4f m3 = LoadBEVec4(base, mat_addr + 48u);
+        const Vec4f r0 = LoadBEVec4(base, cur - 32u);
+        const Vec4f r3 = LoadBEVec4(base, cur + 16u);
+        pos = {
+            r3.x * m0.x + r3.y * m1.x + r3.z * m2.x + m3.x,
+            r3.x * m0.y + r3.y * m1.y + r3.z * m2.y + m3.y,
+            r3.x * m0.z + r3.y * m1.z + r3.z * m2.z + m3.z,
+            r3.x * m0.w + r3.y * m1.w + r3.z * m2.w + m3.w,
+        };
+        basis0 = {
+            r0.x * m0.x + r0.y * m1.x + r0.z * m2.x,
+            r0.x * m0.y + r0.y * m1.y + r0.z * m2.y,
+            r0.x * m0.z + r0.y * m1.z + r0.z * m2.z,
+            r0.x * m0.w + r0.y * m1.w + r0.z * m2.w,
+        };
+      } else {
+        pos = LoadBEVec4(base, cur + 16u);
+        basis0 = LoadBEVec4(base, cur - 32u);
+      }
+
+      const float len_sq = basis0.x * basis0.x + basis0.y * basis0.y + basis0.z * basis0.z;
+      const float radius = (len_sq == 0.0f) ? 0.0f : std::sqrt(len_sq);
+      const float neg_radius = -radius;
+
+      if (plane_count > 0) {
+        const Vec4f pl0 = use_stack_planes ? planes_stack[0] : LoadBEVec4(base, kPlanesAddr);
+        float min_d = pl0.x * pos.x + pl0.y * pos.y + pl0.z * pos.z + pl0.w;
+        for (int32_t p = 1; p < plane_count; ++p) {
+          const Vec4f pl = use_stack_planes
+                               ? planes_stack[p]
+                               : LoadBEVec4(base, kPlanesAddr + static_cast<uint32_t>(p) * 16u);
+          const float d = pl.x * pos.x + pl.y * pos.y + pl.z * pos.z + pl.w;
+          if (d < min_d) min_d = d;
+        }
+        if (neg_radius >= min_d) continue;
+      }
+
+      const uint32_t out_addr = vb_base + out_count * 12u;
+      if (out_count + 1u < 3249u) {
+        ++out_count;
+      } else {
+        out_count = 3249u;
+      }
+
+      const uint32_t dx_h = pack_half(pos.x - cam_x);
+      const uint32_t dy_h = pack_half(pos.y - cam_y);
+      const uint32_t dz_h = pack_half(pos.z - cam_z);
+      const uint32_t rd_h = pack_half(radius);
+      WriteBE32(base, out_addr + 0u, (dx_h << 16) | dy_h);
+      WriteBE32(base, out_addr + 4u, (dz_h << 16) | rd_h);
+
+      const float cr = read_f32(cur + 48u);
+      const float cg = read_f32(cur + 52u);
+      const float cb = read_f32(cur + 56u);
+      const uint32_t ir = fctiwz_u32(cr * color_scale) & 0xFFu;
+      const uint32_t ig = fctiwz_u32(cg * color_scale) & 0xFFu;
+      const uint32_t ib = fctiwz_u32(cb * color_scale) & 0xFFu;
+      WriteBE32(base, out_addr + 8u, (ir << 16) | (ig << 8) | ib);
+    }
+  }
+
+  const uint32_t unlock_vb_idx = ReadBE32(base, kRingIdxAddr);
+  const uint32_t unlock_vb_obj = ReadBE32(base, kVbPairAddr + unlock_vb_idx * 4u);
+  ctx.r3.u64 = unlock_vb_obj;
+  ctx.r4.u64 = ReadBE32(base, unlock_vb_obj + 24u) & 0xFFFFFFFCu;
+  ctx.r5.u64 = 0u;
+  sub_82917A80(ctx, base);
+
+  if (static_cast<int32_t>(out_count) > 0) {
+    if (flag_byte != 0u) {
+      const uint32_t v12028 = ReadBE32(base, dev + 12028u) | 0x40000000u;
+      WriteBE32(base, dev + 12028u, v12028);
+      const uint32_t fill =
+          (v12028 & 0x80000000u) ? ReadBE32(base, dev + 12024u) : 0x00010001u;
+      WriteBE32(base, dev + 10552u, fill);
+      WriteBE32(base, dev + 10584u, fill);
+      WriteBE32(base, dev + 10588u, fill);
+      WriteBE32(base, dev + 10592u, fill);
+      OrBE64(base, dev + 16u, 1031ull);
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = 1u;
+      sub_8291BD98(ctx, base);
+      ctx.r4.u64 = 7u;
+      sub_8291BE28(ctx, base);
+      ctx.r4.u64 = 0u;
+      sub_8291BD18(ctx, base);
+      sub_82233300(ctx, base);
+      ctx.r4.u64 = 7u;
+      sub_8291BF38(ctx, base);
+      ctx.r4.u64 = 0u;
+      sub_8291BEB8(ctx, base);
+      ctx.r4.u64 = 0x40404040u;
+      sub_8291C0D8(ctx, base);
+    } else {
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = 10u;
+      sub_8291BD98(ctx, base);
+      ctx.r4.u64 = 7u;
+      sub_8291BE28(ctx, base);
+    }
+
+    WriteBE32(base, dev + 10548u, ReadBE32(base, dev + 10548u) & ~4u);
+    OrBE64(base, dev + 16u, 2048ull);
+    for (uint32_t k = 0; k < 4u; ++k) {
+      WriteBE32(base, dev + 2464u + k * 4u, ReadBE32(base, cam_pos_addr + k * 4u));
+    }
+    OrBE64(base, dev + 0u, 1ull << 55);
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = 28u;
+    ctx.r5.u64 = pass_desc + 128u;
+    ctx.r6.u64 = 4u;
+    ctx.r7.u64 = 1ull << 56;
+    sub_8291D338(ctx, base);
+
+    const uint32_t draw_vb_idx = ReadBE32(base, kRingIdxAddr);
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = 0u;
+    ctx.r5.u64 = ReadBE32(base, kVbPairAddr + draw_vb_idx * 4u);
+    ctx.r6.u64 = 0u;
+    ctx.r7.u64 = 12u;
+    ctx.r8.u64 = 1u;
+    sub_82282518(ctx, base);
+
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = ReadBE32(base, kObj4292Addr);
+    sub_82270A78(ctx, base);
+
+    WriteBE32(base, dev + 11992u, ReadBE32(base, kObj4296Addr));
+    OrBE64(base, dev + 16u, 0x00080000ull);
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = 0u;
+    ctx.r5.u64 = ReadBE32(base, pass_desc + 352u);
+    ctx.r6.u64 = 0x80000000u;
+    sub_8291B6E0(ctx, base);
+
+    sub_82787A18(ctx, base);
+    const uint32_t timer_cur = ctx.r3.u32;
+    const uint32_t slot_idx = ReadBE32(base, kSlotIdxAddr);
+    const float f28 = static_cast<float>(static_cast<int64_t>(timer_cur));
+    const uint32_t timer_prev = ReadBE32(base, kRectsBaseAddr + 32u + slot_idx * 4u);
+    const int32_t loop_cnt = static_cast<int32_t>(ReadBE32(base, kLoopCntBaseAddr + slot_idx * 4u));
+    const float f27 =
+        static_cast<float>(static_cast<int64_t>(static_cast<uint32_t>(timer_cur - timer_prev))) /
+        f28;
+
+    if (loop_cnt > 0) {
+      const float f26 = read_f32(kConstF26Addr);
+      const float f29 = read_f32(kConstF29Addr);
+      const uint32_t draw_verts = out_count * 4u;
+      for (int32_t j = 0; j < loop_cnt; ++j) {
+        const uint32_t ju = static_cast<uint32_t>(j);
+        ctx.r3.u64 = dev;
+        ctx.r4.u64 = 3u << (ju * 2u);
+        sub_82923730(ctx, base);
+
+        if (flag_byte != 0u) {
+          const uint32_t cur_slot = ReadBE32(base, kSlotIdxAddr);
+          const uint32_t rect_addr = kRectsBaseAddr + (cur_slot * 2u + ju) * 16u;
+          const uint32_t x0 = ReadBE32(base, rect_addr + 0u);
+          const uint32_t y0 = ReadBE32(base, rect_addr + 4u);
+          const uint32_t x1 = ReadBE32(base, rect_addr + 8u);
+          const uint32_t y1 = ReadBE32(base, rect_addr + 12u);
+
+          const uint32_t scratch_r1 = saved_r1 - 32u;
+          const uint32_t out_rect = scratch_r1 + 16u;
+          WriteBE32(base, out_rect + 0u, 0u);
+          WriteBE32(base, out_rect + 4u, 0u);
+          WriteBE32(base, out_rect + 8u, static_cast<uint32_t>(static_cast<int32_t>(x1 - x0) >> 1));
+          WriteBE32(base, out_rect + 12u,
+                    static_cast<uint32_t>(static_cast<int32_t>(y1 - y0) >> 1));
+          ctx.r1.u32 = scratch_r1;
+          ctx.r3.u64 = dev;
+          ctx.r4.u64 = out_rect;
+          sub_82312F38(ctx, base);
+          ctx.r1.u32 = saved_r1;
+
+          const uint32_t cur_dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+          write_f32(cur_dev + 2496u, f27 * f29);
+          write_f32(cur_dev + 2500u, (ju != 0u) ? f26 : const_zero);
+          write_f32(cur_dev + 2504u, const_zero);
+          write_f32(cur_dev + 2508u, const_zero);
+          OrBE64(base, cur_dev + 0u, 1ull << 54);
+
+          const uint32_t cur_slot2 = ReadBE32(base, kSlotIdxAddr);
+          const uint32_t rect_addr2 = kRectsBaseAddr + (cur_slot2 * 2u + ju) * 16u;
+          const int32_t h = static_cast<int32_t>(ReadBE32(base, rect_addr2 + 12u) -
+                                                 ReadBE32(base, rect_addr2 + 4u));
+          const float scale = f28 / static_cast<float>(static_cast<int64_t>(h));
+
+          float c0[4] = {
+              read_f32(pass_desc + 368u),
+              read_f32(pass_desc + 372u),
+              read_f32(pass_desc + 376u),
+              read_f32(pass_desc + 380u),
+          };
+          float c1[4] = {
+              read_f32(pass_desc + 384u),
+              read_f32(pass_desc + 388u),
+              read_f32(pass_desc + 392u),
+              read_f32(pass_desc + 396u),
+          };
+          if (ju != 0u) {
+            c0[3] -= const_one;
+            c1[3] -= const_one;
+          }
+          const uint32_t cur_dev2 = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+          for (uint32_t k = 0; k < 4u; ++k) {
+            write_f32(cur_dev2 + 2256u + k * 4u, c0[k] * scale);
+          }
+          OrBE64(base, cur_dev2 + 0u, 1ull << 58);
+          const uint32_t cur_dev3 = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+          for (uint32_t k = 0; k < 4u; ++k) {
+            write_f32(cur_dev3 + 2480u + k * 4u, c1[k] * scale);
+          }
+          OrBE64(base, cur_dev3 + 0u, 1ull << 55);
+
+          ctx.r3.u64 = dev;
+          ctx.r4.u64 = 0u;
+          ctx.r5.u64 = ReadBE32(base, ReadBE32(base, pass_desc + 360u) + ju * 4u);
+          ctx.r6.u64 = 0x80000000u;
+          sub_8291B6E0(ctx, base);
+
+          ctx.r3.u64 = dev;
+          ctx.r4.u64 = 1u;
+          ctx.r5.u64 = ReadBE32(base, ReadBE32(base, pass_desc + 364u) + ju * 4u);
+          ctx.r6.u64 = 0x40000000u;
+          sub_8291B6E0(ctx, base);
+        } else {
+          const uint32_t cur_dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+          const uint32_t src_vec = kFallbackVecAddr + ju * 16u;
+          for (uint32_t k = 0; k < 4u; ++k) {
+            write_f32(cur_dev + 2480u + k * 4u, read_f32(src_vec + k * 4u));
+          }
+          OrBE64(base, cur_dev + 0u, 1ull << 55);
+        }
+
+        ctx.r3.u64 = dev;
+        ctx.r4.u64 = 13u;
+        ctx.r5.u64 = 0u;
+        ctx.r6.u64 = 0u;
+        ctx.r7.u64 = draw_verts;
+        sub_829257F8(ctx, base);
+      }
+    }
+
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = 0u;
+    sub_82923730(ctx, base);
+    if (flag_byte != 0u) {
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = 0u;
+      sub_8291BFA8(ctx, base);
+    }
+  }
+
+  ctx.r1.u32 = saved_r1;
+  ctx.lr = saved_lr;
+  ctx.r3.u64 = 1u;
+}
+
+namespace crackdown2::renderer {
+namespace {
+
+inline float ReadBEF32(const uint8_t* base, uint32_t addr) {
+  return std::bit_cast<float>(ReadBE32(base, addr));
+}
+
+inline void WriteBEF32(uint8_t* base, uint32_t addr, float v) {
+  WriteBE32(base, addr, std::bit_cast<uint32_t>(v));
+}
+
+inline uint64_t ReadBE64Raw(const uint8_t* base, uint32_t addr) {
+  uint64_t v = 0;
+  std::memcpy(&v, base + addr, sizeof(v));
+  return std::byteswap(v);
+}
+
+inline uint32_t NextFlareRng(uint8_t* base) {
+  constexpr uint32_t kRngAddr = 0x838FF74Cu;
+  const uint32_t seed = ReadBE32(base, kRngAddr) * 1103515245u + 12345u;
+  WriteBE32(base, kRngAddr, seed);
+  WriteBE32(base, kRngAddr + 4u, 0u);
+  return (seed >> 16) & 0x7FFFu;
+}
+
+inline uint16_t FctidzU16(float v) {
+  const double d = static_cast<double>(v);
+  int64_t i = 0;
+  if (std::isnan(d)) {
+    i = INT64_MIN;
+  } else if (d >= 0x1p63) {
+    i = INT64_MAX;
+  } else {
+    i = static_cast<int64_t>(d);
+  }
+  return static_cast<uint16_t>(static_cast<uint64_t>(i));
+}
+
+inline uint32_t FctidzU32(float v) {
+  const double d = static_cast<double>(v);
+  int64_t i = 0;
+  if (std::isnan(d)) {
+    i = INT64_MIN;
+  } else if (d >= 0x1p63) {
+    i = INT64_MAX;
+  } else {
+    i = static_cast<int64_t>(d);
+  }
+  return static_cast<uint32_t>(static_cast<uint64_t>(i));
+}
+
+inline float FlareSelectMin(float a, float b, float sel_lo, float sel_hi) {
+  const float diff = a - b;
+  const float s = (diff >= 0.0f) ? sel_hi : sel_lo;
+  return (s >= 0.0f) ? b : a;
+}
+
+inline uint32_t PackFlareColor(uint32_t c_be, float color_scale, const Vec4f& mul,
+                               const Vec4f& add, const Vec4f& neg_scale) {
+  const auto unpack = [](uint32_t ch, float m, float a) -> float {
+    return std::bit_cast<float>(0x3F800000u | (ch & 0xFFu)) * m + a;
+  };
+  const auto pack_lane = [](float v, float ns) -> uint32_t {
+    const float p = -(v * ns - 3.0f);
+    const uint32_t bits = std::bit_cast<uint32_t>(p);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u || (bits >> 31) != 0u) return 0u;
+    const int64_t k = static_cast<int64_t>(bits) - 0x40400000LL;
+    if (k <= 0) return 0u;
+    if (k >= 255) return 255u;
+    return static_cast<uint32_t>(k);
+  };
+  const float r = unpack((c_be >> 16) & 0xFFu, mul.x, add.x) * color_scale;
+  const float g = unpack((c_be >> 8) & 0xFFu, mul.y, add.y) * color_scale;
+  const float b = unpack(c_be & 0xFFu, mul.z, add.z) * color_scale;
+  const float a = color_scale;
+  return (pack_lane(a, neg_scale.w) << 24) | (pack_lane(r, neg_scale.x) << 16) |
+         (pack_lane(g, neg_scale.y) << 8) | pack_lane(b, neg_scale.z);
+}
+
+inline void Mat4AffineMul(const Vec4f a[4], const Vec4f b[4], Vec4f out[4]) {
+  for (int i = 0; i < 4; ++i) {
+    Vec4f r{
+        a[i].x * b[0].x + a[i].y * b[1].x + a[i].z * b[2].x,
+        a[i].x * b[0].y + a[i].y * b[1].y + a[i].z * b[2].y,
+        a[i].x * b[0].z + a[i].y * b[1].z + a[i].z * b[2].z,
+        a[i].x * b[0].w + a[i].y * b[1].w + a[i].z * b[2].w,
+    };
+    if (i == 3) {
+      r.x += b[3].x;
+      r.y += b[3].y;
+      r.z += b[3].z;
+      r.w += b[3].w;
+    }
+    out[i] = r;
+  }
+}
+
+inline void ComputeFlareWorldMat(const uint8_t* base, uint32_t obj, uint32_t view_idx,
+                                 Vec4f out[4]) {
+  Vec4f local[4] = {
+      LoadBEVec4(base, obj + 32u),
+      LoadBEVec4(base, obj + 48u),
+      LoadBEVec4(base, obj + 64u),
+      LoadBEVec4(base, obj + 80u),
+  };
+  const uint32_t parent = ReadBE32(base, obj + 16u);
+  if (parent != 0u) {
+    const uint32_t node = parent + view_idx * 800u;
+    if (base[node + 201u] != 0u && (node + 128u) != 0u) {
+      Vec4f pm[4] = {
+          LoadBEVec4(base, node + 128u),
+          LoadBEVec4(base, node + 144u),
+          LoadBEVec4(base, node + 160u),
+          LoadBEVec4(base, node + 176u),
+      };
+      Mat4AffineMul(local, pm, out);
+      return;
+    }
+  }
+  for (int i = 0; i < 4; ++i) out[i] = local[i];
+}
+
+inline Vec4f Normalize3ZeroSafe(const Vec4f& v) {
+  const float ls = v.x * v.x + v.y * v.y + v.z * v.z;
+  if (ls == 0.0f) return {0.0f, 0.0f, 0.0f, 0.0f};
+  const float inv = 1.0f / std::sqrt(ls);
+  return {v.x * inv, v.y * inv, v.z * inv, 0.0f};
+}
+
+inline void ApplyFlareLightAndMatrix(PPCContext& ctx, uint8_t* base, uint32_t obj, uint32_t def,
+                                     uint8_t enabled, float flicker, float pulse, float const_one) {
+  const uint32_t light = ReadBE32(base, obj + 100u);
+  if (!light) return;
+  const uint32_t vtbl = ReadBE32(base, light);
+  ctx.r3.u64 = light;
+  ctx.r4.u64 = enabled;
+  ctx.ctr.u64 = ReadBE32(base, vtbl + 8u);
+  REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+  if (!enabled) return;
+
+  const float c_scale = ReadBEF32(base, obj + 108u) * flicker;
+  const float mat_scale = ReadBEF32(base, obj + 104u) * pulse;
+
+  const uint32_t one_bits = std::bit_cast<uint32_t>(const_one);
+  const uint32_t c0_x = std::bit_cast<uint32_t>(ReadBEF32(base, def + 348u) * c_scale);
+  const uint32_t c0_y = std::bit_cast<uint32_t>(ReadBEF32(base, def + 352u) * c_scale);
+  const uint32_t c0_z = std::bit_cast<uint32_t>(ReadBEF32(base, def + 356u) * c_scale);
+  const uint32_t c1_x = std::bit_cast<uint32_t>(ReadBEF32(base, def + 332u) * c_scale);
+  const uint32_t c1_y = std::bit_cast<uint32_t>(ReadBEF32(base, def + 336u) * c_scale);
+  const uint32_t c1_z = std::bit_cast<uint32_t>(ReadBEF32(base, def + 340u) * c_scale);
+
+  ctx.r3.u64 = light;
+  ctx.r4.u64 = (static_cast<uint64_t>(c0_x) << 32) | c0_y;
+  ctx.r5.u64 = (static_cast<uint64_t>(c0_z) << 32) | one_bits;
+  ctx.r6.u64 = (static_cast<uint64_t>(c1_x) << 32) | c1_y;
+  ctx.r7.u64 = (static_cast<uint64_t>(c1_z) << 32) | one_bits;
+  const uint32_t light_vtbl = ReadBE32(base, light);
+  ctx.ctr.u64 = ReadBE32(base, light_vtbl + 4u);
+  REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
+
+  Vec4f dm[4] = {
+      LoadBEVec4(base, def + 208u),
+      LoadBEVec4(base, def + 224u),
+      LoadBEVec4(base, def + 240u),
+      LoadBEVec4(base, def + 256u),
+  };
+  for (int i = 0; i < 3; ++i) {
+    dm[i].x *= mat_scale;
+    dm[i].y *= mat_scale;
+    dm[i].z *= mat_scale;
+    dm[i].w *= mat_scale;
+  }
+  Vec4f om[4] = {
+      LoadBEVec4(base, obj + 32u),
+      LoadBEVec4(base, obj + 48u),
+      LoadBEVec4(base, obj + 64u),
+      LoadBEVec4(base, obj + 80u),
+  };
+  Vec4f out[4];
+  Mat4AffineMul(dm, om, out);
+  for (int i = 0; i < 4; ++i) {
+    StoreBEVec4(base, light + 32u + static_cast<uint32_t>(i) * 16u, out[i]);
+  }
+}
+
+inline float EvalFlareFlicker(uint8_t* base, uint32_t def, float dt, uint32_t now_ms,
+                              float ms_to_sec, double duty, float inv32767, float const_one) {
+  float flicker = const_one;
+  if (dt == 0.0f) return flicker;
+  if (base[def + 54u] != 0u) {
+    const float r1_f = static_cast<float>(NextFlareRng(base)) * inv32767;
+    const float r2_f = static_cast<float>(NextFlareRng(base)) * inv32767;
+    const float lo = ReadBEF32(base, def + 56u);
+    const float hi = ReadBEF32(base, def + 60u);
+    const float thr = std::fma(hi - lo, r1_f, lo);
+    if (r2_f < thr) {
+      const float r3_f = static_cast<float>(NextFlareRng(base)) * inv32767;
+      const float flo = ReadBEF32(base, def + 64u);
+      const float fhi = ReadBEF32(base, def + 68u);
+      flicker = std::fma(fhi - flo, r3_f, flo);
+    }
+  }
+  float blink = const_one;
+  if (base[def + 92u] != 0u) {
+    const float period = ReadBEF32(base, def + 96u);
+    const float t_sec = static_cast<float>(static_cast<int64_t>(now_ms)) * ms_to_sec;
+    const float rem =
+        static_cast<float>(std::fmod(static_cast<double>(t_sec), static_cast<double>(period)));
+    if (static_cast<double>(rem) < static_cast<double>(period) * duty) {
+      blink = 0.0f;
+    }
+  }
+  return blink * flicker;
+}
+
+inline float EvalFlareFade(PPCContext& ctx, uint8_t* base, uint32_t obj, float dt, float dt_to_ms,
+                           float const_one) {
+  const uint8_t flags = base[obj + 123u];
+  if (flags & 0x08u) {
+    const uint16_t step = FctidzU16(dt * dt_to_ms);
+    const uint16_t next = static_cast<uint16_t>(ReadBE16(base, obj + 126u) + step);
+    WriteBE16(base, obj + 126u, next);
+    const uint16_t dur = ReadBE16(base, obj + 124u);
+    if (next > dur) {
+      base[obj + 123u] = static_cast<uint8_t>(flags & ~0x08u);
+      WriteBE16(base, obj + 124u, 0u);
+      WriteBE16(base, obj + 126u, 0u);
+      ctx.r3.u64 = obj;
+      ctx.r4.u64 = 1u;
+      sub_827FB598(ctx, base);
+      return const_one;
+    }
+    ctx.r3.u64 = obj;
+    ctx.r4.u64 = 1u;
+    sub_827FB598(ctx, base);
+    WriteBE16(base, obj + 126u, next);
+    return static_cast<float>(static_cast<int32_t>(next)) /
+           static_cast<float>(static_cast<int32_t>(dur));
+  }
+  if (flags & 0x10u) {
+    const uint16_t step = FctidzU16(dt * dt_to_ms);
+    const uint16_t next = static_cast<uint16_t>(ReadBE16(base, obj + 126u) + step);
+    WriteBE16(base, obj + 126u, next);
+    const uint16_t dur = ReadBE16(base, obj + 124u);
+    if (next > dur) {
+      base[obj + 123u] = static_cast<uint8_t>((flags & ~0x10u) | 0x20u);
+      WriteBE16(base, obj + 126u, dur);
+      return 0.0f;
+    }
+    return const_one - static_cast<float>(static_cast<int32_t>(next)) /
+                           static_cast<float>(static_cast<int32_t>(dur));
+  }
+  return const_one;
+}
+
+inline float EvalFlarePulse(PPCContext& ctx, uint8_t* base, uint32_t obj, uint32_t def, float dt,
+                            float pulse_rev, float const_one, uint32_t scratch_r1) {
+  const uint32_t out_addr = scratch_r1 + 16u;
+  WriteBEF32(base, out_addr, const_one);
+  if (base[def + 72u] == 0u) return const_one;
+
+  const float dir = (base[obj + 123u] & 0x04u) ? const_one : pulse_rev;
+  const float rate = ReadBEF32(base, def + 88u) * dir;
+  float val = std::fma(rate, dt, ReadBEF32(base, obj + 112u));
+  WriteBEF32(base, obj + 112u, val);
+  const float lo = ReadBEF32(base, def + 80u);
+  const float hi = ReadBEF32(base, def + 84u);
+  if (val < lo) {
+    base[obj + 123u] |= 0x04u;
+    val = lo;
+    WriteBEF32(base, obj + 112u, val);
+  } else if (val > hi) {
+    base[obj + 123u] &= static_cast<uint8_t>(~0x04u);
+    val = hi;
+    WriteBEF32(base, obj + 112u, val);
+  }
+  ctx.r1.u32 = scratch_r1;
+  ctx.r3.u64 = out_addr;
+  ctx.r4.u64 = def + 80u;
+  ctx.r5.u64 = def + 84u;
+  ctx.r7.u64 = ReadBE32(base, def + 76u);
+  ctx.f1.f64 = static_cast<double>(val);
+  sub_82645F40(ctx, base);
+  ctx.r1.u32 = scratch_r1 + 32u;
+  return ReadBEF32(base, out_addr);
+}
+
+inline void EmitFlareQuad(uint8_t* base, uint32_t dst, const Vec4f& center, const Vec4f& rx,
+                          const Vec4f& ry, uint32_t c0, uint32_t c1, float u0, float v0, float du,
+                          float dv) {
+  const float u1 = u0 + du;
+  const float v1 = v0 + dv;
+  const auto write_v = [&](uint32_t off, float sx, float sy, float u, float v) {
+    WriteBEF32(base, dst + off + 0u, center.x + sx * rx.x + sy * ry.x);
+    WriteBEF32(base, dst + off + 4u, center.y + sx * rx.y + sy * ry.y);
+    WriteBEF32(base, dst + off + 8u, center.z + sx * rx.z + sy * ry.z);
+    WriteBE32(base, dst + off + 12u, c0);
+    WriteBE32(base, dst + off + 16u, c1);
+    WriteBEF32(base, dst + off + 20u, u);
+    WriteBEF32(base, dst + off + 24u, v);
+  };
+  write_v(0u, -1.0f, -1.0f, u0, v1);
+  write_v(28u, 1.0f, -1.0f, u1, v1);
+  write_v(56u, 1.0f, 1.0f, u1, v0);
+  write_v(84u, -1.0f, 1.0f, u0, v0);
+}
+
+}  // namespace
+}  // namespace crackdown2::renderer
+
+// Fast native replacement for sub_827FD3D0 (FlareManager::UpdateAndRender).
+// Eliminates MXCSR flush-mode thrashing, redundant BE vector shuffles, 32-branch mfcr selects,
+// and small math helper calls across all 4 flare loops.
+REX_HOOK_RAW(sub_827FD3D0) {
+  using namespace crackdown2::renderer;
+  const uint32_t mgr = ctx.r3.u32;
+  const uint32_t cam_ptr = ctx.r4.u32;
+  const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+  const uint32_t saved_dev_10836 = ReadBE32(base, dev + 10836u);
+  const uint32_t saved_r1 = ctx.r1.u32;
+  const uint32_t saved_lr = static_cast<uint32_t>(ctx.lr);
+  const uint32_t scratch_r1 = saved_r1 - 32u;
+
+  ctx.r3.u64 = mgr + 128u;
+  __imp__RtlEnterCriticalSection(ctx, base);
+
+  const float const_zero = ReadBEF32(base, 0x820F7680u);
+  const float const_one = ReadBEF32(base, 0x8208E84Cu);
+  float dt = const_zero;
+  if (ReadBE32(base, 0x832B6128u) != ReadBE32(base, 0x83A05C7Cu)) {
+    sub_827671D0(ctx, base);
+    dt = static_cast<float>(ctx.f1.f64);
+  }
+
+  uint32_t now_ms = 0u;
+  if (base[0x83800FB9u] != 0u) {
+    now_ms = ReadBE32(base, 0x8377ADD0u);
+  } else {
+    sub_82954E48(ctx, base);
+    now_ms = ctx.r3.u32;
+  }
+
+  uint32_t max_delay = 0u;
+  uint8_t toggled = 0u;
+  uint8_t is_night = 0u;
+  const uint32_t tod_ptr = ReadBE32(base, 0x83801030u);
+  if (tod_ptr != 0u) {
+    const float tod = ReadBEF32(base, tod_ptr + 632u);
+    const float lo = ReadBEF32(base, tod_ptr + 652u);
+    const float hi = ReadBEF32(base, tod_ptr + 656u);
+    const bool in_range = (tod > lo) && (tod < hi);
+    is_night = in_range ? 0u : 1u;
+    if (is_night != base[mgr + 17088u]) {
+      const float raw_d = ReadBEF32(base, tod_ptr + 644u) * ReadBEF32(base, 0x820F1D60u);
+      const uint32_t d_ms = FctidzU32(raw_d);
+      max_delay = (d_ms < 1000u) ? 1000u : d_ms;
+      base[mgr + 17088u] = is_night;
+      toggled = 1u;
+      WriteBE32(base, mgr + 17092u, now_ms);
+    }
+  }
+
+  const Vec4f cam_right = LoadBEVec4(base, cam_ptr + 0u);
+  const Vec4f cam_up = LoadBEVec4(base, cam_ptr + 16u);
+  const Vec4f cam_pos = LoadBEVec4(base, cam_ptr + 48u);
+
+  const uint32_t def_table = ReadBE32(base, 0x838FF768u + 4u);
+  const uint32_t view_idx = ReadBE32(base, 0x8309CF28u);
+  const double duty = std::bit_cast<double>(ReadBE64Raw(base, 0x820F8F70u));
+  const float inv32767 = ReadBEF32(base, 0x820F8D04u);
+  const float sel_lo = ReadBEF32(base, 0x820F8CE8u);
+  const float sel_hi = ReadBEF32(base, 0x820F8CECu);
+  const float dt_to_ms = ReadBEF32(base, 0x8213D7C4u);
+  const float ms_to_sec = ReadBEF32(base, 0x820EAE50u);
+  const float pulse_rev = ReadBEF32(base, 0x820E3404u);
+  const float occ_fade_thr = ReadBEF32(base, 0x820E9B9Cu);
+  const Vec4f unpack_mul = LoadBEVec4(base, 0x82001390u);
+  const Vec4f unpack_add = LoadBEVec4(base, 0x8211E7D0u);
+  const Vec4f pack_neg3 = LoadBEVec4(base, 0x82155200u);
+
+  const auto eval_enabled = [&](uint32_t obj, uint32_t def) -> uint8_t {
+    if (toggled != 0u && base[def + 53u] != 0u) {
+      const uint32_t r = NextFlareRng(base);
+      WriteBE32(base, obj + 116u, max_delay ? (r % max_delay) : 0u);
+    }
+    const uint32_t phase_base = ReadBE32(base, mgr + 17092u);
+    const uint32_t obj_delay = ReadBE32(base, obj + 116u);
+    const bool in_delay = now_ms < static_cast<uint32_t>(phase_base + obj_delay);
+    if (base[def + 52u] != 0u) return 1u;
+    return (static_cast<bool>(is_night) != in_delay) ? 1u : 0u;
+  };
+
+  // Loop 1: array1 (un-occluded lights)
+  uint32_t draw_count1 = 0u;
+  const int32_t count1 =
+      static_cast<int32_t>(ReadBE32(base, mgr + 160u) - (mgr + 160u) - 16u) >> 2;
+  for (int32_t i = 0; i < count1; ++i) {
+    const uint32_t obj = ReadBE32(base, mgr + 176u + static_cast<uint32_t>(i) * 4u);
+    const int32_t def_idx = static_cast<int8_t>(base[obj + 122u]);
+    const uint32_t def = ReadBE32(base, def_table + static_cast<uint32_t>(def_idx * 4));
+    const uint8_t enabled = eval_enabled(obj, def);
+    const int32_t occ_idx = static_cast<int16_t>(ReadBE16(base, obj + 120u));
+    const bool occ_valid = (occ_idx >= 0 && occ_idx < 512);
+    const bool is_occ =
+        occ_valid && (base[mgr + 17106u + static_cast<uint32_t>(occ_idx) * 12u] != 0u);
+    if (!is_occ && (base[obj + 123u] & 0x01u) && base[def + 100u] != 0u && enabled != 0u) {
+      base[obj + 123u] |= 0x40u;
+      ++draw_count1;
+      continue;
+    }
+    if (occ_valid) continue;
+    const float flicker = EvalFlareFlicker(base, def, dt, now_ms, ms_to_sec, duty, inv32767, const_one);
+    const float fade = EvalFlareFade(ctx, base, obj, dt, dt_to_ms, const_one);
+    const float pulse = EvalFlarePulse(ctx, base, obj, def, dt, pulse_rev, const_one, scratch_r1);
+    ApplyFlareLightAndMatrix(ctx, base, obj, def, enabled, flicker * fade, pulse, const_one);
+    ctx.r1.u32 = saved_r1;
+  }
+
+  // Loop 2: array2 (occlusion-queried lights)
+  uint32_t draw_count2 = 0u;
+  const int32_t count2 =
+      static_cast<int32_t>(ReadBE32(base, mgr + 15024u) - (mgr + 15024u) - 16u) >> 2;
+  for (int32_t i = 0; i < count2; ++i) {
+    const uint32_t obj = ReadBE32(base, mgr + 15040u + static_cast<uint32_t>(i) * 4u);
+    const int32_t def_idx = static_cast<int8_t>(base[obj + 122u]);
+    const uint32_t def = ReadBE32(base, def_table + static_cast<uint32_t>(def_idx * 4));
+    const uint8_t enabled = eval_enabled(obj, def);
+    const int32_t occ_idx = static_cast<int16_t>(ReadBE16(base, obj + 120u));
+    const bool occ_valid = (occ_idx >= 0 && occ_idx < 512);
+    if (!occ_valid) continue;
+    const uint32_t occ_entry = mgr + 17100u + static_cast<uint32_t>(occ_idx) * 12u;
+    const bool is_occ = (base[occ_entry + 6u] != 0u);
+    const float occ_fade = ReadBEF32(base, occ_entry);
+    if (is_occ && occ_fade >= occ_fade_thr && (base[obj + 123u] & 0x01u) &&
+        base[def + 100u] != 0u && enabled != 0u) {
+      base[obj + 123u] |= 0x40u;
+      ++draw_count2;
+      continue;
+    }
+    const float flicker = EvalFlareFlicker(base, def, dt, now_ms, ms_to_sec, duty, inv32767, const_one);
+    const float fade = EvalFlareFade(ctx, base, obj, dt, dt_to_ms, const_one);
+    const float pulse = EvalFlarePulse(ctx, base, obj, def, dt, pulse_rev, const_one, scratch_r1);
+    ApplyFlareLightAndMatrix(ctx, base, obj, def, enabled, flicker * fade, pulse, const_one);
+    ctx.r1.u32 = saved_r1;
+  }
+
+  // Loop 3: Emit array1 billboard quads
+  if (draw_count1 > 0u) {
+    WriteBE32(base, dev + 10548u, (ReadBE32(base, dev + 10548u) & ~0x70u) | 0x40u);
+    OrBE64(base, dev + 16u, 0x20800ull);
+    ctx.r1.u32 = saved_r1;
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = ReadBE32(base, 0x832B71B8u);
+    sub_8238ABF8(ctx, base);
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = 13u;
+    ctx.r5.u64 = draw_count1 * 4u;
+    ctx.r6.u64 = 28u;
+    sub_82925268(ctx, base);
+    uint32_t vb_addr = ctx.r3.u32;
+
+    if (vb_addr != 0u) {
+      const int32_t emit_cnt1 =
+          static_cast<int32_t>(ReadBE32(base, mgr + 160u) - (mgr + 160u) - 16u) >> 2;
+      for (int32_t i = 0; i < emit_cnt1; ++i) {
+        const uint32_t obj = ReadBE32(base, mgr + 176u + static_cast<uint32_t>(i) * 4u);
+        if ((base[obj + 123u] & 0x40u) == 0u) continue;
+        const int32_t occ_idx = static_cast<int16_t>(ReadBE16(base, obj + 120u));
+        if (occ_idx >= 0 && occ_idx < 512 &&
+            base[mgr + 17106u + static_cast<uint32_t>(occ_idx) * 12u] != 0u) {
+          continue;
+        }
+        base[obj + 123u] &= static_cast<uint8_t>(~0x40u);
+        const int32_t def_idx = static_cast<int8_t>(base[obj + 122u]);
+        const uint32_t def = ReadBE32(base, def_table + static_cast<uint32_t>(def_idx * 4));
+        const uint32_t c0_be = (ReadBE32(base, obj + 96u) != 0u) ? 0xFFFFFFFFu : ReadBE32(base, def + 156u);
+        const uint32_t c1_be = (ReadBE32(base, obj + 96u) != 0u) ? 0xFFFFFFFFu : ReadBE32(base, def + 160u);
+
+        Vec4f world[4];
+        ComputeFlareWorldMat(base, obj, view_idx, world);
+        const float def_fade = ReadBEF32(base, def + 116u);
+        const float obj_fade = ReadBEF32(base, obj + 108u);
+        const float min_fade = FlareSelectMin(def_fade, obj_fade, sel_lo, sel_hi);
+
+        const float flicker =
+            EvalFlareFlicker(base, def, dt, now_ms, ms_to_sec, duty, inv32767, const_one);
+        const float fade = EvalFlareFade(ctx, base, obj, dt, dt_to_ms, const_one);
+        const float pulse =
+            EvalFlarePulse(ctx, base, obj, def, dt, pulse_rev, const_one, scratch_r1);
+        const float fl_fade = flicker * fade;
+        ApplyFlareLightAndMatrix(ctx, base, obj, def, 1u, fl_fade, pulse, const_one);
+        ctx.r1.u32 = saved_r1;
+
+        const float color_scale = fl_fade * min_fade;
+        const uint32_t p_c0 = PackFlareColor(c0_be, color_scale, unpack_mul, unpack_add, pack_neg3);
+        const uint32_t p_c1 = PackFlareColor(c1_be, color_scale, unpack_mul, unpack_add, pack_neg3);
+        const float quad_scale = (pulse * ReadBEF32(base, def + 124u)) * ReadBEF32(base, obj + 104u);
+        const float sx = quad_scale * ReadBEF32(base, def + 104u);
+        const float sy = quad_scale * ReadBEF32(base, def + 108u);
+        const Vec4f rx{cam_right.x * sx, cam_right.y * sx, cam_right.z * sx, sx};
+        const Vec4f ry{cam_up.x * sy, cam_up.y * sy, cam_up.z * sy, sy};
+        EmitFlareQuad(base, vb_addr, world[3], rx, ry, p_c0, p_c1, ReadBEF32(base, def + 136u),
+                      ReadBEF32(base, def + 140u), ReadBEF32(base, def + 144u),
+                      ReadBEF32(base, def + 148u));
+        vb_addr += 112u;
+      }
+    }
+    WriteBE32(base, dev + 48u, ReadBE32(base, dev + 13652u));
+  }
+
+  // Restore D3D bias/zfunc unconditionally before Loop 4
+  ctx.r1.u32 = saved_r1;
+  ctx.r3.u64 = dev;
+  ctx.r4.u64 = saved_dev_10836;
+  sub_8238ABF8(ctx, base);
+  WriteBE32(base, dev + 10548u, ReadBE32(base, dev + 10548u) | 0x70u);
+  OrBE64(base, dev + 16u, 0x20800ull);
+
+  // Loop 4: Emit array2 billboard quads (with distance & directional cone fade)
+  if (draw_count2 > 0u) {
+    ctx.r3.u64 = dev;
+    ctx.r4.u64 = 13u;
+    ctx.r5.u64 = draw_count2 * 4u;
+    ctx.r6.u64 = 28u;
+    sub_82925268(ctx, base);
+    uint32_t vb_addr = ctx.r3.u32;
+
+    if (vb_addr != 0u) {
+      const int32_t emit_cnt2 =
+          static_cast<int32_t>(ReadBE32(base, mgr + 15024u) - (mgr + 15024u) - 16u) >> 2;
+      for (int32_t i = 0; i < emit_cnt2; ++i) {
+        const uint32_t obj = ReadBE32(base, mgr + 15040u + static_cast<uint32_t>(i) * 4u);
+        if ((base[obj + 123u] & 0x40u) == 0u) continue;
+        base[obj + 123u] &= static_cast<uint8_t>(~0x40u);
+        const int32_t def_idx = static_cast<int8_t>(base[obj + 122u]);
+        const uint32_t def = ReadBE32(base, def_table + static_cast<uint32_t>(def_idx * 4));
+        const float radius = ReadBEF32(base, def + 132u);
+        const float r_sq = radius * radius;
+        const uint8_t is_dir = base[def + 152u];
+        const uint32_t c0_be = (ReadBE32(base, obj + 96u) != 0u) ? 0xFFFFFFFFu : ReadBE32(base, def + 156u);
+        const uint32_t c1_be = (ReadBE32(base, obj + 96u) != 0u) ? 0xFFFFFFFFu : ReadBE32(base, def + 160u);
+
+        Vec4f world[4];
+        ComputeFlareWorldMat(base, obj, view_idx, world);
+        const Vec4f to_cam_raw{world[3].x - cam_pos.x, world[3].y - cam_pos.y,
+                               world[3].z - cam_pos.z, world[3].w - cam_pos.w};
+
+        const int32_t occ_idx = static_cast<int16_t>(ReadBE16(base, obj + 120u));
+        const float table_fade = ReadBEF32(base, mgr + 17100u + static_cast<uint32_t>(occ_idx) * 12u);
+        const float def_fade = ReadBEF32(base, def + 116u);
+        const float obj_fade = ReadBEF32(base, obj + 108u);
+        const float f10 = FlareSelectMin(table_fade, def_fade, sel_lo, sel_hi);
+        const float clamped_fade = FlareSelectMin(f10, obj_fade, sel_lo, sel_hi);
+
+        Vec4f axis = (base[def + 153u] != 0u)
+                         ? Vec4f{-world[1].x, -world[1].y, -world[1].z, 0.0f}
+                         : world[1];
+        axis = Normalize3ZeroSafe(axis);
+        const Vec4f to_cam = Normalize3ZeroSafe(to_cam_raw);
+        const float dot = to_cam.x * axis.x + to_cam.y * axis.y + to_cam.z * axis.z;
+
+        const float dist_sq = to_cam_raw.x * to_cam_raw.x + to_cam_raw.y * to_cam_raw.y +
+                              to_cam_raw.z * to_cam_raw.z;
+        const float size_max = ReadBEF32(base, def + 124u);
+        float size = size_max;
+        float dist_a = clamped_fade;
+        if (dist_sq < r_sq) {
+          const float t = dist_sq / r_sq;
+          float a_min = ReadBEF32(base, def + 112u);
+          if (a_min > clamped_fade) a_min = clamped_fade;
+          float s_min = ReadBEF32(base, def + 120u);
+          if (s_min > size_max) s_min = size_max;
+          size = std::fma((size_max - s_min) * t, t, s_min);
+          dist_a = std::fma((clamped_fade - a_min) * t, t, a_min);
+        }
+        if (is_dir != 0u) {
+          const float cone_lim = ReadBEF32(base, def + 128u);
+          if (dot > 0.0f) {
+            size = 0.0f;
+          } else if (dot > cone_lim) {
+            const float u = dot / cone_lim;
+            size = (u * u) * size;
+          }
+        }
+
+        const float flicker =
+            EvalFlareFlicker(base, def, dt, now_ms, ms_to_sec, duty, inv32767, const_one);
+        const float fade = EvalFlareFade(ctx, base, obj, dt, dt_to_ms, const_one);
+        const float pulse =
+            EvalFlarePulse(ctx, base, obj, def, dt, pulse_rev, const_one, scratch_r1);
+        const float fl_fade = flicker * fade;
+        ApplyFlareLightAndMatrix(ctx, base, obj, def, 1u, fl_fade, pulse, const_one);
+        ctx.r1.u32 = saved_r1;
+
+        const float color_scale = (fl_fade * dist_a) * clamped_fade;
+        const uint32_t p_c0 = PackFlareColor(c0_be, color_scale, unpack_mul, unpack_add, pack_neg3);
+        const uint32_t p_c1 = PackFlareColor(c1_be, color_scale, unpack_mul, unpack_add, pack_neg3);
+        const float quad_scale = (pulse * size) * ReadBEF32(base, obj + 104u);
+        const float sx = quad_scale * ReadBEF32(base, def + 104u);
+        const float sy = quad_scale * ReadBEF32(base, def + 108u);
+        const Vec4f rx{cam_right.x * sx, cam_right.y * sx, cam_right.z * sx, sx};
+        const Vec4f ry{cam_up.x * sy, cam_up.y * sy, cam_up.z * sy, sy};
+        EmitFlareQuad(base, vb_addr, world[3], rx, ry, p_c0, p_c1, ReadBEF32(base, def + 136u),
+                      ReadBEF32(base, def + 140u), ReadBEF32(base, def + 144u),
+                      ReadBEF32(base, def + 148u));
+        vb_addr += 112u;
+      }
+    }
+    WriteBE32(base, dev + 48u, ReadBE32(base, dev + 13652u));
+  }
+
+  ctx.r1.u32 = saved_r1;
+  ctx.r3.u64 = mgr + 128u;
+  __imp__RtlLeaveCriticalSection(ctx, base);
+  ctx.r1.u32 = saved_r1;
+  ctx.lr = saved_lr;
+}
+
 // Fast native replacement for sub_8266E3B8 (~27.2% of DrawIndexedVertices calls).
 // Also eliminates the inlined dead PM4 ring-buffer writes on null stream unbinds while
 // keeping NativeD3DDevice stream state and guest CDevice null-stream slots synchronized.

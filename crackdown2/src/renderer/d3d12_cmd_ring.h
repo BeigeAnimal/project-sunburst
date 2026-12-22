@@ -213,8 +213,9 @@ class SpscCmdRing {
  public:
   static constexpr size_t kCapacity = 16u * 1024u * 1024u;  // 16 MB (power of 2)
   static constexpr size_t kMask = kCapacity - 1u;
-  static constexpr uint64_t kPublishBatchBytes = 8192u;
+  static constexpr uint64_t kPublishBatchBytes = 32768u;
   static constexpr uint64_t kConsumeBatchBytes = 16384u;
+  static constexpr uint32_t Align8(uint32_t v) { return (v + 7u) & ~7u; }
 
   SpscCmdRing() = default;
   ~SpscCmdRing() { Destroy(); }
@@ -237,6 +238,7 @@ class SpscCmdRing {
     cached_write_pos_ = 0;
     read_pos_.store(0, std::memory_order_relaxed);
     consumer_waiting_.store(0, std::memory_order_relaxed);
+    if (buf_) UpdateFastBudget();
     return buf_ && consumer_event_ && producer_event_;
   }
 
@@ -250,47 +252,66 @@ class SpscCmdRing {
       producer_event_ = nullptr;
     }
     buf_.reset();
+    write_ptr_ = nullptr;
+    fast_remaining_ = 0;
   }
 
   uint8_t* Reserve(CmdOp op, uint32_t payload_bytes) {
     const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
-    const size_t offset = static_cast<size_t>(pending_write_pos_ & kMask);
-    const size_t tail_space = kCapacity - offset;
-    if (tail_space < total) {
-      WaitForSpace(tail_space);
-      auto* pad = reinterpret_cast<CmdPacketHeader*>(buf_.get() + offset);
-      pad->op = CmdOp::kWrapPad;
-      pad->payload_bytes = 0;
-      pending_write_pos_ += tail_space;
-      FlushProducer(false);
+    if (fast_remaining_ >= total) {
+      uint8_t* slot = write_ptr_;
+      const CmdPacketHeader hdr{op, static_cast<uint16_t>(payload_bytes)};
+      std::memcpy(slot, &hdr, sizeof(hdr));
+      return slot + sizeof(CmdPacketHeader);
     }
-    WaitForSpace(total);
-    uint8_t* slot = buf_.get() + static_cast<size_t>(pending_write_pos_ & kMask);
-    auto* hdr = reinterpret_cast<CmdPacketHeader*>(slot);
-    hdr->op = op;
-    hdr->payload_bytes = static_cast<uint16_t>(payload_bytes);
-    return slot + sizeof(CmdPacketHeader);
+    return ReserveSlow(op, payload_bytes, total);
   }
 
   void Commit(uint32_t payload_bytes, bool force_flush = false) {
     const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
+    if (!force_flush && fast_remaining_ >= total) {
+      write_ptr_ += total;
+      pending_write_pos_ += total;
+      fast_remaining_ -= total;
+      return;
+    }
     pending_write_pos_ += total;
     if (force_flush || (pending_write_pos_ - published_write_pos_) >= kPublishBatchBytes) {
       FlushProducer(force_flush);
     }
+    UpdateFastBudget();
   }
 
   template <typename T>
-  void Push(CmdOp op, const T& payload, bool force_flush = false) {
+  __forceinline void Push(CmdOp op, const T& payload, bool force_flush = false) {
     static_assert(std::is_trivially_copyable_v<T>);
-    uint8_t* dst = Reserve(op, static_cast<uint32_t>(sizeof(T)));
-    std::memcpy(dst, &payload, sizeof(T));
-    Commit(static_cast<uint32_t>(sizeof(T)), force_flush);
+    constexpr uint32_t kTotal =
+        Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + static_cast<uint32_t>(sizeof(T)));
+    if (!force_flush && fast_remaining_ >= kTotal) {
+      uint8_t* slot = write_ptr_;
+      const CmdPacketHeader hdr{op, static_cast<uint16_t>(sizeof(T))};
+      std::memcpy(slot, &hdr, sizeof(hdr));
+      std::memcpy(slot + sizeof(hdr), &payload, sizeof(T));
+      write_ptr_ = slot + kTotal;
+      pending_write_pos_ += kTotal;
+      fast_remaining_ -= kTotal;
+      return;
+    }
+    PushSlow(op, &payload, static_cast<uint32_t>(sizeof(T)), force_flush);
   }
 
-  void PushEmpty(CmdOp op, bool force_flush = false) {
-    (void)Reserve(op, 0u);
-    Commit(0u, force_flush);
+  __forceinline void PushEmpty(CmdOp op, bool force_flush = false) {
+    constexpr uint32_t kTotal = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)));
+    if (!force_flush && fast_remaining_ >= kTotal) {
+      uint8_t* slot = write_ptr_;
+      const CmdPacketHeader hdr{op, 0u};
+      std::memcpy(slot, &hdr, sizeof(hdr));
+      write_ptr_ = slot + kTotal;
+      pending_write_pos_ += kTotal;
+      fast_remaining_ -= kTotal;
+      return;
+    }
+    PushSlow(op, nullptr, 0u, force_flush);
   }
 
   void FlushProducer(bool /*force_wake*/ = false) {
@@ -301,6 +322,7 @@ class SpscCmdRing {
     if (consumer_waiting_.load(std::memory_order_relaxed) != 0u) {
       SetEvent(consumer_event_);
     }
+    UpdateFastBudget();
   }
 
   void WakeConsumer() {
@@ -316,7 +338,7 @@ class SpscCmdRing {
         if (local_read_pos_ == cached_write_pos_) {
           if (stop_flag.load(std::memory_order_acquire)) return false;
           bool got_data = false;
-          for (int i = 0; i < 2048; ++i) {
+          for (int i = 0; i < 512; ++i) {
             Pause();
             cached_write_pos_ = write_pos_.load(std::memory_order_acquire);
             if (local_read_pos_ != cached_write_pos_) {
@@ -370,11 +392,59 @@ class SpscCmdRing {
   }
 
  private:
-  static constexpr uint32_t Align8(uint32_t v) { return (v + 7u) & ~7u; }
   static inline void Pause() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
 #endif
+  }
+
+  void UpdateFastBudget() {
+    if (!buf_) {
+      write_ptr_ = nullptr;
+      fast_remaining_ = 0;
+      return;
+    }
+    const size_t off = static_cast<size_t>(pending_write_pos_ & kMask);
+    const size_t tail = kCapacity - off;
+    const size_t used = static_cast<size_t>(pending_write_pos_ - cached_read_pos_);
+    const size_t free_bytes = (used < kCapacity) ? (kCapacity - used) : 0u;
+    const size_t unpub = static_cast<size_t>(pending_write_pos_ - published_write_pos_);
+    const size_t batch = (unpub < kPublishBatchBytes) ? (kPublishBatchBytes - unpub) : 0u;
+    write_ptr_ = buf_.get() + off;
+    fast_remaining_ = std::min({tail, free_bytes, batch});
+  }
+
+  __declspec(noinline) uint8_t* ReserveSlow(CmdOp op, uint32_t payload_bytes, uint32_t total) {
+    const size_t offset = static_cast<size_t>(pending_write_pos_ & kMask);
+    const size_t tail_space = kCapacity - offset;
+    if (tail_space < total) {
+      WaitForSpace(tail_space);
+      auto* pad = reinterpret_cast<CmdPacketHeader*>(buf_.get() + offset);
+      pad->op = CmdOp::kWrapPad;
+      pad->payload_bytes = 0;
+      pending_write_pos_ += tail_space;
+      FlushProducer(false);
+    }
+    WaitForSpace(total);
+    uint8_t* slot = buf_.get() + static_cast<size_t>(pending_write_pos_ & kMask);
+    const CmdPacketHeader hdr{op, static_cast<uint16_t>(payload_bytes)};
+    std::memcpy(slot, &hdr, sizeof(hdr));
+    return slot + sizeof(CmdPacketHeader);
+  }
+
+  __declspec(noinline) void PushSlow(CmdOp op, const void* payload, uint32_t payload_bytes,
+                                     bool force_flush) {
+    const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
+    uint8_t* dst = ReserveSlow(op, payload_bytes, total);
+    if (payload && payload_bytes > 0) {
+      std::memcpy(dst, payload, payload_bytes);
+    }
+    pending_write_pos_ += total;
+    if (force_flush || (pending_write_pos_ - published_write_pos_) >= kPublishBatchBytes) {
+      FlushProducer(force_flush);
+    } else {
+      UpdateFastBudget();
+    }
   }
 
   void WaitForSpace(size_t needed) {
@@ -408,6 +478,8 @@ class SpscCmdRing {
   alignas(64) uint64_t pending_write_pos_ = 0;
   uint64_t published_write_pos_ = 0;
   uint64_t cached_read_pos_ = 0;
+  uint8_t* write_ptr_ = nullptr;
+  size_t fast_remaining_ = 0;
   std::atomic<uint64_t> write_pos_{0};
   std::atomic<uint32_t> producer_waiting_{0};
 
