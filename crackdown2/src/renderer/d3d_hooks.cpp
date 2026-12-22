@@ -397,8 +397,7 @@ void Hook_D3DDevice_EndTiling(uint32_t device_addr, uint32_t resolve_flags,
                               uint32_t clear_stencil, uint32_t params_addr) {
   auto& dev = NativeD3DDevice::Instance();
   dev.FlushPendingBeginVertices();
-  dev.pred_mask_ = 0;
-  dev.tiling_count_ = 0;
+  dev.EndTiling();
   if (dest_tex_addr) {
     dev.Resolve(device_addr, resolve_flags, resolve_rects_addr, dest_tex_addr, 0, 0, 0,
                 clear_color_addr, clear_z, clear_stencil, params_addr);
@@ -408,7 +407,7 @@ void Hook_D3DDevice_EndTiling(uint32_t device_addr, uint32_t resolve_flags,
 void Hook_D3DDevice_SetPredication(uint32_t /*device_addr*/, uint32_t mask) {
   auto& dev = NativeD3DDevice::Instance();
   dev.FlushPendingBeginVertices();
-  dev.pred_mask_ = mask;
+  dev.SetPredication(mask);
 }
 
 uint32_t Hook_D3DDevice_SetShaderGPRAllocation(uint32_t /*device_addr*/, uint32_t /*flags*/,

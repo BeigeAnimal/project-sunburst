@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -60,6 +61,43 @@ enum class CmdOp : uint16_t {
   kFinalizeNewTextureUpload,
   kRunCallback,
   kFenceSync,
+  // Tier 3 Phase B: high-level NativeD3DDevice packets executed on the replay worker.
+  kDevFirst,
+  kDevSetVsConstChunks = kDevFirst,
+  kDevSetPsConstChunks,
+  kDevSetTextures,
+  kDevSetTexHeaders,
+  kDevSetFetchConsts,
+  kDevSetDrawRegs,
+  kDevSetStreams,
+  kDevSetRenderTarget,
+  kDevSetDepthStencil,
+  kDevSetViewportFloat,
+  kDevSetScissor,
+  kDevBeginTiling,
+  kDevEndTiling,
+  kDevSetPredication,
+  kDevDraw,
+  kDevDrawIndexed,
+  kDevDrawVerticesUP,
+  kDevDrawIndexedVerticesUP,
+  kDevClear,
+  kDevClearF,
+  kDevResolve,
+  kDevSwapBlit,
+  kDevDrawPrompt,
+  kDevRegisterVb,
+  kDevRegisterIb,
+  kDevRegisterTex,
+  kDevRegisterSurf,
+  kDevRegisterDecl,
+  kDevRegisterShader,
+  kDevRegisterQuery,
+  kDevResourceRelease,
+  kDevInvalidateTex,
+  kDevInvalidateBuf,
+  kDevQueryIssue,
+  kDevSyncReset,
 };
 
 struct CmdPacketHeader {
@@ -207,8 +245,292 @@ struct CmdFenceSync {
   uint64_t sync_id;
 };
 
-// Single-producer, single-consumer lock-free byte ring for D3D12 command replay.
-// Batches producer write_pos_ publication every 8 KB to keep mfence/wake checks off per-draw cost.
+// Tier 3 Phase B packet payloads (all trivially copyable POD structs).
+struct CmdDevConstChunksHdr {
+  uint64_t dirty_mask;
+};
+
+struct CmdDevTextures {
+  uint32_t tex[20];
+};
+
+struct CmdDevTexHeadersHdr {
+  uint32_t slot_mask;
+};
+
+struct CmdDevFetchConsts {
+  uint32_t dw034[20 * 3];
+};
+
+struct CmdDevDrawRegs {
+  uint32_t vs;
+  uint32_t ps;
+  uint32_t decl;
+  uint32_t ib;
+  uint32_t bools[8];
+  uint32_t rb_color_mask;
+  uint32_t rb_blend_rgba[4];
+  uint32_t rb_stencil_rm_bf;
+  uint32_t rb_stencil_rm;
+  uint32_t rb_alpha_ref;
+  uint32_t rb_depth_ctrl;
+  uint32_t rb_blend[4];
+  uint32_t rb_color_ctrl;
+  uint32_t pa_su_sc_mode;
+  uint32_t pa_cl_vte;
+  uint32_t poly_scale;
+  uint32_t poly_offset;
+  uint32_t poly_clamp;
+  uint32_t scissor_test_en;
+};
+
+struct CmdDevStreamItem {
+  uint32_t vb_addr;
+  uint32_t offset;
+  uint32_t stride;
+};
+
+struct CmdDevStreams {
+  CmdDevStreamItem s[4];
+};
+
+struct CmdDevSetRenderTarget {
+  uint32_t index;
+  uint32_t surface_addr;
+  uint32_t rb_color_mask;
+  uint8_t reset_vp;
+  float vp_w;
+  float vp_h;
+};
+
+struct CmdDevSetDepthStencil {
+  uint32_t surface_addr;
+  uint8_t reset_vp;
+  float vp_w;
+  float vp_h;
+};
+
+struct CmdDevSetViewportFloat {
+  float x, y, w, h, min_z, max_z;
+};
+
+struct CmdDevSetScissor {
+  int32_t left, top, right, bottom;
+};
+
+struct CmdDevBeginTiling {
+  uint32_t flags;
+  uint32_t count;
+  LONG tile_rects[16][4];
+  uint8_t has_clear_col;
+  uint32_t clear_col_argb;
+  float clear_z;
+  uint32_t clear_stencil;
+};
+
+struct CmdDevDynSlice {
+  uint64_t pos;
+  uint32_t bytes;
+  uint32_t is_known_virtual;
+  uint32_t first_vtx;
+  uint32_t reserved;
+};
+
+struct CmdDevDraw {
+  uint32_t prim_type;
+  uint32_t start_vertex;
+  uint32_t vertex_count;
+  uint8_t dyn_vb_mask;
+  uint8_t vb_virt_mask;
+  uint8_t vb_meta_mask;
+  uint8_t pad0;
+  uint64_t dyn_end_pos;
+  CmdDevDynSlice dyn_vb[4];
+  uint32_t vb_data[4];
+  uint32_t vb_size[4];
+};
+
+struct CmdDevDrawIndexed {
+  uint32_t prim_type;
+  int32_t base_vertex;
+  uint32_t start_index;
+  uint32_t index_count;
+  uint32_t live_ib;
+  uint8_t dyn_ib;
+  uint8_t dyn_ib_is_32;
+  uint8_t dyn_ib_is_virtual;
+  uint8_t dyn_vb_mask;
+  uint8_t vb_virt_mask;
+  uint8_t vb_meta_mask;
+  uint8_t ib_is_32;
+  uint8_t ib_is_virt;
+  uint8_t ib_meta_valid;
+  uint8_t pad0[3];
+  uint64_t dyn_end_pos;
+  uint64_t dyn_ib_pos;
+  uint32_t dyn_ib_bytes;
+  uint32_t ib_data;
+  uint32_t ib_size;
+  CmdDevDynSlice dyn_vb[4];
+  uint32_t vb_data[4];
+  uint32_t vb_size[4];
+};
+
+struct CmdDevDrawUP {
+  uint32_t prim_type;
+  uint32_t vertex_count;
+  uint32_t stride;
+  uint64_t dyn_vb_pos;
+  uint32_t dyn_vb_bytes;
+  uint64_t dyn_end_pos;
+};
+
+struct CmdDevDrawIndexedUP {
+  uint32_t prim_type;
+  uint32_t min_vertex;
+  uint32_t num_vertices;
+  uint32_t index_count;
+  uint32_t index_format;
+  uint32_t stride;
+  uint64_t dyn_ib_pos;
+  uint32_t dyn_ib_bytes;
+  uint64_t dyn_vb_pos;
+  uint32_t dyn_vb_bytes;
+  uint64_t dyn_end_pos;
+};
+
+struct CmdDevClear {
+  uint32_t flags;
+  uint32_t color;
+  float z;
+  uint32_t stencil;
+};
+
+struct CmdDevClearF {
+  uint32_t flags;
+  uint32_t argb;
+  float z;
+  uint32_t stencil;
+};
+
+struct CmdDevResolve {
+  uint32_t flags;
+  uint8_t has_src_rect;
+  int32_t src_rect[4];
+  uint32_t dest_tex_addr;
+  uint8_t has_dest_point;
+  int32_t dest_point[2];
+  uint32_t dest_level;
+  uint32_t dest_slice;
+  uint8_t has_clear_color;
+  uint8_t has_dest_hdr;
+  float clear_color[4];
+  float clear_z;
+  uint32_t clear_stencil;
+  uint32_t dest_hdr[6];
+};
+
+struct CmdDevSwapBlit {
+  uint32_t front_buffer_addr;
+  uint64_t next_fence_val;
+};
+
+struct CmdDevDrawPrompt {
+  uint32_t group_id;
+};
+
+struct CmdDevRegisterVb {
+  uint32_t obj;
+  uint32_t data_addr;
+  uint32_t size_bytes;
+  uint32_t usage;
+  uint8_t owns_obj;
+  uint8_t owns_data;
+};
+
+struct CmdDevRegisterIb {
+  uint32_t obj;
+  uint32_t data_addr;
+  uint32_t size_bytes;
+  uint8_t is_32bit;
+  uint8_t owns_obj;
+  uint8_t owns_data;
+};
+
+struct CmdDevRegisterTex {
+  uint32_t obj;
+  uint32_t data_addr;
+  uint32_t width;
+  uint32_t height;
+  uint32_t depth;
+  uint32_t levels;
+  uint32_t xenos_format;
+  uint32_t dxgi_format;
+  uint32_t swizzle;
+  uint8_t endian;
+  uint8_t sign_mask;
+  uint8_t tiled;
+  uint8_t owns_obj;
+  uint8_t owns_data;
+  uint32_t data_bytes;
+};
+
+struct CmdDevRegisterSurf {
+  uint32_t obj;
+  uint32_t width;
+  uint32_t height;
+  uint32_t tile_height;
+  uint32_t xenos_format;
+  uint32_t dxgi_format;
+  uint8_t is_depth;
+  uint8_t owns_obj;
+};
+
+struct CmdDevRegisterDecl {
+  uint32_t obj;
+  uint8_t owns_obj;
+};
+
+struct CmdDevRegisterShader {
+  uint32_t obj;
+  uint8_t is_pixel;
+  uint8_t owns_obj;
+};
+
+struct CmdDevRegisterQuery {
+  uint32_t obj;
+  uint32_t type;
+  uint8_t owns_obj;
+};
+
+struct CmdDevResourceRelease {
+  uint32_t res_addr;
+  uint8_t is_query;
+};
+
+struct CmdDevInvalidateTex {
+  uint32_t tex_addr;
+  uint32_t new_data_addr;
+  uint8_t new_owns_data;
+  uint8_t set_data_addr;
+  uint32_t new_data_bytes;
+};
+
+struct CmdDevInvalidateBuf {
+  uint32_t data_addr;
+  uint8_t mark_dynamic;
+  uint32_t size_bytes;
+};
+
+struct CmdDevQueryIssue {
+  uint32_t query_addr;
+  uint32_t flags;
+};
+
+// Multi-producer, single-consumer command ring for D3D12 command replay.
+// Producer writes are serialized by producer_mutex_ because guest streaming threads call
+// Create*/Lock/Unlock/Release concurrently with the guest render thread; the single replay
+// worker consumes lock-free. Batches write_pos_ publication every 32 KB.
 class SpscCmdRing {
  public:
   static constexpr size_t kCapacity = 16u * 1024u * 1024u;  // 16 MB (power of 2)
@@ -222,6 +544,10 @@ class SpscCmdRing {
 
   SpscCmdRing(const SpscCmdRing&) = delete;
   SpscCmdRing& operator=(const SpscCmdRing&) = delete;
+
+  // Acquire the producer lock when pairing metadata updates with PushUnlocked().
+  // Never hold guest_meta_mutex_ / dev_reg_mutex_ while calling Push* (WaitForSpace may block).
+  std::unique_lock<std::mutex> LockProducer() { return std::unique_lock<std::mutex>(producer_mutex_); }
 
   bool Init() {
     if (buf_) return true;
@@ -257,33 +583,30 @@ class SpscCmdRing {
   }
 
   uint8_t* Reserve(CmdOp op, uint32_t payload_bytes) {
-    const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
-    if (fast_remaining_ >= total) {
-      uint8_t* slot = write_ptr_;
-      const CmdPacketHeader hdr{op, static_cast<uint16_t>(payload_bytes)};
-      std::memcpy(slot, &hdr, sizeof(hdr));
-      return slot + sizeof(CmdPacketHeader);
-    }
-    return ReserveSlow(op, payload_bytes, total);
+    producer_mutex_.lock();
+    uint8_t* ptr = ReserveUnlocked(op, payload_bytes);
+    if (!ptr) producer_mutex_.unlock();
+    return ptr;
   }
 
   void Commit(uint32_t payload_bytes, bool force_flush = false) {
-    const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
-    if (!force_flush && fast_remaining_ >= total) {
-      write_ptr_ += total;
-      pending_write_pos_ += total;
-      fast_remaining_ -= total;
-      return;
-    }
-    pending_write_pos_ += total;
-    if (force_flush || (pending_write_pos_ - published_write_pos_) >= kPublishBatchBytes) {
-      FlushProducer(force_flush);
-    }
-    UpdateFastBudget();
+    CommitUnlocked(payload_bytes, force_flush);
+    producer_mutex_.unlock();
   }
 
   template <typename T>
   __forceinline void Push(CmdOp op, const T& payload, bool force_flush = false) {
+    std::lock_guard<std::mutex> lock(producer_mutex_);
+    PushUnlocked(op, payload, force_flush);
+  }
+
+  __forceinline void PushEmpty(CmdOp op, bool force_flush = false) {
+    std::lock_guard<std::mutex> lock(producer_mutex_);
+    PushEmptyUnlocked(op, force_flush);
+  }
+
+  template <typename T>
+  __forceinline void PushUnlocked(CmdOp op, const T& payload, bool force_flush = false) {
     static_assert(std::is_trivially_copyable_v<T>);
     constexpr uint32_t kTotal =
         Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + static_cast<uint32_t>(sizeof(T)));
@@ -300,7 +623,7 @@ class SpscCmdRing {
     PushSlow(op, &payload, static_cast<uint32_t>(sizeof(T)), force_flush);
   }
 
-  __forceinline void PushEmpty(CmdOp op, bool force_flush = false) {
+  __forceinline void PushEmptyUnlocked(CmdOp op, bool force_flush = false) {
     constexpr uint32_t kTotal = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)));
     if (!force_flush && fast_remaining_ >= kTotal) {
       uint8_t* slot = write_ptr_;
@@ -314,15 +637,9 @@ class SpscCmdRing {
     PushSlow(op, nullptr, 0u, force_flush);
   }
 
-  void FlushProducer(bool /*force_wake*/ = false) {
-    if (pending_write_pos_ == published_write_pos_) return;
-    published_write_pos_ = pending_write_pos_;
-    write_pos_.store(published_write_pos_, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (consumer_waiting_.load(std::memory_order_relaxed) != 0u) {
-      SetEvent(consumer_event_);
-    }
-    UpdateFastBudget();
+  void FlushProducer(bool force_wake = false) {
+    std::lock_guard<std::mutex> lock(producer_mutex_);
+    FlushProducerLocked(force_wake);
   }
 
   void WakeConsumer() {
@@ -332,16 +649,16 @@ class SpscCmdRing {
   bool PopPacket(CmdPacketHeader& out_hdr, const uint8_t*& out_payload,
                  const std::atomic<bool>& stop_flag) {
     for (;;) {
-      if (local_read_pos_ == cached_write_pos_) {
+      if (static_cast<int64_t>(cached_write_pos_ - local_read_pos_) <= 0) {
         FlushConsumer();
         cached_write_pos_ = write_pos_.load(std::memory_order_acquire);
-        if (local_read_pos_ == cached_write_pos_) {
+        if (static_cast<int64_t>(cached_write_pos_ - local_read_pos_) <= 0) {
           if (stop_flag.load(std::memory_order_acquire)) return false;
           bool got_data = false;
           for (int i = 0; i < 512; ++i) {
             Pause();
             cached_write_pos_ = write_pos_.load(std::memory_order_acquire);
-            if (local_read_pos_ != cached_write_pos_) {
+            if (static_cast<int64_t>(cached_write_pos_ - local_read_pos_) > 0) {
               got_data = true;
               break;
             }
@@ -351,7 +668,7 @@ class SpscCmdRing {
             consumer_waiting_.store(1u, std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_seq_cst);
             cached_write_pos_ = write_pos_.load(std::memory_order_acquire);
-            if (local_read_pos_ == cached_write_pos_ &&
+            if (static_cast<int64_t>(cached_write_pos_ - local_read_pos_) <= 0 &&
                 !stop_flag.load(std::memory_order_acquire)) {
               WaitForSingleObject(consumer_event_, 2);
             }
@@ -398,6 +715,43 @@ class SpscCmdRing {
 #endif
   }
 
+  uint8_t* ReserveUnlocked(CmdOp op, uint32_t payload_bytes) {
+    const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
+    if (fast_remaining_ >= total) {
+      uint8_t* slot = write_ptr_;
+      const CmdPacketHeader hdr{op, static_cast<uint16_t>(payload_bytes)};
+      std::memcpy(slot, &hdr, sizeof(hdr));
+      return slot + sizeof(CmdPacketHeader);
+    }
+    return ReserveSlow(op, payload_bytes, total);
+  }
+
+  void CommitUnlocked(uint32_t payload_bytes, bool force_flush = false) {
+    const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
+    if (!force_flush && fast_remaining_ >= total) {
+      write_ptr_ += total;
+      pending_write_pos_ += total;
+      fast_remaining_ -= total;
+      return;
+    }
+    pending_write_pos_ += total;
+    if (force_flush || (pending_write_pos_ - published_write_pos_) >= kPublishBatchBytes) {
+      FlushProducerLocked(force_flush);
+    }
+    UpdateFastBudget();
+  }
+
+  void FlushProducerLocked(bool /*force_wake*/ = false) {
+    if (pending_write_pos_ == published_write_pos_) return;
+    published_write_pos_ = pending_write_pos_;
+    write_pos_.store(published_write_pos_, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (consumer_waiting_.load(std::memory_order_relaxed) != 0u) {
+      SetEvent(consumer_event_);
+    }
+    UpdateFastBudget();
+  }
+
   void UpdateFastBudget() {
     if (!buf_) {
       write_ptr_ = nullptr;
@@ -423,7 +777,7 @@ class SpscCmdRing {
       pad->op = CmdOp::kWrapPad;
       pad->payload_bytes = 0;
       pending_write_pos_ += tail_space;
-      FlushProducer(false);
+      FlushProducerLocked(false);
     }
     WaitForSpace(total);
     uint8_t* slot = buf_.get() + static_cast<size_t>(pending_write_pos_ & kMask);
@@ -441,7 +795,7 @@ class SpscCmdRing {
     }
     pending_write_pos_ += total;
     if (force_flush || (pending_write_pos_ - published_write_pos_) >= kPublishBatchBytes) {
-      FlushProducer(force_flush);
+      FlushProducerLocked(force_flush);
     } else {
       UpdateFastBudget();
     }
@@ -449,7 +803,7 @@ class SpscCmdRing {
 
   void WaitForSpace(size_t needed) {
     if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity) return;
-    FlushProducer(true);
+    FlushProducerLocked(true);
     cached_read_pos_ = read_pos_.load(std::memory_order_acquire);
     if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity) return;
 
@@ -475,7 +829,8 @@ class SpscCmdRing {
   HANDLE consumer_event_ = nullptr;
   HANDLE producer_event_ = nullptr;
 
-  alignas(64) uint64_t pending_write_pos_ = 0;
+  alignas(64) std::mutex producer_mutex_;
+  uint64_t pending_write_pos_ = 0;
   uint64_t published_write_pos_ = 0;
   uint64_t cached_read_pos_ = 0;
   uint8_t* write_ptr_ = nullptr;

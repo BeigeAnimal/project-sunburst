@@ -94,6 +94,7 @@ class D3D12Backend {
   static constexpr uint32_t kRtvHeapCapacity = 1024;
   static constexpr uint32_t kDsvHeapCapacity = 256;
   static constexpr uint32_t kUploadRingBytesPerFrame = 256 * 1024 * 1024;  // 256 MB
+  static constexpr uint32_t kUiUploadBytesPerFrame = 8 * 1024 * 1024;      // 8 MB reserved for guest UI/cursor
   static constexpr uint32_t kOcclusionQueryCapacity = 4096;
 
   static D3D12Backend& Instance();
@@ -108,6 +109,7 @@ class D3D12Backend {
   void SetPendingWindow(HWND hwnd, uint32_t width, uint32_t height);
   bool EnsureInitialized();
   bool IsInitialized() const { return initialized_.load(std::memory_order_acquire); }
+  bool device_lost() const { return device_lost_.load(std::memory_order_acquire); }
 
   void RequestResize(uint32_t width, uint32_t height);
   void SetDisplayMode(DisplayMode mode);
@@ -124,6 +126,15 @@ class D3D12Backend {
     std::lock_guard<std::mutex> lock(mutex_);
     pre_shutdown_cb_ = std::move(cb);
   }
+  void SetGuestHeapFreeCallback(std::function<void(uint32_t)> cb) {
+    std::lock_guard<std::mutex> lock(deferred_guest_free_mutex_);
+    guest_heap_free_cb_ = std::move(cb);
+  }
+  void DeferFreeGuestHeap(uint32_t addr);
+  using DevPacketHandler = std::function<void(const CmdPacketHeader&, const uint8_t*)>;
+  void SetDevPacketHandler(DevPacketHandler fn) {
+    dev_packet_handler_ = std::move(fn);
+  }
   D3D12ImmediateDrawer* cursor_drawer() const { return cursor_drawer_; }
   HWND hwnd() const { return hwnd_; }
 
@@ -133,6 +144,9 @@ class D3D12Backend {
   void WaitForGpuIdle();
   void DrainRenderThread();
   bool render_thread_enabled() const { return render_thread_enabled_; }
+  bool phase_b_enabled() const { return phase_b_enabled_; }
+  bool IsOnReplayWorker() const;
+  SpscCmdRing& cmd_ring() { return cmd_ring_; }
 
   // Upload ring allocation (256-byte aligned by default)
   UploadAllocation AllocateUpload(uint32_t size, uint32_t alignment = 256,
@@ -141,10 +155,10 @@ class D3D12Backend {
   // Hardware occlusion queries (per-frame heap + readback buffer, zero-stall async read)
   uint32_t AllocateOcclusionQuery(uint32_t& out_frame_idx, uint64_t& out_fence);
   ID3D12QueryHeap* current_occ_query_heap() const {
-    return frames_[frame_index_].occ_query_heap.Get();
+    return frames_[active_frame_slot()].occ_query_heap.Get();
   }
   ID3D12Resource* current_occ_readback() const {
-    return frames_[frame_index_].occ_readback.Get();
+    return frames_[active_frame_slot()].occ_readback.Get();
   }
   bool TryReadOcclusionQuery(uint32_t frame_idx, uint32_t slot, uint64_t fence_val,
                              uint64_t& out_samples) const;
@@ -164,7 +178,7 @@ class D3D12Backend {
   ID3D12Device* device() const { return device_.Get(); }
   ID3D12CommandQueue* queue() const { return queue_.Get(); }
   ID3D12GraphicsCommandList* cmd_list() const { return cmd_list_.Get(); }
-  ReplayCmdList* cmd() { return &cmd_recorder_; }
+  ReplayCmdList* cmd();
   ID3D12RootSignature* xenos_root_signature() const { return xenos_root_sig_.Get(); }
   ID3D12DescriptorHeap* srv_heap() const { return srv_heap_.Get(); }
   ID3D12DescriptorHeap* sampler_heap() const { return sampler_heap_.Get(); }
@@ -192,7 +206,11 @@ class D3D12Backend {
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   uint32_t frame_index() const { return frame_index_; }
-  bool frame_open() const { return frame_open_; }
+  uint32_t active_frame_slot() const;
+  bool frame_open() const { return IsOnReplayWorker() ? worker_frame_open_ : frame_open_; }
+  uint64_t pending_fence_value() const {
+    return IsOnReplayWorker() ? worker_pending_fence_val_ : next_fence_value_.load(std::memory_order_relaxed);
+  }
   uint64_t last_wait_us() const { return last_wait_us_.load(std::memory_order_relaxed); }
   uint64_t last_present_us() const { return last_present_us_.load(std::memory_order_relaxed); }
 
@@ -239,6 +257,7 @@ class D3D12Backend {
     uint8_t* upload_cpu_ptr = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS upload_gpu_base = 0;
     uint32_t upload_offset = 0;
+    uint32_t ui_upload_offset = 0;
     ID3D12Resource* overflow_buffer = nullptr;  // owned by transient_resources
     uint8_t* overflow_cpu_ptr = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS overflow_gpu_base = 0;
@@ -251,6 +270,7 @@ class D3D12Backend {
     uint32_t occ_cursor = 0;
     std::vector<ComPtr<ID3D12Resource>> transient_resources;
     std::vector<uint32_t> deferred_free_srvs;
+    std::vector<uint32_t> deferred_free_guest_addrs;
     std::array<uint64_t, static_cast<size_t>(UploadTag::kCount)> upload_bytes{};
     std::array<uint32_t, static_cast<size_t>(UploadTag::kCount)> upload_calls{};
   };
@@ -259,6 +279,7 @@ class D3D12Backend {
   std::atomic<bool> initialized_{false};
   std::atomic<bool> shutting_down_{false};
   std::atomic<bool> window_closing_{false};
+  std::atomic<bool> device_lost_{false};
   rex::ui::IUISystem* ui_system_ = nullptr;
   rex::gpu::IGraphicsSystem* graphics_system_ = nullptr;
   HWND hwnd_ = nullptr;
@@ -299,7 +320,8 @@ class D3D12Backend {
 
   ComPtr<ID3D12Fence> fence_;
   HANDLE fence_event_ = nullptr;
-  uint64_t next_fence_value_ = 1;
+  std::atomic<uint64_t> next_fence_value_{1};
+  uint64_t worker_pending_fence_val_ = 1;
   mutable std::atomic<uint64_t> last_completed_fence_{0};
   uint64_t GetCompletedFenceValue(uint64_t min_needed) const;
 
@@ -315,13 +337,16 @@ class D3D12Backend {
   uint32_t worker_frame_slot_ = 0;
   uint32_t worker_backbuffer_index_ = 0;
 
-  // Decoupled D3D12 command replay worker (Tier 3 Phase A; toggle via CD2_NO_RENDER_THREAD=1).
+  // Decoupled D3D12 command replay worker (Tier 3 Phase A/B; toggles: CD2_NO_RENDER_THREAD=1, CD2_NO_PHASE_B=1).
   bool render_thread_enabled_ = false;
+  bool phase_b_enabled_ = false;
   std::atomic<bool> worker_running_{false};
   std::atomic<bool> worker_stop_{false};
   std::thread worker_thread_;
   SpscCmdRing cmd_ring_;
   ReplayCmdList cmd_recorder_;
+  ReplayCmdList worker_cmd_recorder_;
+  DevPacketHandler dev_packet_handler_;
   HANDLE sync_event_ = nullptr;
   std::atomic<uint32_t> sync_waiting_{0};
   uint64_t guest_frame_seq_ = 0;
@@ -331,6 +356,11 @@ class D3D12Backend {
   std::atomic<uint64_t> worker_done_sync_seq_{0};
   std::vector<ComPtr<ID3D12Resource>> pending_transient_resources_;
   std::vector<uint32_t> pending_free_srvs_;
+  std::mutex pending_res_mutex_;
+  std::mutex upload_overflow_mutex_;
+  std::mutex deferred_guest_free_mutex_;
+  std::vector<uint32_t> pending_free_guest_addrs_;
+  std::function<void(uint32_t)> guest_heap_free_cb_;
   std::mutex cb_mutex_;
   std::deque<std::function<void(ID3D12GraphicsCommandList*)>> cb_queue_;
 

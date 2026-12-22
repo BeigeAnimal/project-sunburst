@@ -66,18 +66,25 @@ $cache = Get-Content (Join-Path $gameBuild 'CMakeCache.txt') -Raw
 if ($cache -notmatch '(?m)^CMAKE_BUILD_TYPE:STRING=Release\r?$') { throw 'Game build is not Release' }
 # The exe must be newer than every source file and SDK DLL, or the package would ship a stale build.
 $exe = Get-Item (Join-Path $gameBuild 'ProjectSunburst-Game.exe')
-foreach ($dll in 'rexruntime.dll','rexgpu-xenos.dll') {
-    if ((Get-FileHash (Join-Path $bin $dll)).Hash -ne (Get-FileHash (Join-Path $gameBuild $dll)).Hash) { throw "$dll in the game build differs from the SDK install; rebuild" }
+$runtimeDlls = Get-ChildItem -LiteralPath $gameBuild -File -Filter '*.dll' | Sort-Object Name
+if (-not $runtimeDlls) { throw 'No runtime DLLs found in game build directory' }
+foreach ($dll in $runtimeDlls) {
+    $sdkDll = Join-Path $bin $dll.Name
+    if ((Test-Path -LiteralPath $sdkDll -PathType Leaf) -and
+        ((Get-FileHash $sdkDll).Hash -ne (Get-FileHash $dll.FullName).Hash)) {
+        throw "$($dll.Name) in the game build differs from the SDK install; rebuild"
+    }
 }
 $newer = Get-ChildItem (Join-Path $repo 'crackdown2/src'), (Join-Path $repo 'crackdown2/config') -Recurse -File | Where-Object LastWriteTime -gt $exe.LastWriteTime
 if ($newer) { throw "Sources are newer than ProjectSunburst-Game.exe; run build-cd2.bat:`n$($newer.FullName -join "`n")" }
 
 New-Item -ItemType Directory -Path $stage | Out-Null
-# Fixed allowlist: never copy a build directory, game dump, generated sources or config.
+# Fixed allowlist: never copy a build directory, game dump, generated sources, DLC, logs or config.
+Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $stage $exe.Name)
+foreach ($dll in $runtimeDlls) {
+    Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $stage $dll.Name)
+}
 foreach ($file in @(
-    (Join-Path $gameBuild 'ProjectSunburst-Game.exe'),
-    (Join-Path $bin 'rexruntime.dll'),
-    (Join-Path $bin 'rexgpu-xenos.dll'),
     (Join-Path $repo 'tools/game-manifest.txt'),
     (Join-Path $repo 'tools/setup_game.py'),
     (Join-Path $repo 'tools/xiso_extract.py'),
@@ -90,10 +97,32 @@ foreach ($file in @(
     if ($name -eq 'beta-README.txt') { $name = 'README.txt' }
     Copy-Item -LiteralPath $file -Destination (Join-Path $stage $name)
 }
+$promptsSrc = Join-Path $gameBuild 'prompts/kbm'
+if (-not (Test-Path -LiteralPath $promptsSrc -PathType Container)) { throw "Missing package input: $promptsSrc" }
+$promptsDst = Join-Path $stage 'prompts/kbm'
+New-Item -ItemType Directory -Path $promptsDst -Force | Out-Null
+foreach ($item in Get-ChildItem -LiteralPath $promptsSrc -File | Where-Object { $_.Extension -eq '.png' -or $_.Name -eq 'LICENSE_KENNEY_CC0.txt' }) {
+    Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $promptsDst $item.Name)
+}
+$guideSrc = Join-Path $gameBuild 'rexglue_guide_assets'
+if (-not (Test-Path -LiteralPath $guideSrc -PathType Container)) { throw "Missing package input: $guideSrc" }
+foreach ($sub in 'keys','fonts','gamerpics','icons') {
+    $subSrc = Join-Path $guideSrc $sub
+    if (-not (Test-Path -LiteralPath $subSrc -PathType Container)) { throw "Missing package input: $subSrc" }
+    $subDst = Join-Path $stage "rexglue_guide_assets/$sub"
+    New-Item -ItemType Directory -Path $subDst -Force | Out-Null
+    foreach ($item in Get-ChildItem -LiteralPath $subSrc -File -Filter '*.inc') {
+        Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $subDst $item.Name)
+    }
+}
 
 $licenses = Join-Path $stage 'LICENSES'
 New-Item -ItemType Directory -Path $licenses | Out-Null
-Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $licenses 'Crackdown2Recomp.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $licenses 'ProjectSunburst.txt')
+$kenneyLicense = Join-Path $repo 'crackdown2/assets/prompts/kbm/LICENSE_KENNEY_CC0.txt'
+if (Test-Path -LiteralPath $kenneyLicense -PathType Leaf) {
+    Copy-Item -LiteralPath $kenneyLicense -Destination (Join-Path $licenses 'Kenney-Input-Prompts-CC0.txt')
+}
 Copy-Item -LiteralPath (Join-Path $sdk 'LICENSE') -Destination (Join-Path $licenses 'ReXGlue-and-Xenia.txt')
 foreach ($component in Get-ChildItem (Join-Path $sdk 'thirdparty') -Directory) {
     foreach ($notice in Get-ChildItem $component.FullName -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|COPYRIGHT|UNLICENSE)([.-].*)?$' }) {
@@ -111,8 +140,22 @@ $patchList = Get-ChildItem (Join-Path $repo 'patches/sdk') -Filter '*.patch' | S
 
 # Every non-system import of the exe and DLLs must be in the package (Windows CRT is a documented prerequisite).
 $llvm = Join-Path $env:ProgramFiles 'LLVM/bin/llvm-readobj.exe'
+if (-not (Test-Path -LiteralPath $llvm)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $vs = & $vswhere -latest -products * -property installationPath
+        if ($vs) {
+            $candidate = Join-Path $vs 'VC/Tools/Llvm/x64/bin/llvm-readobj.exe'
+            if (Test-Path -LiteralPath $candidate) { $llvm = $candidate }
+        }
+    }
+}
+if (-not (Test-Path -LiteralPath $llvm)) {
+    $cmd = Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $llvm = $cmd.Source }
+}
 if (-not (Test-Path -LiteralPath $llvm)) { throw 'llvm-readobj is required to inspect binary dependencies' }
-$system = '^(?:(?:api-ms-win-|ext-ms-win-)[A-Za-z0-9_-]+|MSVCP140(?:_[A-Z0-9_]+)?|VCRUNTIME140(?:_[0-9]+)?|ucrtbase|KERNEL32|USER32|ole32|OLEAUT32|SHELL32|WS2_32|dxgi|d3d12|bcrypt|ADVAPI32|IMM32|WINMM|SETUPAPI|GDI32|VERSION|HID|SHLWAPI|COMDLG32|CFGMGR32|DWMAPI|NTDLL|SECUR32|CRYPT32|PROPSYS|WINHTTP|XINPUT1_4|DINPUT8|DSOUND|AVRT|MF|MFPlat|MFReadWrite|dcomp|PowrProf|DEVOBJ|MSIMG32|RPCRT4|NORMALIZ|USP10|WINTRUST|PSAPI|IPHLPAPI)\.dll$'
+$system = '^(?:(?:api-ms-win-|ext-ms-win-)[A-Za-z0-9_-]+|MSVCP140(?:_[A-Z0-9_]+)?|VCRUNTIME140(?:_[0-9]+)?|ucrtbase|KERNEL32|USER32|ole32|OLEAUT32|SHELL32|WS2_32|dxgi|d3d12|bcrypt|ADVAPI32|IMM32|WINMM|SETUPAPI|GDI32|VERSION|HID|SHLWAPI|COMDLG32|COMCTL32|CFGMGR32|DWMAPI|NTDLL|SECUR32|CRYPT32|PROPSYS|WINHTTP|XINPUT1_4|DINPUT8|DSOUND|AVRT|MF|MFPlat|MFReadWrite|dcomp|PowrProf|DEVOBJ|MSIMG32|RPCRT4|NORMALIZ|USP10|WINTRUST|PSAPI|IPHLPAPI|dbghelp)\.dll$'
 foreach ($binary in Get-ChildItem $stage -File | Where-Object Extension -In '.exe','.dll') {
     $imports = & $llvm --coff-imports $binary.FullName
     if ($LASTEXITCODE -ne 0) { throw 'Binary dependency inspection failed' }
@@ -170,10 +213,16 @@ if ($Launcher) {
     # The game in cd2\, the layout the combined launcher installs, without the Python setup (the launcher installs).
     $cd2 = Join-Path $windowsStage 'cd2'
     New-Item -ItemType Directory -Path $cd2 | Out-Null
-    foreach ($name in 'ProjectSunburst-Game.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'game-manifest.txt', 'VERSION.txt') {
+    Copy-Item -LiteralPath (Join-Path $stage 'ProjectSunburst-Game.exe') -Destination $cd2
+    foreach ($dll in $runtimeDlls) {
+        Copy-Item -LiteralPath (Join-Path $stage $dll.Name) -Destination $cd2
+    }
+    foreach ($name in 'game-manifest.txt', 'VERSION.txt') {
         Copy-Item -LiteralPath (Join-Path $stage $name) -Destination $cd2
     }
     Copy-Item -LiteralPath $licenses -Destination $cd2 -Recurse
+    Copy-Item -LiteralPath (Join-Path $stage 'prompts') -Destination $cd2 -Recurse
+    Copy-Item -LiteralPath (Join-Path $stage 'rexglue_guide_assets') -Destination $cd2 -Recurse
     $tops = @(Get-ChildItem $windowsStage -File | Where-Object Extension -In '.exe', '.bat', '.cmd')
     if ($tops.Count -ne 1) { throw 'The Windows package must have exactly one program at the top' }
     New-PackageZip $windowsStage $windowsName $windowsZip
