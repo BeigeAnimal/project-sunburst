@@ -2191,12 +2191,6 @@ REX_HOOK_RAW(sub_82B89380) {
         const float extra_far = std::max(half_w * 1.5f, 300.0f);
         const float new_far = far_z + extra_far;
         StoreFloat(cam + 116u, new_far);
-        static std::atomic<uint32_t> s_log_count{0};
-        if (s_log_count.load(std::memory_order_relaxed) < 3u &&
-            s_log_count.fetch_add(1u, std::memory_order_relaxed) < 3u) {
-          REXLOG_INFO("ShadowCascadeFar: half_w={:.1f} near={:.1f} far={:.1f}->{:.1f}",
-                      half_w, near_z, far_z, new_far);
-        }
       }
     }
   }

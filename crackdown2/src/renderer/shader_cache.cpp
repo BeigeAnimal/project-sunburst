@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <thread>
@@ -32,6 +34,25 @@ struct ShaderCache::DxcState {
 };
 
 namespace {
+bool ShaderPerfLogEnabled() {
+  static const bool enabled = []() {
+#if defined(_WIN32)
+    char* val = nullptr;
+    size_t len = 0;
+    bool on = false;
+    if (_dupenv_s(&val, &len, "CD2_PERF_LOG") == 0 && val) {
+      on = (val[0] == '1');
+      std::free(val);
+    }
+    return on;
+#else
+    const char* val = std::getenv("CD2_PERF_LOG");
+    return val && val[0] == '1';
+#endif
+  }();
+  return enabled;
+}
+
 uint32_t BSwap32Local(uint32_t v) {
   return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
          ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
@@ -41,14 +62,14 @@ uint32_t BSwap32Local(uint32_t v) {
 // hash the entire container deterministically.
 uint32_t EstimateXenosShaderSize(const uint8_t* data, uint32_t max_bytes) {
   if (!data || max_bytes < 32) return 0;
-  // Standard Xenos shader container (ShaderContainerHeader):
-  //   +0: flags/version, +4: physicalSize, +8: virtualSize (big-endian)
+  // Standard Xenos shader container (ShaderContainer):
+  //   +0: flags/version, +4: virtualSize, +8: physicalSize (big-endian)
   uint32_t w0 = 0, w1 = 0, w2 = 0;
   std::memcpy(&w0, data + 0, 4);
   std::memcpy(&w1, data + 4, 4);
   std::memcpy(&w2, data + 8, 4);
-  uint32_t phys_size = BSwap32Local(w1);
-  uint32_t virt_size = BSwap32Local(w2);
+  uint32_t virt_size = BSwap32Local(w1);
+  uint32_t phys_size = BSwap32Local(w2);
   uint32_t total = virt_size + phys_size;
   if (total >= 32 && total <= max_bytes) return total;
   // Fallback bounded hash size
@@ -398,6 +419,8 @@ float computeMipLevel(float2 pixelCoord)
 )HLSL";
 // Programmable vertex fetch (vfetch) helper injected ONLY into vertex shaders that
 // compute custom vertex/instance/ring-buffer indices in ALU registers before vfetch.
+// Loads the required words in a single 4-stream branch per attribute and avoids stack allocas
+// so DXIL stays compact and PSO compilation/loading stays fast.
 const char* kProgrammableVFetchHlsl = R"HLSL(
 cbuffer VFetchConstants : register(b3, space4)
 {
@@ -408,12 +431,36 @@ ByteAddressBuffer g_VbStream1 : register(t1, space5);
 ByteAddressBuffer g_VbStream2 : register(t2, space5);
 ByteAddressBuffer g_VbStream3 : register(t3, space5);
 
-uint VFetchLoadU32(uint stream, uint addr)
+uint4 VFetchLoadWords(uint stream, uint addr, uint needBytes)
 {
-    if (stream == 0u) return g_VbStream0.Load(addr);
-    if (stream == 1u) return g_VbStream1.Load(addr);
-    if (stream == 2u) return g_VbStream2.Load(addr);
-    return g_VbStream3.Load(addr);
+    uint4 r = uint4(0u, 0u, 0u, 0u);
+    if (stream == 0u) {
+        r.x = g_VbStream0.Load(addr);
+        if (needBytes >= 8u) r.y = g_VbStream0.Load(addr + 4u);
+        if (needBytes >= 12u) r.z = g_VbStream0.Load(addr + 8u);
+        if (needBytes >= 16u) r.w = g_VbStream0.Load(addr + 12u);
+    } else if (stream == 1u) {
+        r.x = g_VbStream1.Load(addr);
+        if (needBytes >= 8u) r.y = g_VbStream1.Load(addr + 4u);
+        if (needBytes >= 12u) r.z = g_VbStream1.Load(addr + 8u);
+        if (needBytes >= 16u) r.w = g_VbStream1.Load(addr + 12u);
+    } else if (stream == 2u) {
+        r.x = g_VbStream2.Load(addr);
+        if (needBytes >= 8u) r.y = g_VbStream2.Load(addr + 4u);
+        if (needBytes >= 12u) r.z = g_VbStream2.Load(addr + 8u);
+        if (needBytes >= 16u) r.w = g_VbStream2.Load(addr + 12u);
+    } else {
+        r.x = g_VbStream3.Load(addr);
+        if (needBytes >= 8u) r.y = g_VbStream3.Load(addr + 4u);
+        if (needBytes >= 12u) r.z = g_VbStream3.Load(addr + 8u);
+        if (needBytes >= 16u) r.w = g_VbStream3.Load(addr + 12u);
+    }
+    return r;
+}
+
+float VFetchPick(float4 r, uint s)
+{
+    return (s == 0u) ? r.x : (s == 1u) ? r.y : (s == 2u) ? r.z : (s == 3u) ? r.w : (s == 4u) ? 0.0 : 1.0;
 }
 
 float4 VFetchAttr(uint slot, float idxF, bool isRounded)
@@ -427,139 +474,91 @@ float4 VFetchAttr(uint slot, float idxF, bool isRounded)
     if (stride == 0u || bufBytes < 4u) return float4(0.0, 0.0, 0.0, 1.0);
     uint idx = (idxF < 0.0) ? 0u : (isRounded ? uint(floor(idxF + 0.5)) : uint(floor(idxF + 1e-4)));
     uint addr = idx * stride + byteOffset;
-    if (addr + 4u > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
     uint fmt = declType & 0x3Fu;
+    uint need = (fmt == 38u) ? 16u : (fmt == 57u) ? 12u
+              : (fmt == 37u || fmt == 32u || fmt == 26u) ? 8u : 4u;
+    if (addr + need > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
+    uint4 w = VFetchLoadWords(stream, addr, need);
     bool isSigned = (declType & 0x100u) != 0u;
     bool isInt = (declType & 0x200u) != 0u;
 
-    if (fmt == 36u) {
-        return float4(asfloat(VFetchLoadU32(stream, addr)), 0.0, 0.0, 1.0);
+    if (fmt == 36u) return float4(asfloat(w.x), 0.0, 0.0, 1.0);
+    if (fmt == 37u) return float4(asfloat(w.xy), 0.0, 1.0);
+    if (fmt == 57u) return float4(asfloat(w.xyz), 1.0);
+    if (fmt == 38u) return asfloat(w);
+    if (fmt == 31u || fmt == 32u) {
+        float2 lo = float2(f16tof32(w.x >> 16), f16tof32(w.x & 0xFFFFu));
+        return (fmt == 31u)
+            ? float4(lo, 0.0, 1.0)
+            : float4(lo, f16tof32(w.y >> 16), f16tof32(w.y & 0xFFFFu));
     }
-    if (fmt == 37u) {
-        if (addr + 8u > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
-        return float4(asfloat(VFetchLoadU32(stream, addr)),
-                      asfloat(VFetchLoadU32(stream, addr + 4u)), 0.0, 1.0);
-    }
-    if (fmt == 57u) {
-        if (addr + 12u > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
-        return float4(asfloat(VFetchLoadU32(stream, addr)),
-                      asfloat(VFetchLoadU32(stream, addr + 4u)),
-                      asfloat(VFetchLoadU32(stream, addr + 8u)), 1.0);
-    }
-    if (fmt == 38u) {
-        if (addr + 16u > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
-        return float4(asfloat(VFetchLoadU32(stream, addr)),
-                      asfloat(VFetchLoadU32(stream, addr + 4u)),
-                      asfloat(VFetchLoadU32(stream, addr + 8u)),
-                      asfloat(VFetchLoadU32(stream, addr + 12u)));
-    }
-    if (fmt == 31u) {
-        uint w = VFetchLoadU32(stream, addr);
-        return float4(f16tof32(w >> 16), f16tof32(w & 0xFFFFu), 0.0, 1.0);
-    }
-    if (fmt == 32u) {
-        if (addr + 8u > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
-        uint w0 = VFetchLoadU32(stream, addr);
-        uint w1 = VFetchLoadU32(stream, addr + 4u);
-        return float4(f16tof32(w0 >> 16), f16tof32(w0 & 0xFFFFu),
-                      f16tof32(w1 >> 16), f16tof32(w1 & 0xFFFFu));
-    }
-    if (fmt == 25u) {
-        uint w = VFetchLoadU32(stream, addr);
+    if (fmt == 25u || fmt == 26u) {
+        float4 v;
         if (isSigned) {
-            float x = float(int(w) >> 16);
-            float y = float(int(w << 16) >> 16);
-            return isInt ? float4(x, y, 0.0, 1.0)
-                         : float4(max(x / 32767.0, -1.0), max(y / 32767.0, -1.0), 0.0, 1.0);
+            v = float4(int(w.x) >> 16, int(w.x << 16) >> 16,
+                       int(w.y) >> 16, int(w.y << 16) >> 16);
+            if (!isInt) v = max(v / 32767.0, -1.0);
         } else {
-            float x = float(w >> 16);
-            float y = float(w & 0xFFFFu);
-            return isInt ? float4(x, y, 0.0, 1.0)
-                         : float4(x / 65535.0, y / 65535.0, 0.0, 1.0);
+            v = float4(w.x >> 16, w.x & 0xFFFFu, w.y >> 16, w.y & 0xFFFFu);
+            if (!isInt) v = v / 65535.0;
         }
-    }
-    if (fmt == 26u) {
-        if (addr + 8u > bufBytes) return float4(0.0, 0.0, 0.0, 1.0);
-        uint w0 = VFetchLoadU32(stream, addr);
-        uint w1 = VFetchLoadU32(stream, addr + 4u);
-        if (isSigned) {
-            float4 v = float4(int(w0) >> 16, int(w0 << 16) >> 16,
-                              int(w1) >> 16, int(w1 << 16) >> 16);
-            return isInt ? v : max(v / 32767.0, -1.0);
-        } else {
-            float4 v = float4(w0 >> 16, w0 & 0xFFFFu, w1 >> 16, w1 & 0xFFFFu);
-            return isInt ? v : (v / 65535.0);
-        }
+        return (fmt == 25u) ? float4(v.xy, 0.0, 1.0) : v;
     }
     if (fmt == 6u) {
-        uint w = VFetchLoadU32(stream, addr);
-        uint end = (declType >> 6) & 3u;
-        if (end == 0u) {
-            w = ((w & 0xFFu) << 24) | ((w & 0xFF00u) << 8) | ((w >> 8) & 0xFF00u) | ((w >> 24) & 0xFFu);
+        uint ww = w.x;
+        if (((declType >> 6) & 3u) == 0u) {
+            ww = ((ww & 0xFFu) << 24) | ((ww & 0xFF00u) << 8) | ((ww >> 8) & 0xFF00u) | ((ww >> 24) & 0xFFu);
         }
         float4 raw;
         if (isSigned) {
-            raw = float4(int(w << 24) >> 24, int(w << 16) >> 24,
-                         int(w << 8) >> 24, int(w) >> 24);
+            raw = float4(int(ww << 24) >> 24, int(ww << 16) >> 24,
+                         int(ww << 8) >> 24, int(ww) >> 24);
             if (!isInt) raw = max(raw / 127.0, -1.0);
         } else {
-            raw = float4(w & 0xFFu, (w >> 8) & 0xFFu, (w >> 16) & 0xFFu, (w >> 24) & 0xFFu);
+            raw = float4(ww & 0xFFu, (ww >> 8) & 0xFFu, (ww >> 16) & 0xFFu, (ww >> 24) & 0xFFu);
             if (!isInt) raw = raw / 255.0;
         }
-        uint sx = (declType >> 10) & 7u;
-        uint sy = (declType >> 13) & 7u;
-        uint sz = (declType >> 16) & 7u;
-        uint sw = (declType >> 19) & 7u;
         if ((declType & 0x003FFC00u) == 0u) return raw;
-        float vals[6] = { raw.x, raw.y, raw.z, raw.w, 0.0, 1.0 };
-        return float4(vals[min(sx, 5u)], vals[min(sy, 5u)], vals[min(sz, 5u)], vals[min(sw, 5u)]);
+        return float4(VFetchPick(raw, (declType >> 10) & 7u),
+                      VFetchPick(raw, (declType >> 13) & 7u),
+                      VFetchPick(raw, (declType >> 16) & 7u),
+                      VFetchPick(raw, (declType >> 19) & 7u));
     }
     if (fmt == 7u) {
-        uint w = VFetchLoadU32(stream, addr);
+        uint ww = w.x;
         if (isSigned) {
-            float x = float(int(w << 22) >> 22);
-            float y = float(int(w << 12) >> 22);
-            float z = float(int(w << 2) >> 22);
-            float ww = float(int(w) >> 30);
-            return isInt ? float4(x, y, z, ww)
-                         : float4(max(x / 511.0, -1.0), max(y / 511.0, -1.0),
-                                  max(z / 511.0, -1.0), max(ww, -1.0));
+            float4 v = float4(int(ww << 22) >> 22, int(ww << 12) >> 22,
+                              int(ww << 2) >> 22, int(ww) >> 30);
+            return isInt ? v : max(float4(v.xyz / 511.0, v.w), -1.0);
         } else {
-            float x = float(w & 0x3FFu);
-            float y = float((w >> 10) & 0x3FFu);
-            float z = float((w >> 20) & 0x3FFu);
-            float ww = float((w >> 30) & 0x3u);
-            return isInt ? float4(x, y, z, ww)
-                         : float4(x / 1023.0, y / 1023.0, z / 1023.0, ww / 3.0);
+            float4 v = float4(ww & 0x3FFu, (ww >> 10) & 0x3FFu,
+                              (ww >> 20) & 0x3FFu, (ww >> 30) & 0x3u);
+            return isInt ? v : float4(v.xyz / 1023.0, v.w / 3.0);
         }
     }
     if (fmt == 17u) {
-        uint w = VFetchLoadU32(stream, addr);
+        uint ww = w.x;
         if (isSigned) {
-            float x = float(int(w << 21) >> 21) / 1023.0;
-            float y = float(int(w << 10) >> 21) / 1023.0;
-            float z = float(int(w) >> 22) / 511.0;
-            return float4(max(x, -1.0), max(y, -1.0), max(z, -1.0), 1.0);
+            float3 v = float3(int(ww << 21) >> 21, int(ww << 10) >> 21, int(ww) >> 22);
+            return float4(max(float3(v.x / 1023.0, v.y / 1023.0, v.z / 511.0), -1.0), 1.0);
         } else {
-            return float4(float(w & 0x7FFu) / 2047.0,
-                          float((w >> 11) & 0x7FFu) / 2047.0,
-                          float((w >> 22) & 0x3FFu) / 1023.0, 1.0);
+            return float4(float(ww & 0x7FFu) / 2047.0,
+                          float((ww >> 11) & 0x7FFu) / 2047.0,
+                          float((ww >> 22) & 0x3FFu) / 1023.0, 1.0);
         }
     }
     if (fmt == 16u) {
-        uint w = VFetchLoadU32(stream, addr);
+        uint ww = w.x;
         if (isSigned) {
-            float x = float(int(w << 22) >> 22) / 511.0;
-            float y = float(int(w << 11) >> 21) / 1023.0;
-            float z = float(int(w) >> 21) / 1023.0;
-            return float4(max(x, -1.0), max(y, -1.0), max(z, -1.0), 1.0);
+            float3 v = float3(int(ww << 22) >> 22, int(ww << 11) >> 21, int(ww) >> 21);
+            return float4(max(float3(v.x / 511.0, v.y / 1023.0, v.z / 1023.0), -1.0), 1.0);
         } else {
-            return float4(float(w & 0x3FFu) / 1023.0,
-                          float((w >> 10) & 0x7FFu) / 2047.0,
-                          float((w >> 21) & 0x7FFu) / 2047.0, 1.0);
+            return float4(float(ww & 0x3FFu) / 1023.0,
+                          float((ww >> 10) & 0x7FFu) / 2047.0,
+                          float((ww >> 21) & 0x7FFu) / 2047.0, 1.0);
         }
     }
-    return float4(asfloat(VFetchLoadU32(stream, addr)), 0.0, 0.0, 1.0);
+    return float4(asfloat(w.x), 0.0, 0.0, 1.0);
 }
 )HLSL";
 
@@ -1091,7 +1090,7 @@ void ShaderCache::Initialize(const std::filesystem::path& cache_dir) {
   std::error_code ec;
   std::filesystem::create_directories(cache_dir_, ec);
   // Invalidate stale cached DXIL/HLSL whenever shader translation patches change.
-  static constexpr uint32_t kShaderCacheVersion = 6;
+  static constexpr uint32_t kShaderCacheVersion = 8;
   const auto ver_path = cache_dir_ / "cache_version.txt";
   uint32_t disk_ver = 0;
   {
@@ -1103,7 +1102,9 @@ void ShaderCache::Initialize(const std::filesystem::path& cache_dir) {
     for (const auto& entry : std::filesystem::directory_iterator(cache_dir_, ec)) {
       if (!entry.is_regular_file()) continue;
       const auto ext = entry.path().extension().string();
-      if (ext == ".dxil" || ext == ".hlsl" || entry.path().filename() == "pso_library.bin") {
+      const auto fname = entry.path().filename();
+      if (ext == ".dxil" || ext == ".hlsl" || ext == ".meta" || fname == "pso_library.bin" ||
+          fname == "pso_manifest.bin" || fname == "precompile_skip.txt") {
         std::filesystem::remove(entry.path(), ec);
         ++removed;
       }
@@ -1138,7 +1139,596 @@ std::string ShaderCache::BuildShaderCommonInclude() const {
   return std::string(kCrackdown2ShaderCommonHlsl);
 }
 
+namespace {
+constexpr uint32_t kShaderMetaMagic = 0x314D4443u;    // "CDM1"
+constexpr uint32_t kShaderMetaMagicV2 = 0x324D4443u;  // "CDM2"
+constexpr uint32_t kShaderMetaMagicV3 = 0x334D4443u;  // "CDM3"
+
+int SwzCharToComp(char c) {
+  switch (c) {
+    case 'x': return 0;
+    case 'y': return 1;
+    case 'z': return 2;
+    case 'w': return 3;
+    default: return -1;
+  }
+}
+
+bool ParseUnsignedIntAt(const std::string& s, size_t& pos, uint32_t& out) {
+  if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+  uint32_t v = 0;
+  while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+    v = v * 10u + static_cast<uint32_t>(s[pos] - '0');
+    ++pos;
+  }
+  out = v;
+  return true;
+}
+
+bool ParseRegRef(const std::string& expr, size_t start, size_t& end_pos, uint32_t& out_reg,
+                 std::string& out_swz) {
+  size_t p = start;
+  while (p < expr.size() && (expr[p] == ' ' || expr[p] == '\t')) ++p;
+  if (p >= expr.size() || expr[p] != 'r') return false;
+  ++p;
+  uint32_t reg = 0;
+  if (!ParseUnsignedIntAt(expr, p, reg) || reg >= 32u) return false;
+  if (p >= expr.size() || expr[p] != '.') return false;
+  ++p;
+  size_t swz_start = p;
+  while (p < expr.size() && SwzCharToComp(expr[p]) >= 0) ++p;
+  if (p == swz_start || (p - swz_start) > 4u) return false;
+  out_reg = reg;
+  out_swz = expr.substr(swz_start, p - swz_start);
+  end_pos = p;
+  return true;
+}
+
+bool ParseConstScaleRef(const std::string& expr, size_t start, size_t& end_pos,
+                        const float lit_c[4][4], const bool lit_valid[4][4], bool& out_is_lit,
+                        uint32_t& out_reg, std::string& out_swz) {
+  size_t p = start;
+  while (p < expr.size() && (expr[p] == ' ' || expr[p] == '\t')) ++p;
+  if (expr.compare(p, 4, "g_C(") == 0) {
+    p += 4;
+    uint32_t reg = 0;
+    if (!ParseUnsignedIntAt(expr, p, reg) || reg >= 256u) return false;
+    if (p + 1 >= expr.size() || expr[p] != ')' || expr[p + 1] != '.') return false;
+    p += 2;
+    const size_t swz_start = p;
+    while (p < expr.size() && SwzCharToComp(expr[p]) >= 0) ++p;
+    if (p == swz_start || (p - swz_start) > 4u) return false;
+    out_is_lit = false;
+    out_reg = reg;
+    out_swz = expr.substr(swz_start, p - swz_start);
+    end_pos = p;
+    return true;
+  }
+  if (p < expr.size() && expr[p] == 'c') {
+    ++p;
+    uint32_t reg = 0;
+    if (!ParseUnsignedIntAt(expr, p, reg) || reg < 252u || reg > 255u) return false;
+    if (p >= expr.size() || expr[p] != '.') return false;
+    ++p;
+    const size_t swz_start = p;
+    while (p < expr.size() && SwzCharToComp(expr[p]) >= 0) ++p;
+    if (p == swz_start || (p - swz_start) > 4u) return false;
+    for (size_t k = swz_start; k < p; ++k) {
+      const int comp = SwzCharToComp(expr[k]);
+      if (comp < 0 || !lit_valid[reg - 252u][comp]) {
+        return false;
+      }
+    }
+    out_is_lit = true;
+    out_reg = reg - 252u;
+    out_swz = expr.substr(swz_start, p - swz_start);
+    end_pos = p;
+    return true;
+  }
+  return false;
+}
+
+// Statically detect straight-line VFetchAttr(slot, scale * float(iVertexID)) bounds so
+// particle/quad/instanced programmable-vfetch shaders only upload the vertices they read.
+void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_count,
+                                      std::vector<VFetchIndexBound>& out_bounds) {
+  out_bounds.assign(slot_count, VFetchIndexBound{});
+  if (slot_count == 0) return;
+
+  const size_t main_pos = hlsl.find("void main(");
+  if (main_pos == std::string::npos) return;
+  const size_t r0_pos =
+      hlsl.find("float4 r0 = float4(float(iVertexID), 0.0, 0.0, 0.0);", main_pos);
+  if (r0_pos == std::string::npos) return;
+
+  // Parse literal float4 c252..c255 declarations emitted by XenosRecomp before r0.
+  float lit_c[4][4]{};
+  bool lit_valid[4][4]{};
+  {
+    const std::string prelude = hlsl.substr(main_pos, r0_pos - main_pos);
+    for (uint32_t ci = 0; ci < 4u; ++ci) {
+      char tag[24];
+      std::snprintf(tag, sizeof(tag), "float4 c%u = float4(", 252u + ci);
+      size_t p = prelude.find(tag);
+      if (p == std::string::npos) continue;
+      p += std::strlen(tag);
+      for (uint32_t comp = 0; comp < 4u; ++comp) {
+        size_t af = prelude.find("asfloat(0x", p);
+        if (af == std::string::npos) break;
+        af += 10;
+        uint32_t bits = 0;
+        size_t digits = 0;
+        while (af < prelude.size() && digits < 8u) {
+          const char ch = prelude[af];
+          uint32_t d = 0;
+          if (ch >= '0' && ch <= '9') d = static_cast<uint32_t>(ch - '0');
+          else if (ch >= 'a' && ch <= 'f') d = static_cast<uint32_t>(ch - 'a' + 10);
+          else if (ch >= 'A' && ch <= 'F') d = static_cast<uint32_t>(ch - 'A' + 10);
+          else break;
+          bits = (bits << 4) | d;
+          ++af;
+          ++digits;
+        }
+        if (digits > 0 && af < prelude.size() && prelude[af] == 'u') {
+          float fv = 0.0f;
+          std::memcpy(&fv, &bits, 4);
+          lit_c[ci][comp] = fv;
+          lit_valid[ci][comp] = true;
+        }
+        p = af;
+      }
+    }
+  }
+
+  VFetchIndexBound reg_bound[32][4]{};
+  bool is_vid[32][4]{};
+  bool is_frac[32][4]{};
+  is_vid[0][0] = true;
+  VFetchIndexBound ps_bound{};
+  bool ps_is_vid = false;
+  bool ps_is_frac = false;
+  std::vector<uint8_t> slot_state(slot_count, 0u);  // 0=unseen, 1=set, 2=conflicting
+
+  auto trim_ws = [](std::string& s) {
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    size_t j = s.size();
+    while (j > i && (s[j - 1] == ' ' || s[j - 1] == '\t')) --j;
+    s = s.substr(i, j - i);
+  };
+  auto SameBound = [](const VFetchIndexBound& a, const VFetchIndexBound& b) -> bool {
+    return a.mode == b.mode && a.const_comp == b.const_comp && a.const_reg == b.const_reg &&
+           a.literal_scale == b.literal_scale && a.bias_reg == b.bias_reg &&
+           a.bias_comp == b.bias_comp && a.bound_flags == b.bound_flags &&
+           a.literal_bias == b.literal_bias;
+  };
+  auto ParseFracUnaryExpr = [&](const std::string& rhs, size_t lhs_lanes) -> bool {
+    if (lhs_lanes != 1u) return false;
+    if (rhs.compare(0, 5, "frac(") != 0 || rhs.back() != ')') return false;
+    std::string inner = rhs.substr(5, rhs.size() - 6);
+    trim_ws(inner);
+    size_t end_p = 0;
+    uint32_t reg = 0;
+    std::string swz;
+    return ParseRegRef(inner, 0, end_p, reg, swz) && end_p == inner.size() && swz.size() == 1u;
+  };
+  auto ParseFracAffineExpr = [&](const std::string& rhs, size_t lhs_lanes,
+                                 VFetchIndexBound out_lane[4]) -> bool {
+    if (lhs_lanes != 1u) return false;
+    const size_t plus = rhs.find('+');
+    if (plus == std::string::npos || rhs.find('+', plus + 1) != std::string::npos) return false;
+    if (rhs.find('-') != std::string::npos) return false;
+    std::string t0 = rhs.substr(0, plus);
+    std::string t1 = rhs.substr(plus + 1);
+    trim_ws(t0);
+    trim_ws(t1);
+    auto MatchFracScaled = [&](const std::string& term, bool& a_lit, uint32_t& a_reg,
+                               int& a_comp) -> bool {
+      const size_t star = term.find('*');
+      if (star == std::string::npos || term.find('*', star + 1) != std::string::npos) return false;
+      std::string p0 = term.substr(0, star);
+      std::string p1 = term.substr(star + 1);
+      trim_ws(p0);
+      trim_ws(p1);
+      size_t end_r = 0, end_c = 0;
+      uint32_t rr = 0, cr = 0;
+      std::string rswz, cswz;
+      bool lit = false;
+      if (ParseRegRef(p0, 0, end_r, rr, rswz) && end_r == p0.size() &&
+          ParseConstScaleRef(p1, 0, end_c, lit_c, lit_valid, lit, cr, cswz) &&
+          end_c == p1.size()) {
+      } else if (ParseConstScaleRef(p0, 0, end_c, lit_c, lit_valid, lit, cr, cswz) &&
+                 end_c == p0.size() && ParseRegRef(p1, 0, end_r, rr, rswz) &&
+                 end_r == p1.size()) {
+      } else {
+        return false;
+      }
+      if (rswz.size() != 1u || cswz.size() != 1u) return false;
+      const int rc = SwzCharToComp(rswz[0]);
+      const int cc = SwzCharToComp(cswz[0]);
+      if (rc < 0 || cc < 0 || !is_frac[rr][rc]) return false;
+      a_lit = lit;
+      a_reg = cr;
+      a_comp = cc;
+      return true;
+    };
+    auto MatchConstScalar = [&](const std::string& term, bool& b_lit, uint32_t& b_reg,
+                                int& b_comp) -> bool {
+      size_t end_c = 0;
+      uint32_t cr = 0;
+      std::string cswz;
+      bool lit = false;
+      if (!ParseConstScaleRef(term, 0, end_c, lit_c, lit_valid, lit, cr, cswz) ||
+          end_c != term.size() || cswz.size() != 1u) {
+        return false;
+      }
+      const int cc = SwzCharToComp(cswz[0]);
+      if (cc < 0) return false;
+      b_lit = lit;
+      b_reg = cr;
+      b_comp = cc;
+      return true;
+    };
+    bool a_lit = false, b_lit = false;
+    uint32_t a_reg = 0, b_reg = 0;
+    int a_comp = 0, b_comp = 0;
+    if (!((MatchFracScaled(t0, a_lit, a_reg, a_comp) &&
+           MatchConstScalar(t1, b_lit, b_reg, b_comp)) ||
+          (MatchConstScalar(t0, b_lit, b_reg, b_comp) &&
+           MatchFracScaled(t1, a_lit, a_reg, a_comp)))) {
+      return false;
+    }
+    VFetchIndexBound bd{};
+    bd.mode = 3u;
+    if (a_lit) {
+      const float av = lit_c[a_reg][a_comp];
+      if (!std::isfinite(av) || av < 0.0f || av > 1024.0f) return false;
+      bd.bound_flags |= 1u;
+      bd.literal_scale = av;
+    } else {
+      bd.const_reg = static_cast<uint16_t>(a_reg);
+      bd.const_comp = static_cast<uint8_t>(a_comp);
+    }
+    if (b_lit) {
+      const float bv = lit_c[b_reg][b_comp];
+      if (!std::isfinite(bv) || bv < 0.0f || bv > 1024.0f) return false;
+      bd.bound_flags |= 2u;
+      bd.literal_bias = bv;
+    } else {
+      bd.bias_reg = static_cast<uint16_t>(b_reg);
+      bd.bias_comp = static_cast<uint8_t>(b_comp);
+    }
+    out_lane[0] = bd;
+    return true;
+  };
+  auto ParseMulScaleExpr = [&](const std::string& rhs, size_t lhs_lanes,
+                               VFetchIndexBound out_lane[4]) -> bool {
+    const size_t star = rhs.find('*');
+    if (star == std::string::npos || rhs.find('*', star + 1) != std::string::npos) return false;
+    if (rhs.find('+') != std::string::npos || rhs.find('-') != std::string::npos ||
+        (rhs.find('(') != std::string::npos && rhs.find("g_C(") == std::string::npos)) {
+      return false;
+    }
+    std::string a = rhs.substr(0, star);
+    std::string b = rhs.substr(star + 1);
+    auto trim = [](std::string& s) {
+      size_t i = 0;
+      while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+      size_t j = s.size();
+      while (j > i && (s[j - 1] == ' ' || s[j - 1] == '\t')) --j;
+      s = s.substr(i, j - i);
+    };
+    trim(a);
+    trim(b);
+    size_t end_a = 0, end_b = 0;
+    uint32_t r_reg = 0, c_reg = 0;
+    std::string r_swz, c_swz;
+    bool is_lit = false;
+    bool ok = false;
+    if (ParseRegRef(a, 0, end_a, r_reg, r_swz) && end_a == a.size() &&
+        ParseConstScaleRef(b, 0, end_b, lit_c, lit_valid, is_lit, c_reg, c_swz) &&
+        end_b == b.size()) {
+      ok = true;
+    } else if (ParseConstScaleRef(a, 0, end_a, lit_c, lit_valid, is_lit, c_reg, c_swz) &&
+               end_a == a.size() && ParseRegRef(b, 0, end_b, r_reg, r_swz) &&
+               end_b == b.size()) {
+      ok = true;
+    }
+    if (!ok || r_swz.size() != lhs_lanes || c_swz.size() != lhs_lanes) return false;
+    for (size_t i = 0; i < lhs_lanes; ++i) {
+      const int rc = SwzCharToComp(r_swz[i]);
+      const int cc = SwzCharToComp(c_swz[i]);
+      if (rc < 0 || cc < 0 || !is_vid[r_reg][rc]) return false;
+      VFetchIndexBound bd{};
+      if (is_lit) {
+        const float sc = lit_c[c_reg][cc];
+        if (sc > 0.0f && sc <= 1.0f) {
+          bd.mode = 1u;
+          bd.literal_scale = sc;
+        }
+      } else {
+        bd.mode = 2u;
+        bd.const_reg = static_cast<uint16_t>(c_reg);
+        bd.const_comp = static_cast<uint8_t>(cc);
+      }
+      out_lane[i] = bd;
+    }
+    return true;
+  };
+
+  size_t line_start = hlsl.find('\n', r0_pos);
+  if (line_start == std::string::npos) return;
+  ++line_start;
+  size_t rest_pos = line_start;
+  while (line_start < hlsl.size()) {
+    size_t line_end = hlsl.find('\n', line_start);
+    if (line_end == std::string::npos) line_end = hlsl.size();
+    rest_pos = line_start;
+    std::string line = hlsl.substr(line_start, line_end - line_start);
+    line_start = (line_end < hlsl.size()) ? (line_end + 1) : hlsl.size();
+
+    size_t p = 0;
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t' || line[p] == '\r')) ++p;
+    if (p >= line.size()) continue;
+    if (line.compare(p, 2, "if") == 0 || line.compare(p, 3, "for") == 0 ||
+        line.compare(p, 5, "while") == 0 || line.compare(p, 4, "loop") == 0 ||
+        line.compare(p, 6, "switch") == 0 || line.compare(p, 2, "do") == 0 ||
+        line[p] == '{' || line[p] == '}' || line.compare(p, 6, "return") == 0) {
+      break;
+    }
+    if (line.compare(p, 7, "float4 ") == 0 || line.compare(p, 6, "float ") == 0 ||
+        line.compare(p, 4, "int ") == 0 || line.compare(p, 5, "bool ") == 0) {
+      continue;
+    }
+
+    // Check any VFetchAttr calls on this line before updating destination register state.
+    size_t vp = p;
+    while ((vp = line.find("VFetchAttr(", vp)) != std::string::npos) {
+      size_t q = vp + 11;
+      uint32_t slot = 0;
+      if (ParseUnsignedIntAt(line, q, slot) && slot < slot_count) {
+        if (q < line.size() && line[q] == 'u') ++q;
+        if (q < line.size() && line[q] == ',') {
+          ++q;
+          size_t reg_end = 0;
+          uint32_t ir = 0;
+          std::string iswz;
+          VFetchIndexBound bd{};
+          if (ParseRegRef(line, q, reg_end, ir, iswz) && iswz.size() == 1u) {
+            const int ic = SwzCharToComp(iswz[0]);
+            if (ic >= 0) bd = reg_bound[ir][ic];
+          }
+          if (slot_state[slot] == 0u) {
+            out_bounds[slot] = bd;
+            slot_state[slot] = 1u;
+          } else if (slot_state[slot] == 1u && !SameBound(out_bounds[slot], bd)) {
+            out_bounds[slot] = VFetchIndexBound{};
+            slot_state[slot] = 2u;
+          }
+        }
+      }
+      vp += 11;
+    }
+
+    const size_t eq = line.find('=', p);
+    const size_t semi = line.find(';', p);
+    if (eq == std::string::npos || semi == std::string::npos || eq > semi) continue;
+    std::string rhs = line.substr(eq + 1, semi - (eq + 1));
+    {
+      size_t i = 0;
+      while (i < rhs.size() && (rhs[i] == ' ' || rhs[i] == '\t')) ++i;
+      size_t j = rhs.size();
+      while (j > i && (rhs[j - 1] == ' ' || rhs[j - 1] == '\t')) --j;
+      rhs = rhs.substr(i, j - i);
+    }
+
+    if (line.compare(p, 3, "ps ") == 0 || line.compare(p, 3, "ps=") == 0) {
+      VFetchIndexBound lane[4]{};
+      ps_is_vid = false;
+      ps_is_frac = false;
+      if (ParseMulScaleExpr(rhs, 1u, lane)) {
+        ps_bound = lane[0];
+      } else if (ParseFracAffineExpr(rhs, 1u, lane)) {
+        ps_bound = lane[0];
+      } else if (ParseFracUnaryExpr(rhs, 1u)) {
+        ps_bound = VFetchIndexBound{};
+        ps_is_frac = true;
+      } else {
+        ps_bound = VFetchIndexBound{};
+      }
+      continue;
+    }
+
+    size_t lhs_end = 0;
+    uint32_t dst_reg = 0;
+    std::string dst_swz;
+    if (ParseRegRef(line, p, lhs_end, dst_reg, dst_swz)) {
+      VFetchIndexBound lane[4]{};
+      bool lane_vid[4]{};
+      bool lane_frac[4]{};
+      if (dst_swz.size() == 1u && rhs == "ps") {
+        lane[0] = ps_bound;
+        lane_vid[0] = ps_is_vid;
+        lane_frac[0] = ps_is_frac;
+      } else if (ParseMulScaleExpr(rhs, dst_swz.size(), lane)) {
+        // populated
+      } else if (ParseFracAffineExpr(rhs, dst_swz.size(), lane)) {
+        // populated
+      } else if (ParseFracUnaryExpr(rhs, dst_swz.size())) {
+        lane_frac[0] = true;
+      } else {
+        size_t rend = 0;
+        uint32_t rr = 0;
+        std::string rswz;
+        if (ParseRegRef(rhs, 0, rend, rr, rswz) && rend == rhs.size() &&
+            rswz.size() == dst_swz.size()) {
+          for (size_t i = 0; i < dst_swz.size(); ++i) {
+            const int rc = SwzCharToComp(rswz[i]);
+            if (rc >= 0) {
+              lane[i] = reg_bound[rr][rc];
+              lane_vid[i] = is_vid[rr][rc];
+              lane_frac[i] = is_frac[rr][rc];
+            }
+          }
+        }
+      }
+      for (size_t i = 0; i < dst_swz.size(); ++i) {
+        const int dc = SwzCharToComp(dst_swz[i]);
+        if (dc >= 0) {
+          reg_bound[dst_reg][dc] = lane[i];
+          is_vid[dst_reg][dc] = lane_vid[i];
+          is_frac[dst_reg][dc] = lane_frac[i];
+        }
+      }
+    }
+  }
+
+  // Conservatively clear any slot referenced again after the straight-line prelude.
+  size_t tp = rest_pos;
+  while ((tp = hlsl.find("VFetchAttr(", tp)) != std::string::npos) {
+    size_t q = tp + 11;
+    uint32_t slot = 0;
+    if (ParseUnsignedIntAt(hlsl, q, slot) && slot < slot_count) {
+      out_bounds[slot] = VFetchIndexBound{};
+    }
+    tp += 11;
+  }
+}
+
+void ParseDxilIsg1Inputs(const std::vector<uint8_t>& dxil, std::vector<Isg1Input>& out) {
+  out.clear();
+  if (dxil.size() < 36 || std::memcmp(dxil.data(), "DXBC", 4) != 0) return;
+  uint32_t chunk_count = 0;
+  std::memcpy(&chunk_count, dxil.data() + 28, 4);
+  for (uint32_t ci = 0; ci < chunk_count && 32u + (ci + 1u) * 4u <= dxil.size(); ++ci) {
+    uint32_t off = 0;
+    std::memcpy(&off, dxil.data() + 32u + ci * 4u, 4);
+    if (off > dxil.size() || dxil.size() - off < 16u) continue;
+    if (std::memcmp(dxil.data() + off, "ISG1", 4) != 0) continue;
+    uint32_t chunk_sz = 0;
+    std::memcpy(&chunk_sz, dxil.data() + off + 4u, 4);
+    if (chunk_sz < 8u || chunk_sz > dxil.size() - (off + 8u)) break;
+    const uint8_t* isg = dxil.data() + off + 8u;
+    uint32_t elem_count = 0;
+    std::memcpy(&elem_count, isg, 4);
+    const uint32_t max_elems = (chunk_sz - 8u) / 32u;
+    elem_count = std::min(elem_count, max_elems);
+    out.reserve(elem_count);
+    for (uint32_t ei = 0; ei < elem_count; ++ei) {
+      const uint8_t* rec = isg + 8u + ei * 32u;
+      uint32_t name_off = 0, sem_idx = 0, sv_type = 0, comp_type = 0;
+      std::memcpy(&name_off, rec + 4u, 4);
+      std::memcpy(&sem_idx, rec + 8u, 4);
+      std::memcpy(&sv_type, rec + 12u, 4);
+      std::memcpy(&comp_type, rec + 16u, 4);
+      if (sv_type != 0 || name_off >= chunk_sz) continue;
+      const char* raw_name = reinterpret_cast<const char*>(isg + name_off);
+      const size_t max_len = chunk_sz - name_off;
+      size_t len = 0;
+      while (len < max_len && raw_name[len] != '\0') ++len;
+      out.push_back(Isg1Input{std::string(raw_name, len), sem_idx, comp_type});
+    }
+    break;
+  }
+}
+
+void WriteShaderMeta(const std::filesystem::path& dxil_path, uint32_t max_const_bytes,
+                     const std::vector<VFetchIndexBound>& bounds) {
+  auto meta_path = dxil_path;
+  meta_path.replace_extension(".meta");
+  std::ofstream mofs(meta_path, std::ios::binary | std::ios::trunc);
+  if (mofs.is_open()) {
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(bounds.size(), 16u));
+    const uint32_t words[3] = {kShaderMetaMagicV3, max_const_bytes, count};
+    mofs.write(reinterpret_cast<const char*>(words), sizeof(words));
+    if (count > 0) {
+      mofs.write(reinterpret_cast<const char*>(bounds.data()), count * sizeof(VFetchIndexBound));
+    }
+  }
+}
+
+bool ReadShaderMeta(const std::filesystem::path& dxil_path, uint32_t& out_max_const_bytes,
+                    bool expect_vfetch_bounds, uint32_t slot_count,
+                    std::vector<VFetchIndexBound>& out_bounds) {
+  auto meta_path = dxil_path;
+  meta_path.replace_extension(".meta");
+  std::ifstream mifs(meta_path, std::ios::binary);
+  if (!mifs.is_open()) return false;
+  uint32_t words[2]{};
+  if (!mifs.read(reinterpret_cast<char*>(words), sizeof(words))) return false;
+  if (words[1] < 256u || words[1] > 4096u || (words[1] & 255u) != 0u) return false;
+  if (words[0] == kShaderMetaMagic || words[0] == kShaderMetaMagicV2) {
+    if (expect_vfetch_bounds) return false;  // Upgrade vfetch .meta once from cached .hlsl
+    out_max_const_bytes = words[1];
+    return true;
+  }
+  if (words[0] != kShaderMetaMagicV3) return false;
+  uint32_t count = 0;
+  if (!mifs.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
+  if (count > 16u) return false;
+  if (expect_vfetch_bounds && count != std::min<uint32_t>(slot_count, 16u)) return false;
+  out_bounds.resize(count);
+  if (count > 0 && !mifs.read(reinterpret_cast<char*>(out_bounds.data()),
+                              count * sizeof(VFetchIndexBound))) {
+    out_bounds.clear();
+    return false;
+  }
+  out_max_const_bytes = words[1];
+  return true;
+}
+}  // namespace
+
+bool ShaderCache::LoadCachedDxilByHash(uint64_t hash, bool is_pixel,
+                                       std::vector<uint8_t>& out_dxil) {
+  out_dxil.clear();
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    auto it = cache_.find(hash);
+    if (it != cache_.end() && it->second && !it->second->dxil.empty()) {
+      out_dxil = it->second->dxil;
+      return true;
+    }
+  }
+  if (cache_dir_.empty()) return false;
+  char name[48];
+  std::snprintf(name, sizeof(name), "%016llx_%s.dxil",
+                static_cast<unsigned long long>(hash), is_pixel ? "ps" : "vs");
+  const auto disk_path = cache_dir_ / name;
+  std::ifstream ifs(disk_path, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open()) return false;
+  const auto fsize = ifs.tellg();
+  if (fsize <= 0 || fsize > 64 * 1024 * 1024) return false;
+  out_dxil.resize(static_cast<size_t>(fsize));
+  ifs.seekg(0);
+  if (!ifs.read(reinterpret_cast<char*>(out_dxil.data()), fsize)) {
+    out_dxil.clear();
+    return false;
+  }
+  return true;
+}
+
 std::vector<uint8_t> ShaderCache::CompileHlsl(const std::string& hlsl_source, bool is_pixel) {
+  std::filesystem::path disk_path;
+  if (!cache_dir_.empty()) {
+    const uint64_t hash =
+        XXH3_64bits(hlsl_source.data(), hlsl_source.size()) ^
+        (is_pixel ? 0x484C534C5F505331ull : 0x484C534C5F565331ull);
+    char name[64];
+    std::snprintf(name, sizeof(name), "hlsl_%016llx_%s.dxil",
+                  static_cast<unsigned long long>(hash), is_pixel ? "ps" : "vs");
+    disk_path = cache_dir_ / name;
+    std::ifstream ifs(disk_path, std::ios::binary | std::ios::ate);
+    if (ifs.is_open()) {
+      const auto fsize = ifs.tellg();
+      if (fsize > 0) {
+        std::vector<uint8_t> cached(static_cast<size_t>(fsize));
+        ifs.seekg(0);
+        if (ifs.read(reinterpret_cast<char*>(cached.data()), fsize)) {
+          return cached;
+        }
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(dxc_mutex_);
   EnsureDxcInitialized();
   IDxcBlob* blob = dxc_->compiler.compile(hlsl_source, is_pixel, false, false);
@@ -1147,6 +1737,13 @@ std::vector<uint8_t> ShaderCache::CompileHlsl(const std::string& hlsl_source, bo
     const auto* ptr = static_cast<const uint8_t*>(blob->GetBufferPointer());
     out.assign(ptr, ptr + blob->GetBufferSize());
     blob->Release();
+    if (!disk_path.empty() && !out.empty()) {
+      std::ofstream ofs(disk_path, std::ios::binary | std::ios::trunc);
+      if (ofs.is_open()) {
+        ofs.write(reinterpret_cast<const char*>(out.data()),
+                  static_cast<std::streamsize>(out.size()));
+      }
+    }
   }
   return out;
 }
@@ -1216,18 +1813,29 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
         result->dxil.resize(static_cast<size_t>(fsize));
         ifs.seekg(0);
         ifs.read(reinterpret_cast<char*>(result->dxil.data()), fsize);
-        // Inspect sibling cached .hlsl (if present) to trim constant buffer uploads without
-        // bumping the shader cache version.
-        auto hlsl_path = disk_path;
-        hlsl_path.replace_extension(".hlsl");
-        std::ifstream hifs(hlsl_path, std::ios::binary | std::ios::ate);
-        if (hifs.is_open()) {
-          auto hsize = hifs.tellg();
-          if (hsize > 0) {
-            std::string hlsl_src(static_cast<size_t>(hsize), '\0');
-            hifs.seekg(0);
-            hifs.read(hlsl_src.data(), hsize);
-            result->max_const_bytes = ComputeMaxConstBytesFromHlsl(hlsl_src, is_pixel);
+        if (!is_pixel && !uses_prog_vfetch) {
+          ParseDxilIsg1Inputs(result->dxil, result->isg1_inputs);
+        }
+        // Prefer tiny .meta sidecar for max_const_bytes + vfetch index bounds; fall back to .hlsl once and write .meta.
+        const uint32_t vf_slot_count =
+            static_cast<uint32_t>(std::min<size_t>(result->vfetch_slots.size(), 16u));
+        if (!ReadShaderMeta(disk_path, result->max_const_bytes, uses_prog_vfetch, vf_slot_count,
+                            result->vfetch_bounds)) {
+          auto hlsl_path = disk_path;
+          hlsl_path.replace_extension(".hlsl");
+          std::ifstream hifs(hlsl_path, std::ios::binary | std::ios::ate);
+          if (hifs.is_open()) {
+            auto hsize = hifs.tellg();
+            if (hsize > 0) {
+              std::string hlsl_src(static_cast<size_t>(hsize), '\0');
+              hifs.seekg(0);
+              hifs.read(hlsl_src.data(), hsize);
+              result->max_const_bytes = ComputeMaxConstBytesFromHlsl(hlsl_src, is_pixel);
+              if (uses_prog_vfetch) {
+                AnalyzeVFetchIndexBoundsFromHlsl(hlsl_src, vf_slot_count, result->vfetch_bounds);
+              }
+              WriteShaderMeta(disk_path, result->max_const_bytes, result->vfetch_bounds);
+            }
           }
         }
         std::lock_guard<std::mutex> lock(cache_mutex_);
@@ -1238,6 +1846,10 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
   }
 
   // Translate Xbox 360 Xenos microcode -> HLSL via XenosRecomp, then compile to DXIL via DXC
+  const auto diag_sh_t0 =
+      external_dxc ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
+  double diag_dxc_ms = 0.0;
+  double diag_disk_ms = 0.0;
   try {
     // If a shader has a stripped constant table (constantTableOffset == 0), synthesize a
     // ConstantTableContainer with a single Float4 array `g_C[0..min_def_reg-1]` covering
@@ -2090,39 +2702,69 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
       }
 
       result->max_const_bytes = ComputeMaxConstBytesFromHlsl(hlsl, actual_is_pixel);
+      if (uses_prog_vfetch) {
+        const uint32_t vf_slot_count =
+            static_cast<uint32_t>(std::min<size_t>(result->vfetch_slots.size(), 16u));
+        AnalyzeVFetchIndexBoundsFromHlsl(hlsl, vf_slot_count, result->vfetch_bounds);
+      }
 
       IDxcBlob* blob = nullptr;
+      const auto diag_dxc_t0 =
+          external_dxc ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
       if (external_dxc) {
         blob = static_cast<DxcCompiler*>(external_dxc)->compile(hlsl, actual_is_pixel, false, false);
       } else {
         std::lock_guard<std::mutex> lock(dxc_mutex_);
         EnsureDxcInitialized();
         blob = dxc_->compiler.compile(hlsl, actual_is_pixel, false, false);
+        diag_dxc_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - diag_dxc_t0)
+                          .count();
       }
       if (blob) {
         const auto* ptr = static_cast<const uint8_t*>(blob->GetBufferPointer());
         result->dxil.assign(ptr, ptr + blob->GetBufferSize());
         blob->Release();
+        if (!actual_is_pixel && !result->uses_programmable_vfetch) {
+          ParseDxilIsg1Inputs(result->dxil, result->isg1_inputs);
+        }
 
         if (!disk_path.empty()) {
+          const auto diag_disk_t0 = external_dxc ? std::chrono::steady_clock::time_point{}
+                                                 : std::chrono::steady_clock::now();
           std::ofstream ofs(disk_path, std::ios::binary | std::ios::trunc);
           if (ofs.is_open()) {
             ofs.write(reinterpret_cast<const char*>(result->dxil.data()),
                       static_cast<std::streamsize>(result->dxil.size()));
           }
+          WriteShaderMeta(disk_path, result->max_const_bytes, result->vfetch_bounds);
           auto hlsl_path = disk_path;
           hlsl_path.replace_extension(".hlsl");
           std::ofstream hofs(hlsl_path, std::ios::binary | std::ios::trunc);
           if (hofs.is_open()) {
             hofs.write(hlsl.data(), static_cast<std::streamsize>(hlsl.size()));
           }
+          if (!external_dxc) {
+            diag_disk_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - diag_disk_t0)
+                               .count();
+          }
         }
-      } else if (!external_dxc) {
+        if (!external_dxc && ShaderPerfLogEnabled()) {
+          const double total_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - diag_sh_t0)
+                                      .count();
+          REXLOG_INFO(
+              "STUTTER shader_compile: {} {:016X} total={:.1f}ms (dxc={:.1f}ms disk={:.1f}ms vfetch={})",
+              actual_is_pixel ? "PS" : "VS", hash, total_ms, diag_dxc_ms, diag_disk_ms,
+              uses_prog_vfetch ? 1 : 0);
+        }
+      } else {
         std::lock_guard<std::mutex> lock(dxc_mutex_);
         EnsureDxcInitialized();
-        static int s_err_logged = 0;
-        if (s_err_logged < 3) {
-          ++s_err_logged;
+        static std::atomic<int> s_err_logged{0};
+        const int err_idx = s_err_logged.fetch_add(1, std::memory_order_relaxed);
+        if (err_idx < 8) {
           uint32_t hdr[7]{};
           if (max_bytes >= 28) {
             for (int i = 0; i < 7; ++i) {
@@ -2141,15 +2783,15 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
               IDxcBlobUtf8* errs = nullptr;
               if (SUCCEEDED(res->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errs), nullptr)) && errs) {
                 REXLOG_WARN(
-                    "ShaderCache: DXC error for {} {:016X} (size={} flags=0x{:08X} virt={} phys={} ctab=0x{:X} sh=0x{:X}):\n{}",
-                    actual_is_pixel ? "PS" : "VS", hash, size, hdr[0], hdr[1], hdr[2], hdr[4],
-                    hdr[6], errs->GetStringPointer());
+                    "ShaderCache: DXC error ({}) for {} {:016X} (size={} flags=0x{:08X} virt={} phys={} ctab=0x{:X} sh=0x{:X}):\n{}",
+                    external_dxc ? "precompile" : "runtime", actual_is_pixel ? "PS" : "VS", hash,
+                    size, hdr[0], hdr[1], hdr[2], hdr[4], hdr[6], errs->GetStringPointer());
                 errs->Release();
               }
             }
             res->Release();
           }
-        } else {
+        } else if (!external_dxc) {
           REXLOG_WARN("ShaderCache: DXC compile failed for {} shader {:016X}",
                       actual_is_pixel ? "PS" : "VS", hash);
         }
@@ -2228,6 +2870,39 @@ LRESULT CALLBACK PrecompileWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+inline uint32_t ReadBE32Ptr(const uint8_t* p) {
+  uint32_t w = 0;
+  std::memcpy(&w, p, 4);
+  return BSwap32Local(w);
+}
+
+void EnqueueXenosShader(const uint8_t* sptr, uint32_t total, bool is_pixel,
+                        const std::unordered_set<uint64_t>& cached_ps_hashes,
+                        const std::unordered_set<uint64_t>& cached_vs_hashes,
+                        std::unordered_set<uint64_t>& seen_hashes,
+                        std::vector<PrecompileJob>& out_missing,
+                        uint32_t& out_already_cached) {
+  bool uses_prog_vfetch = false;
+  if (!is_pixel) {
+    InspectVFetchSlots(sptr, total, nullptr, uses_prog_vfetch);
+  }
+  const uint64_t hash = XXH3_64bits(sptr, total) ^
+                        (is_pixel ? 0x50535F5245424C4Bull
+                                  : (uses_prog_vfetch ? 0x56535F5245425C49ull
+                                                      : 0x56535F5245424C47ull));
+  if (!seen_hashes.insert(hash).second) return;
+  const auto& cached_set = is_pixel ? cached_ps_hashes : cached_vs_hashes;
+  if (cached_set.find(hash) != cached_set.end()) {
+    ++out_already_cached;
+  } else {
+    PrecompileJob job;
+    job.data.assign(sptr, sptr + total);
+    job.is_pixel = is_pixel;
+    job.hash = hash;
+    out_missing.push_back(std::move(job));
+  }
+}
+
 void ScanBufferForXenosShaders(const uint8_t* buf, size_t len,
                                const std::unordered_set<uint64_t>& cached_ps_hashes,
                                const std::unordered_set<uint64_t>& cached_vs_hashes,
@@ -2238,63 +2913,144 @@ void ScanBufferForXenosShaders(const uint8_t* buf, size_t len,
   for (size_t i = 0; i + 32 <= len; i += 4) {
     if (buf[i] != 0x10 || buf[i + 1] != 0x2A || buf[i + 2] != 0x11) continue;
     const uint8_t kind = buf[i + 3];
-    if (kind != 0x00 && kind != 0x01) continue;
-    const bool is_pixel = (kind == 0x00);
-
-    uint32_t w_phys = 0, w_virt = 0, w_sh = 0;
-    std::memcpy(&w_phys, buf + i + 4, 4);
-    std::memcpy(&w_virt, buf + i + 8, 4);
-    std::memcpy(&w_sh, buf + i + 24, 4);
-    const uint32_t phys_sz = BSwap32Local(w_phys);
-    const uint32_t virt_sz = BSwap32Local(w_virt);
-    const uint32_t sh_off = BSwap32Local(w_sh);
+    const bool is_pixel = (kind & 0x1u) == 0;
+    // ShaderContainer layout: +4 = virtualSize, +8 = physicalSize, +24 = shaderOffset
+    const uint32_t virt_sz = ReadBE32Ptr(buf + i + 4);
+    const uint32_t phys_sz = ReadBE32Ptr(buf + i + 8);
+    const uint32_t sh_off = ReadBE32Ptr(buf + i + 24);
     const uint32_t total = phys_sz + virt_sz;
     if (virt_sz < 32u || phys_sz < 12u || total > 256u * 1024u || i + total > len ||
         sh_off == 0 || sh_off >= virt_sz) {
       continue;
     }
-
-    const uint8_t* sptr = buf + i;
-    bool uses_prog_vfetch = false;
-    if (!is_pixel) {
-      InspectVFetchSlots(sptr, total, nullptr, uses_prog_vfetch);
-    }
-    const uint64_t hash = XXH3_64bits(sptr, total) ^
-                          (is_pixel ? 0x50535F5245424C4Bull
-                                    : (uses_prog_vfetch ? 0x56535F5245425C49ull
-                                                        : 0x56535F5245424C47ull));
-    if (!seen_hashes.insert(hash).second) continue;
-
-    const auto& cached_set = is_pixel ? cached_ps_hashes : cached_vs_hashes;
-    if (cached_set.find(hash) != cached_set.end()) {
-      ++out_already_cached;
-    } else {
-      PrecompileJob job;
-      job.data.assign(sptr, sptr + total);
-      job.is_pixel = is_pixel;
-      job.hash = hash;
-      out_missing.push_back(std::move(job));
-    }
+    EnqueueXenosShader(buf + i, total, is_pixel, cached_ps_hashes, cached_vs_hashes,
+                       seen_hashes, out_missing, out_already_cached);
   }
 }
 
-void ScanFileForXenosShaders(const std::filesystem::path& path,
-                             const std::unordered_set<uint64_t>& cached_ps_hashes,
-                             const std::unordered_set<uint64_t>& cached_vs_hashes,
-                             std::unordered_set<uint64_t>& seen_hashes,
-                             std::vector<PrecompileJob>& out_missing,
-                             uint32_t& out_already_cached) {
+bool ReadWholeFile(const std::filesystem::path& path, std::vector<uint8_t>& out_buf) {
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(path, ec)) return;
+  if (!std::filesystem::is_regular_file(path, ec)) return false;
   const auto fsz = std::filesystem::file_size(path, ec);
-  if (ec || fsz < 36 || fsz > 64u * 1024u * 1024u) return;
+  if (ec || fsz < 36 || fsz > 64u * 1024u * 1024u) return false;
   std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open()) return;
-  std::vector<uint8_t> buf(static_cast<size_t>(fsz));
-  ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsz));
-  if (!ifs) return;
+  if (!ifs.is_open()) return false;
+  out_buf.resize(static_cast<size_t>(fsz));
+  ifs.read(reinterpret_cast<char*>(out_buf.data()), static_cast<std::streamsize>(fsz));
+  return static_cast<bool>(ifs);
+}
+
+// Crackdown 2 .spk / RTWUberShader.bin packs store virtual shader headers and physical microcode
+// in separate sections: [16-byte header: vs_count, ps_count, virt_len, phys_len]
+//   [vs_count * 12B table] [ps_count * 12B table] [virt pool (+0x368 VS / +0x28 PS)] [phys pool].
+// Reassemble each entry as [virt_sz][phys_sz] to match NativeD3DDevice::GetOrDiscoverShader().
+void ScanSpkFileForXenosShaders(const std::filesystem::path& path,
+                                const std::unordered_set<uint64_t>& cached_ps_hashes,
+                                const std::unordered_set<uint64_t>& cached_vs_hashes,
+                                std::unordered_set<uint64_t>& seen_hashes,
+                                std::vector<PrecompileJob>& out_missing,
+                                uint32_t& out_already_cached) {
+  std::vector<uint8_t> buf;
+  if (!ReadWholeFile(path, buf)) return;
+  const size_t fsz = buf.size();
+  const uint32_t vs_n = ReadBE32Ptr(buf.data() + 0);
+  const uint32_t ps_n = ReadBE32Ptr(buf.data() + 4);
+  const uint32_t virt_len = ReadBE32Ptr(buf.data() + 8);
+  const uint32_t phys_len = ReadBE32Ptr(buf.data() + 12);
+  const uint64_t tbl_bytes = (static_cast<uint64_t>(vs_n) + static_cast<uint64_t>(ps_n)) * 12ull;
+  if (16ull + virt_len + phys_len == fsz && tbl_bytes <= virt_len) {
+    const size_t vs_tbl = 16;
+    const size_t ps_tbl = vs_tbl + static_cast<size_t>(vs_n) * 12;
+    const size_t data_start = ps_tbl + static_cast<size_t>(ps_n) * 12;
+    const size_t phys_base = 16 + static_cast<size_t>(virt_len);
+    std::vector<uint8_t> combined;
+    uint32_t found = 0;
+
+    auto ScanTable = [&](size_t tbl_off, uint32_t count, bool is_pixel) {
+      const size_t vbase = data_start + (is_pixel ? 40u : 872u);  // D3DPixelShader=0x28, D3DVertexShader=0x368
+      for (uint32_t i = 0; i < count; ++i) {
+        const size_t e = tbl_off + static_cast<size_t>(i) * 12;
+        const uint32_t voff = ReadBE32Ptr(buf.data() + e + 4);
+        const uint32_t poff = ReadBE32Ptr(buf.data() + e + 8);
+        if (voff == 0xFFFFFFFFu) continue;
+        const size_t va = vbase + static_cast<size_t>(voff);
+        if (va + 32 > phys_base) continue;
+        const uint32_t flags = ReadBE32Ptr(buf.data() + va);
+        if ((flags & 0xFFFF0000u) != 0x102A0000u) continue;
+        const uint32_t virt_sz = ReadBE32Ptr(buf.data() + va + 4);
+        const uint32_t phys_sz = ReadBE32Ptr(buf.data() + va + 8);
+        const uint32_t sh_off = ReadBE32Ptr(buf.data() + va + 24);
+        if (virt_sz < 32u || virt_sz > 256u * 1024u || phys_sz < 12u || phys_sz > 256u * 1024u ||
+            sh_off == 0 || sh_off >= virt_sz) {
+          continue;
+        }
+        if (va + virt_sz > phys_base || phys_base + static_cast<size_t>(poff) + phys_sz > fsz) {
+          continue;
+        }
+        combined.resize(static_cast<size_t>(virt_sz) + phys_sz);
+        std::memcpy(combined.data(), buf.data() + va, virt_sz);
+        std::memcpy(combined.data() + virt_sz, buf.data() + phys_base + poff, phys_sz);
+        EnqueueXenosShader(combined.data(), static_cast<uint32_t>(combined.size()),
+                           (flags & 1u) == 0, cached_ps_hashes, cached_vs_hashes,
+                           seen_hashes, out_missing, out_already_cached);
+        ++found;
+      }
+    };
+    ScanTable(vs_tbl, vs_n, false);
+    ScanTable(ps_tbl, ps_n, true);
+    if (found > 0) return;
+  }
   ScanBufferForXenosShaders(buf.data(), buf.size(), cached_ps_hashes, cached_vs_hashes,
                             seen_hashes, out_missing, out_already_cached);
+}
+
+// Crackdown 2 boundshaders.bsh format: ['BSH\x01', map_count, shader_count, virt_len, phys_len]
+//   [map_count * 12B map] [shader_count * (virt_off, phys_off)] [virt pool (+0x368)] [phys pool].
+void ScanBshFileForXenosShaders(const std::filesystem::path& path,
+                                const std::unordered_set<uint64_t>& cached_ps_hashes,
+                                const std::unordered_set<uint64_t>& cached_vs_hashes,
+                                std::unordered_set<uint64_t>& seen_hashes,
+                                std::vector<PrecompileJob>& out_missing,
+                                uint32_t& out_already_cached) {
+  std::vector<uint8_t> buf;
+  if (!ReadWholeFile(path, buf)) return;
+  const size_t fsz = buf.size();
+  if (std::memcmp(buf.data(), "BSH\x01", 4) != 0) return;
+  const uint32_t map_n = ReadBE32Ptr(buf.data() + 4);
+  const uint32_t sh_n = ReadBE32Ptr(buf.data() + 8);
+  const uint32_t virt_len = ReadBE32Ptr(buf.data() + 12);
+  const uint32_t phys_len = ReadBE32Ptr(buf.data() + 16);
+  const uint64_t tbl2 = 20ull + static_cast<uint64_t>(map_n) * 12ull;
+  const uint64_t tbl2_end = tbl2 + static_cast<uint64_t>(sh_n) * 8ull;
+  if (tbl2_end + virt_len + phys_len != fsz) return;
+  const size_t vbase = static_cast<size_t>(tbl2_end) + 872u;
+  const size_t phys_base = static_cast<size_t>(tbl2_end) + virt_len;
+  std::vector<uint8_t> combined;
+  for (uint32_t i = 0; i < sh_n; ++i) {
+    const size_t e = static_cast<size_t>(tbl2) + static_cast<size_t>(i) * 8;
+    const uint32_t voff = ReadBE32Ptr(buf.data() + e + 0);
+    const uint32_t poff = ReadBE32Ptr(buf.data() + e + 4);
+    const size_t va = vbase + static_cast<size_t>(voff);
+    if (va + 32 > phys_base) continue;
+    const uint32_t flags = ReadBE32Ptr(buf.data() + va);
+    if ((flags & 0xFFFF0000u) != 0x102A0000u) continue;
+    const uint32_t virt_sz = ReadBE32Ptr(buf.data() + va + 4);
+    const uint32_t phys_sz = ReadBE32Ptr(buf.data() + va + 8);
+    const uint32_t sh_off = ReadBE32Ptr(buf.data() + va + 24);
+    if (virt_sz < 32u || virt_sz > 256u * 1024u || phys_sz < 12u || phys_sz > 256u * 1024u ||
+        sh_off == 0 || sh_off >= virt_sz) {
+      continue;
+    }
+    if (va + virt_sz > phys_base || phys_base + static_cast<size_t>(poff) + phys_sz > fsz) {
+      continue;
+    }
+    combined.resize(static_cast<size_t>(virt_sz) + phys_sz);
+    std::memcpy(combined.data(), buf.data() + va, virt_sz);
+    std::memcpy(combined.data() + virt_sz, buf.data() + phys_base + poff, phys_sz);
+    EnqueueXenosShader(combined.data(), static_cast<uint32_t>(combined.size()),
+                       (flags & 1u) == 0, cached_ps_hashes, cached_vs_hashes,
+                       seen_hashes, out_missing, out_already_cached);
+  }
 }
 
 }  // namespace
@@ -2356,11 +3112,13 @@ void ShaderCache::RunStartupPrecompilePrompt(void* parent_hwnd,
   }
 
   if (!game_data_root.empty()) {
-    ScanFileForXenosShaders(game_data_root / "vfx_shaders.spk", cached_ps_hashes, cached_vs_hashes,
-                            seen_hashes, missing, already_cached);
-    ScanFileForXenosShaders(game_data_root / "ScreenRenderer" / "RTWUberShader.bin",
-                            cached_ps_hashes, cached_vs_hashes, seen_hashes, missing,
-                            already_cached);
+    ScanSpkFileForXenosShaders(game_data_root / "vfx_shaders.spk", cached_ps_hashes,
+                               cached_vs_hashes, seen_hashes, missing, already_cached);
+    ScanSpkFileForXenosShaders(game_data_root / "ScreenRenderer" / "RTWUberShader.bin",
+                               cached_ps_hashes, cached_vs_hashes, seen_hashes, missing,
+                               already_cached);
+    ScanBshFileForXenosShaders(game_data_root / "boundshaders.bsh", cached_ps_hashes,
+                               cached_vs_hashes, seen_hashes, missing, already_cached);
   }
   if (!game_data_root.empty()) {
     std::error_code ec;
@@ -2371,8 +3129,8 @@ void ShaderCache::RunStartupPrecompilePrompt(void* parent_hwnd,
       for (const auto& entry : std::filesystem::recursive_directory_iterator(
                local_dlc, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (entry.is_regular_file(ec) && entry.path().extension() == ".spk") {
-          ScanFileForXenosShaders(entry.path(), cached_ps_hashes, cached_vs_hashes, seen_hashes,
-                                  missing, already_cached);
+          ScanSpkFileForXenosShaders(entry.path(), cached_ps_hashes, cached_vs_hashes, seen_hashes,
+                                     missing, already_cached);
         }
       }
     }
@@ -2384,8 +3142,8 @@ void ShaderCache::RunStartupPrecompilePrompt(void* parent_hwnd,
       for (const auto& entry : std::filesystem::recursive_directory_iterator(
                dlc_root, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (entry.is_regular_file(ec) && entry.path().extension() == ".spk") {
-          ScanFileForXenosShaders(entry.path(), cached_ps_hashes, cached_vs_hashes, seen_hashes,
-                                  missing, already_cached);
+          ScanSpkFileForXenosShaders(entry.path(), cached_ps_hashes, cached_vs_hashes, seen_hashes,
+                                     missing, already_cached);
         }
       }
     }

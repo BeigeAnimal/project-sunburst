@@ -2,6 +2,7 @@
 #include "renderer/d3d12_immediate_drawer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -90,18 +91,46 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
       REXLOG_INFO("D3D12Backend: debug layer enabled");
     }
   }
-  // Enable DRED (Device Removed Extended Data) auto-breadcrumbs & page-fault reporting
-  // before device creation so any GPU hang/fault logs the exact offending op & VA.
+  // DRED (Device Removed Extended Data) auto-breadcrumbs & page-fault reporting add
+  // per-command CPU/GPU overhead on some drivers; default OFF and allow opt-in via
+  // CD2_DRED=1 when diagnosing a GPU hang/fault (CD2_NO_DRED=1 overrides to off).
+  bool enable_dred = false;
+#if defined(_WIN32)
   {
+    char* dred_env = nullptr;
+    size_t dred_len = 0;
+    if (_dupenv_s(&dred_env, &dred_len, "CD2_DRED") == 0 && dred_env) {
+      enable_dred = (dred_env[0] == '1');
+      std::free(dred_env);
+    }
+    char* nodred = nullptr;
+    size_t nodred_len = 0;
+    if (_dupenv_s(&nodred, &nodred_len, "CD2_NO_DRED") == 0 && nodred) {
+      if (nodred[0] == '1') enable_dred = false;
+      std::free(nodred);
+    }
+  }
+#else
+  if (const char* dred_env = std::getenv("CD2_DRED"); dred_env && dred_env[0] == '1') {
+    enable_dred = true;
+  }
+  if (const char* nodred = std::getenv("CD2_NO_DRED"); nodred && nodred[0] == '1') {
+    enable_dred = false;
+  }
+#endif
+  if (enable_dred) {
     ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred_settings)))) {
       dred_settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
       dred_settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      REXLOG_INFO("D3D12Backend: DRED enabled via CD2_DRED=1");
     }
   }
 
   // Pick first hardware adapter supporting D3D12 feature level 12_0 (fallback 11_0).
   ComPtr<IDXGIAdapter1> adapter;
+  DXGI_ADAPTER_DESC1 chosen_desc{};
+  const char* chosen_fl = "11_0";
   for (UINT i = 0; factory_->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
     DXGI_ADAPTER_DESC1 desc{};
     adapter->GetDesc1(&desc);
@@ -110,9 +139,13 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
       continue;
     }
     if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)))) {
+      chosen_desc = desc;
+      chosen_fl = "12_0";
       break;
     }
     if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
+      chosen_desc = desc;
+      chosen_fl = "11_0";
       break;
     }
     adapter.Reset();
@@ -123,6 +156,15 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
       REXLOG_ERROR("D3D12Backend: D3D12CreateDevice failed: 0x{:08X}", static_cast<uint32_t>(hr));
       return false;
     }
+  }
+  {
+    char gpu_name[128]{};
+    WideCharToMultiByte(CP_UTF8, 0, chosen_desc.Description, -1, gpu_name, sizeof(gpu_name) - 1,
+                        nullptr, nullptr);
+    REXLOG_INFO("D3D12Backend: adapter='{}' vid=0x{:04X} did=0x{:04X} vram={}MB fl={} dred={}",
+                gpu_name[0] ? gpu_name : "default", chosen_desc.VendorId, chosen_desc.DeviceId,
+                static_cast<uint64_t>(chosen_desc.DedicatedVideoMemory / (1024ull * 1024ull)),
+                chosen_fl, enable_dred ? 1 : 0);
   }
   device_.As(&info_queue_);
 
@@ -194,6 +236,8 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
   for (uint32_t i = 0; i < kFrameCount; ++i) {
     hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames_[i].allocator));
     if (FAILED(hr)) return false;
+    hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames_[i].upload_allocator));
+    if (FAILED(hr)) return false;
 
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -243,6 +287,10 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
                                   IID_PPV_ARGS(&cmd_list_));
   if (FAILED(hr)) return false;
   cmd_list_->Close();
+  hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].upload_allocator.Get(), nullptr,
+                                  IID_PPV_ARGS(&upload_cmd_list_));
+  if (FAILED(hr)) return false;
+  upload_cmd_list_->Close();
 
   hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
   if (FAILED(hr)) return false;
@@ -257,6 +305,12 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
 
 void D3D12Backend::Shutdown() {
   shutting_down_.store(true, std::memory_order_release);
+  std::function<void()> pre_cb;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pre_cb = std::move(pre_shutdown_cb_);
+  }
+  if (pre_cb) pre_cb();
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
 
@@ -282,6 +336,7 @@ void D3D12Backend::Shutdown() {
     f.occ_query_heap.Reset();
     f.transient_resources.clear();
     f.upload_buffer.Reset();
+    f.upload_allocator.Reset();
     f.allocator.Reset();
   }
   if (swapchain_) {
@@ -293,6 +348,11 @@ void D3D12Backend::Shutdown() {
   }
   ReleaseSwapChainResources();
   xenos_root_sig_.Reset();
+  upload_dirty_arenas_.clear();
+  upload_dirty_textures_.clear();
+  upload_barriers_.clear();
+  upload_cmd_open_ = false;
+  upload_cmd_list_.Reset();
   cmd_list_.Reset();
   swapchain_.Reset();
   srv_heap_.Reset();
@@ -310,6 +370,7 @@ void D3D12Backend::Shutdown() {
   device_.Reset();
   factory_.Reset();
   frame_open_ = false;
+  bound_heaps_valid_ = false;
 }
 
 bool D3D12Backend::CreateSwapChainResources() {
@@ -557,6 +618,7 @@ void D3D12Backend::SetDisplayMode(DisplayMode mode) {
 }
 
 void D3D12Backend::OnWindowFocusGained() {
+  verify_fullscreen_state_.store(true, std::memory_order_release);
   if (static_cast<DisplayMode>(desired_display_mode_.load(std::memory_order_acquire)) ==
       DisplayMode::kFullscreen) {
     reenter_fullscreen_requested_.store(true, std::memory_order_release);
@@ -735,7 +797,9 @@ void D3D12Backend::ApplyPendingDisplayMode() {
       static_cast<DisplayMode>(desired_display_mode_.load(std::memory_order_acquire));
   const uint32_t desired_mon = desired_monitor_index_.load(std::memory_order_acquire);
 
-  if (swapchain_ && dxgi_exclusive_active_) {
+  if (swapchain_ && dxgi_exclusive_active_ &&
+      (verify_fullscreen_state_.exchange(false, std::memory_order_acq_rel) || reenter_fs ||
+       req_gen != applied_display_mode_gen_)) {
     BOOL is_fs = FALSE;
     if (SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && !is_fs) {
       dxgi_exclusive_active_ = false;
@@ -810,11 +874,18 @@ uint64_t D3D12Backend::GetCompletedFenceValue(uint64_t min_needed) const {
 
 void D3D12Backend::WaitForFrame(uint32_t frame_idx) {
   const uint64_t val = frames_[frame_idx].fence_value;
+  uint64_t wait_us = 0;
   if (val != 0 && GetCompletedFenceValue(val) < val) {
+    const auto t0 = std::chrono::steady_clock::now();
     fence_->SetEventOnCompletion(val, fence_event_);
     WaitForSingleObject(fence_event_, INFINITE);
     (void)GetCompletedFenceValue(val);
+    wait_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count());
   }
+  last_wait_us_.store(wait_us, std::memory_order_relaxed);
 }
 
 void D3D12Backend::WaitForGpuIdle() {
@@ -845,11 +916,16 @@ bool D3D12Backend::BeginFrame() {
   f.overflow_offset = 0;
   f.overflow_capacity = 0;
   f.occ_cursor = 0;
+  f.upload_bytes.fill(0);
+  f.upload_calls.fill(0);
+  upload_cmd_open_ = false;
+  upload_dirty_arenas_.clear();
+  upload_dirty_textures_.clear();
   f.allocator->Reset();
   cmd_list_->Reset(f.allocator.Get(), nullptr);
 
-  ID3D12DescriptorHeap* heaps[2] = {srv_heap_.Get(), sampler_heap_.Get()};
-  cmd_list_->SetDescriptorHeaps(2, heaps);
+  bound_heaps_valid_ = false;
+  SetDescriptorHeapsIfChanged();
 
   backbuffer_index_ = swapchain_->GetCurrentBackBufferIndex();
   if (!backbuffers_[backbuffer_index_]) {
@@ -861,6 +937,83 @@ bool D3D12Backend::BeginFrame() {
 
   frame_open_ = true;
   return true;
+}
+
+void D3D12Backend::SetDescriptorHeapsIfChanged() {
+  if (bound_heaps_valid_ || !cmd_list_ || !srv_heap_ || !sampler_heap_) return;
+  ID3D12DescriptorHeap* heaps[2] = {srv_heap_.Get(), sampler_heap_.Get()};
+  cmd_list_->SetDescriptorHeaps(2, heaps);
+  bound_heaps_valid_ = true;
+}
+
+void D3D12Backend::RecordArenaUpload(ID3D12Resource* dst_arena, uint64_t dst_off,
+                                     ID3D12Resource* src_upload, uint64_t src_off, uint64_t bytes,
+                                     bool is_new_copy_dest) {
+  if (!initialized_.load(std::memory_order_acquire) || !frame_open_ || !dst_arena || !src_upload ||
+      bytes == 0 || !upload_cmd_list_) {
+    return;
+  }
+  if (!upload_cmd_open_) {
+    auto& f = frames_[frame_index_];
+    if (FAILED(f.upload_allocator->Reset())) return;
+    if (FAILED(upload_cmd_list_->Reset(f.upload_allocator.Get(), nullptr))) return;
+    upload_cmd_open_ = true;
+  }
+  bool seen = false;
+  for (ID3D12Resource* r : upload_dirty_arenas_) {
+    if (r == dst_arena) {
+      seen = true;
+      break;
+    }
+  }
+  if (!seen) {
+    if (!is_new_copy_dest) {
+      D3D12_RESOURCE_BARRIER b{};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = dst_arena;
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_GENERIC_READ;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      upload_cmd_list_->ResourceBarrier(1, &b);
+    }
+    upload_dirty_arenas_.push_back(dst_arena);
+  }
+  upload_cmd_list_->CopyBufferRegion(dst_arena, dst_off, src_upload, src_off, bytes);
+}
+
+bool D3D12Backend::RecordTextureUpload(ID3D12Resource* dst_tex, uint32_t subresource,
+                                       ID3D12Resource* src_upload, uint64_t src_off,
+                                       DXGI_FORMAT format, uint32_t width, uint32_t height,
+                                       uint32_t row_pitch) {
+  if (!initialized_.load(std::memory_order_acquire) || !frame_open_ || !dst_tex || !src_upload ||
+      !upload_cmd_list_) {
+    return false;
+  }
+  if (!upload_cmd_open_) {
+    auto& f = frames_[frame_index_];
+    if (FAILED(f.upload_allocator->Reset())) return false;
+    if (FAILED(upload_cmd_list_->Reset(f.upload_allocator.Get(), nullptr))) return false;
+    upload_cmd_open_ = true;
+  }
+  D3D12_TEXTURE_COPY_LOCATION dloc{}, sloc{};
+  dloc.pResource = dst_tex;
+  dloc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dloc.SubresourceIndex = subresource;
+  sloc.pResource = src_upload;
+  sloc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  sloc.PlacedFootprint.Offset = src_off;
+  sloc.PlacedFootprint.Footprint.Format = format;
+  sloc.PlacedFootprint.Footprint.Width = width;
+  sloc.PlacedFootprint.Footprint.Height = height;
+  sloc.PlacedFootprint.Footprint.Depth = 1;
+  sloc.PlacedFootprint.Footprint.RowPitch = row_pitch;
+  upload_cmd_list_->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+  return true;
+}
+
+void D3D12Backend::FinalizeNewTextureUpload(ID3D12Resource* dst_tex) {
+  if (!dst_tex || !upload_cmd_open_) return;
+  upload_dirty_textures_.push_back(dst_tex);
 }
 
 void D3D12Backend::EndFrameAndPresent(bool vsync) {
@@ -904,6 +1057,43 @@ void D3D12Backend::EndFrameAndPresent(bool vsync) {
       REXLOG_ERROR("D3D12Backend: cmd_list_->Close() failed 0x{:08X}", static_cast<uint32_t>(close_hr));
     }
   }
+  bool submit_upload_list = false;
+  if (upload_cmd_open_) {
+    if (!upload_dirty_arenas_.empty() || !upload_dirty_textures_.empty()) {
+      upload_barriers_.clear();
+      upload_barriers_.reserve(upload_dirty_arenas_.size() + upload_dirty_textures_.size());
+      for (ID3D12Resource* r : upload_dirty_arenas_) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        upload_barriers_.push_back(b);
+      }
+      for (ID3D12Resource* t : upload_dirty_textures_) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = t;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        upload_barriers_.push_back(b);
+      }
+      upload_cmd_list_->ResourceBarrier(static_cast<UINT>(upload_barriers_.size()),
+                                        upload_barriers_.data());
+    }
+    const HRESULT up_close_hr = upload_cmd_list_->Close();
+    upload_cmd_open_ = false;
+    upload_dirty_arenas_.clear();
+    upload_dirty_textures_.clear();
+    if (SUCCEEDED(up_close_hr)) {
+      submit_upload_list = true;
+    } else {
+      REXLOG_ERROR("D3D12Backend: upload_cmd_list_->Close() failed 0x{:08X}",
+                   static_cast<uint32_t>(up_close_hr));
+    }
+  }
   {
     static int s_iq_logged = 0;
     if (s_iq_logged < 40 && info_queue_) {
@@ -928,25 +1118,33 @@ void D3D12Backend::EndFrameAndPresent(bool vsync) {
     }
   }
   if (SUCCEEDED(close_hr)) {
-    ID3D12CommandList* lists[1] = {cmd_list_.Get()};
-    queue_->ExecuteCommandLists(1, lists);
+    if (submit_upload_list) {
+      ID3D12CommandList* lists[2] = {upload_cmd_list_.Get(), cmd_list_.Get()};
+      queue_->ExecuteCommandLists(2, lists);
+    } else {
+      ID3D12CommandList* lists[1] = {cmd_list_.Get()};
+      queue_->ExecuteCommandLists(1, lists);
+    }
   }
 
   UINT sync_interval = vsync ? 1 : 0;
   bool is_dxgi_fs = dxgi_exclusive_active_;
-  if (is_dxgi_fs && swapchain_) {
-    BOOL fs_state = FALSE;
-    if (SUCCEEDED(swapchain_->GetFullscreenState(&fs_state, nullptr)) && !fs_state) {
-      dxgi_exclusive_active_ = false;
-      is_dxgi_fs = false;
-    }
-  }
   UINT present_flags =
       (vsync || !allow_tearing_ || is_dxgi_fs) ? 0 : DXGI_PRESENT_ALLOW_TEARING;
+  const auto p_t0 = std::chrono::steady_clock::now();
   HRESULT phr = swapchain_->Present(sync_interval, present_flags);
   if (FAILED(phr) && present_flags != 0) {
     phr = swapchain_->Present(sync_interval, 0);
   }
+  if (phr == DXGI_STATUS_OCCLUDED || phr == DXGI_ERROR_INVALID_CALL ||
+      phr == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS) {
+    verify_fullscreen_state_.store(true, std::memory_order_release);
+  }
+  last_present_us_.store(
+      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - p_t0)
+                                .count()),
+      std::memory_order_relaxed);
   if (FAILED(phr) && (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET)) {
     static bool s_dred_logged = false;
     if (!s_dred_logged && device_) {
@@ -1012,13 +1210,17 @@ bool D3D12Backend::TryReadOcclusionQuery(uint32_t frame_idx, uint32_t slot, uint
   return true;
 }
 
-UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment) {
+UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment, UploadTag tag) {
   UploadAllocation out{};
   if (!initialized_.load(std::memory_order_acquire) || size == 0) return out;
   // Keep a 4 KB mapped safety tail at the end of every upload buffer so trimmed root CBVs
   // bound to shaders declaring float4 g_C[256] can never trigger an OOB GPU prefetch fault.
   constexpr uint32_t kCbTailGuardBytes = 4096u;
   auto& f = frames_[frame_index_];
+  const size_t ti = std::min<size_t>(static_cast<size_t>(tag),
+                                     static_cast<size_t>(UploadTag::kCount) - 1u);
+  f.upload_bytes[ti] += size;
+  ++f.upload_calls[ti];
   const uint32_t aligned = (f.upload_offset + alignment - 1) & ~(alignment - 1);
   if (aligned + size + kCbTailGuardBytes > kUploadRingBytesPerFrame) {
     // Bump-allocate from chained 64 MB overflow chunks instead of creating thousands of tiny
@@ -1057,9 +1259,16 @@ UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment)
       static int s_overflow_warns = 0;
       if (s_overflow_warns < 10) {
         ++s_overflow_warns;
-        REXLOG_INFO("D3D12Backend: allocated {} MB upload overflow chunk (primary={} MB, req={})",
-                    chunk_bytes / (1024u * 1024u), kUploadRingBytesPerFrame / (1024u * 1024u),
-                    size);
+        const auto mb = [&](UploadTag t) -> double {
+          return static_cast<double>(f.upload_bytes[static_cast<size_t>(t)]) / (1024.0 * 1024.0);
+        };
+        REXLOG_INFO(
+            "D3D12Backend: allocated {} MB upload overflow chunk (primary={} MB, req={}, "
+            "tex={:.1f}MB vf_s={:.1f}MB vf_d={:.1f}MB vb_s={:.1f}MB vb_d={:.1f}MB ib={:.1f}MB oth={:.1f}MB)",
+            chunk_bytes / (1024u * 1024u), kUploadRingBytesPerFrame / (1024u * 1024u), size,
+            mb(UploadTag::kTex), mb(UploadTag::kVfStatic), mb(UploadTag::kVfDyn),
+            mb(UploadTag::kVbStatic), mb(UploadTag::kVbDyn), mb(UploadTag::kIb),
+            mb(UploadTag::kOther));
       }
     }
     out.cpu_ptr = f.overflow_cpu_ptr + ov_aligned;

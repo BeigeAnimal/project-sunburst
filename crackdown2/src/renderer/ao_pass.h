@@ -3,6 +3,7 @@
 #include "renderer/d3d12_backend.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace crackdown2::renderer {
 
@@ -55,10 +56,11 @@ class AOPass {
                          ID3D12Resource** out_color_res = nullptr);
 
  private:
-  bool EnsurePipelines();
+  bool EnsurePipelines(AmbientOcclusionMode mode);
   bool EnsureTargets(uint32_t width, uint32_t height);
 
-  bool pipelines_ready_ = false;
+  bool root_sig_ready_ = false;
+  std::vector<uint8_t> fs_vs_bc_;
   ComPtr<ID3D12RootSignature> root_sig_;
   ComPtr<ID3D12PipelineState> ssao_pso_;
   ComPtr<ID3D12PipelineState> cacao_pso_;

@@ -479,7 +479,8 @@ void AOPass::Shutdown() {
   blur_pso_.Reset();
   composite_pso_.Reset();
   root_sig_.Reset();
-  pipelines_ready_ = false;
+  fs_vs_bc_.clear();
+  root_sig_ready_ = false;
 }
 
 void AOPass::ReleaseTargets() {
@@ -503,78 +504,81 @@ void AOPass::ReleaseTargets() {
   ao_height_ = 0;
 }
 
-bool AOPass::EnsurePipelines() {
-  if (pipelines_ready_) return true;
+bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
   auto& backend = D3D12Backend::Instance();
   if (!backend.IsInitialized()) return false;
   ID3D12Device* dev = backend.device();
-
-  // Root signature: 12 32-bit constants (b0), 3 SRV tables (t0, t1, t2).
-  // All AO shaders use .Load()/.GetDimensions(), so no samplers are needed.
-  D3D12_DESCRIPTOR_RANGE srv_range0{};
-  srv_range0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-  srv_range0.NumDescriptors = 1;
-  srv_range0.BaseShaderRegister = 0;
-
-  D3D12_DESCRIPTOR_RANGE srv_range1{};
-  srv_range1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-  srv_range1.NumDescriptors = 1;
-  srv_range1.BaseShaderRegister = 1;
-
-  D3D12_DESCRIPTOR_RANGE srv_range2{};
-  srv_range2.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-  srv_range2.NumDescriptors = 1;
-  srv_range2.BaseShaderRegister = 2;
-
-  D3D12_ROOT_PARAMETER params[4]{};
-  params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  params[0].Constants.ShaderRegister = 0;
-  params[0].Constants.Num32BitValues = sizeof(AORootConstants) / 4;
-  params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-  params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-  params[1].DescriptorTable.NumDescriptorRanges = 1;
-  params[1].DescriptorTable.pDescriptorRanges = &srv_range0;
-  params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-  params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-  params[2].DescriptorTable.NumDescriptorRanges = 1;
-  params[2].DescriptorTable.pDescriptorRanges = &srv_range1;
-  params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-  params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-  params[3].DescriptorTable.NumDescriptorRanges = 1;
-  params[3].DescriptorTable.pDescriptorRanges = &srv_range2;
-  params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-  D3D12_ROOT_SIGNATURE_DESC rs_desc{};
-  rs_desc.NumParameters = 4;
-  rs_desc.pParameters = params;
-  rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-  ComPtr<ID3DBlob> sig_blob, err_blob;
-  HRESULT hr = D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
-                                           &sig_blob, &err_blob);
-  if (FAILED(hr)) {
-    REXLOG_ERROR("AOPass: D3D12SerializeRootSignature failed 0x{:08X}", static_cast<uint32_t>(hr));
-    return false;
-  }
-  hr = dev->CreateRootSignature(0, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
-                                IID_PPV_ARGS(&root_sig_));
-  if (FAILED(hr)) {
-    REXLOG_ERROR("AOPass: CreateRootSignature failed 0x{:08X}", static_cast<uint32_t>(hr));
-    return false;
-  }
-
   auto& sc = ShaderCache::Instance();
-  auto vs_bc = sc.CompileHlsl(kAOFsVsHlsl, false);
-  if (vs_bc.empty()) {
-    REXLOG_ERROR("AOPass: failed to compile fullscreen VS");
-    return false;
+
+  if (!root_sig_ready_) {
+    // Root signature: 12 32-bit constants (b0), 3 SRV tables (t0, t1, t2).
+    // All AO shaders use .Load()/.GetDimensions(), so no samplers are needed.
+    D3D12_DESCRIPTOR_RANGE srv_range0{};
+    srv_range0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range0.NumDescriptors = 1;
+    srv_range0.BaseShaderRegister = 0;
+
+    D3D12_DESCRIPTOR_RANGE srv_range1{};
+    srv_range1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range1.NumDescriptors = 1;
+    srv_range1.BaseShaderRegister = 1;
+
+    D3D12_DESCRIPTOR_RANGE srv_range2{};
+    srv_range2.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range2.NumDescriptors = 1;
+    srv_range2.BaseShaderRegister = 2;
+
+    D3D12_ROOT_PARAMETER params[4]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.Num32BitValues = sizeof(AORootConstants) / 4;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges = &srv_range0;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable.NumDescriptorRanges = 1;
+    params[2].DescriptorTable.pDescriptorRanges = &srv_range1;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[3].DescriptorTable.NumDescriptorRanges = 1;
+    params[3].DescriptorTable.pDescriptorRanges = &srv_range2;
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 4;
+    rs_desc.pParameters = params;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    ComPtr<ID3DBlob> sig_blob, err_blob;
+    HRESULT hr = D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                             &sig_blob, &err_blob);
+    if (FAILED(hr)) {
+      REXLOG_ERROR("AOPass: D3D12SerializeRootSignature failed 0x{:08X}", static_cast<uint32_t>(hr));
+      return false;
+    }
+    hr = dev->CreateRootSignature(0, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
+                                  IID_PPV_ARGS(&root_sig_));
+    if (FAILED(hr)) {
+      REXLOG_ERROR("AOPass: CreateRootSignature failed 0x{:08X}", static_cast<uint32_t>(hr));
+      return false;
+    }
+
+    fs_vs_bc_ = sc.CompileHlsl(kAOFsVsHlsl, false);
+    if (fs_vs_bc_.empty()) {
+      REXLOG_ERROR("AOPass: failed to compile fullscreen VS");
+      return false;
+    }
+    root_sig_ready_ = true;
   }
 
   auto MakePso = [&](const char* body, const char* dbg_name, DXGI_FORMAT rt_fmt,
                      ComPtr<ID3D12PipelineState>& out_pso) -> bool {
+    if (out_pso) return true;
     std::string full_src = std::string(kAOCommonHeader) + body;
     auto ps_bc = sc.CompileHlsl(full_src, true);
     if (ps_bc.empty()) {
@@ -583,7 +587,7 @@ bool AOPass::EnsurePipelines() {
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = root_sig_.Get();
-    desc.VS = {vs_bc.data(), vs_bc.size()};
+    desc.VS = {fs_vs_bc_.data(), fs_vs_bc_.size()};
     desc.PS = {ps_bc.data(), ps_bc.size()};
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.SampleMask = UINT_MAX;
@@ -599,19 +603,23 @@ bool AOPass::EnsurePipelines() {
                    static_cast<uint32_t>(phr));
       return false;
     }
+    REXLOG_INFO("AOPass: initialized D3D12 pipeline {}", dbg_name);
     return true;
   };
 
-  if (!MakePso(kSsaoPsBody, "ao_ssao_ps", DXGI_FORMAT_R8_UNORM, ssao_pso_)) return false;
-  if (!MakePso(kCacaoPsBody, "ao_cacao_ps", DXGI_FORMAT_R8_UNORM, cacao_pso_)) return false;
-  if (!MakePso(kHbaoPsBody, "ao_hbao_ps", DXGI_FORMAT_R8_UNORM, hbao_pso_)) return false;
   if (!MakePso(kBlurPsBody, "ao_blur_ps", DXGI_FORMAT_R8_UNORM, blur_pso_)) return false;
   if (!MakePso(kCompositePsBody, "ao_composite_ps", DXGI_FORMAT_R8G8B8A8_UNORM, composite_pso_))
     return false;
-
-  pipelines_ready_ = true;
-  REXLOG_INFO("AOPass: initialized D3D12 pipelines (SSAO, CACAO, HBAO+)");
-  return true;
+  switch (mode) {
+    case AmbientOcclusionMode::kSsao:
+      return MakePso(kSsaoPsBody, "ao_ssao_ps", DXGI_FORMAT_R8_UNORM, ssao_pso_);
+    case AmbientOcclusionMode::kCacao:
+      return MakePso(kCacaoPsBody, "ao_cacao_ps", DXGI_FORMAT_R8_UNORM, cacao_pso_);
+    case AmbientOcclusionMode::kHbaoPlus:
+      return MakePso(kHbaoPsBody, "ao_hbao_ps", DXGI_FORMAT_R8_UNORM, hbao_pso_);
+    default:
+      return false;
+  }
 }
 
 bool AOPass::EnsureTargets(uint32_t width, uint32_t height) {
@@ -682,7 +690,7 @@ DescriptorHandle AOPass::Apply(AmbientOcclusionMode mode, const AOPassInputs& in
       !inputs.depth_srv.valid() || inputs.width == 0 || inputs.height == 0) {
     return {};
   }
-  if (!EnsurePipelines()) return {};
+  if (!EnsurePipelines(mode)) return {};
   if (!EnsureTargets(inputs.width, inputs.height)) return {};
 
   auto& backend = D3D12Backend::Instance();
@@ -719,8 +727,7 @@ DescriptorHandle AOPass::Apply(AmbientOcclusionMode mode, const AOPassInputs& in
     if (count > 0) cmd->ResourceBarrier(count, barriers);
   };
 
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
 
   // Passes 1..3 run at half resolution (ao_width_ x ao_height_) for 4-6x lower GPU cost and

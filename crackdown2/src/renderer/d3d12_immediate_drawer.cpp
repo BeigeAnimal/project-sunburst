@@ -55,6 +55,7 @@ float4 main(PSIn p) : SV_Target {
 }  // namespace
 
 D3D12ImmediateDrawer::~D3D12ImmediateDrawer() {
+  StopGlyphWorker();
   auto& backend = D3D12Backend::Instance();
   std::lock_guard<std::mutex> lock(tex_mutex_);
   for (auto& [id, tex] : textures_) {
@@ -432,8 +433,7 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
   if (fb_w <= 0.0f || fb_h <= 0.0f || draw_data.CmdListsCount <= 0) return;
 
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(pso_triangles_.Get());
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -671,6 +671,49 @@ bool D3D12ImmediateDrawer::RenderPromptGroupInScene(uint32_t group_id,
   return DrawPromptQuadList(rt_w, rt_h);
 }
 
+void D3D12ImmediateDrawer::EnsureGlyphWorkerStarted() {
+  if (glyph_worker_started_) return;
+  glyph_worker_started_ = true;
+  glyph_worker_stop_ = false;
+  glyph_worker_ = std::thread([this]() { GlyphWorkerLoop(); });
+}
+
+void D3D12ImmediateDrawer::StopGlyphWorker() {
+  if (!glyph_worker_started_) return;
+  {
+    std::lock_guard<std::mutex> lock(glyph_io_mutex_);
+    glyph_worker_stop_ = true;
+    glyph_decode_queue_.clear();
+  }
+  glyph_io_cv_.notify_all();
+  if (glyph_worker_.joinable()) {
+    glyph_worker_.join();
+  }
+  glyph_worker_started_ = false;
+}
+
+void D3D12ImmediateDrawer::GlyphWorkerLoop() {
+  for (;;) {
+    GlyphDecodeRequest req;
+    {
+      std::unique_lock<std::mutex> lock(glyph_io_mutex_);
+      glyph_io_cv_.wait(lock, [this]() { return glyph_worker_stop_ || !glyph_decode_queue_.empty(); });
+      if (glyph_worker_stop_) break;
+      req = std::move(glyph_decode_queue_.front());
+      glyph_decode_queue_.pop_front();
+    }
+    GlyphDecodeResult res;
+    res.key = std::move(req.key);
+    res.ok = crackdown2::PromptGlyphs::LoadPngRgba(req.path, res.width, res.height, res.rgba);
+    {
+      std::lock_guard<std::mutex> lock(glyph_io_mutex_);
+      if (!glyph_worker_stop_) {
+        glyph_decode_results_.push_back(std::move(res));
+      }
+    }
+  }
+}
+
 bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
   auto& backend = D3D12Backend::Instance();
   if (!backend.IsInitialized() || !backend.frame_open()) return false;
@@ -685,9 +728,30 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
 
   if (!EnsurePipeline()) return false;
 
-  // Lazily decode and enqueue any newly requested Kenney PNGs, resolving IDs once.
-  prompt_tex_ids_.resize(prompt_quads_.size());
+  // Drain any asynchronously decoded Kenney PNGs completed by the background worker.
   bool any_new_tex = false;
+  std::vector<GlyphDecodeResult> ready_results;
+  {
+    std::lock_guard<std::mutex> lock(glyph_io_mutex_);
+    if (!glyph_decode_results_.empty()) {
+      ready_results.swap(glyph_decode_results_);
+    }
+  }
+  for (auto& res : ready_results) {
+    glyph_inflight_cache_.erase(res.key);
+    if (res.ok) {
+      const ImTextureID id = CreateTexture(res.width, res.height, res.rgba.data());
+      glyph_tex_cache_.emplace(res.key, id);
+      any_new_tex = true;
+      REXLOG_INFO("PromptGlyphs: loaded '{}' ({}x{})", res.key, res.width, res.height);
+    } else {
+      glyph_missing_cache_.insert(std::move(res.key));
+    }
+  }
+
+  // Enqueue any newly requested Kenney PNGs onto the background worker (zero render-thread I/O).
+  prompt_tex_ids_.resize(prompt_quads_.size());
+  bool queued_any = false;
   for (size_t i = 0; i < prompt_quads_.size(); ++i) {
     const auto& q = prompt_quads_[i];
     prompt_tex_ids_[i] = ImTextureID_Invalid;
@@ -697,23 +761,22 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
       prompt_tex_ids_[i] = cit->second;
       continue;
     }
-    if (glyph_missing_cache_.find(key_sv) != glyph_missing_cache_.end()) {
+    if (glyph_missing_cache_.find(key_sv) != glyph_missing_cache_.end() ||
+        glyph_inflight_cache_.find(key_sv) != glyph_inflight_cache_.end()) {
       continue;
     }
     std::string key(key_sv);
     const auto path = crackdown2::PromptGlyphs::Instance().ResolveGlyphPath(q.filename);
-    uint32_t w = 0, h = 0;
-    std::vector<uint8_t> rgba;
-    if (crackdown2::PromptGlyphs::LoadPngRgba(path, w, h, rgba)) {
-      const ImTextureID id = CreateTexture(w, h, rgba.data());
-      glyph_tex_cache_.emplace(std::move(key), id);
-      prompt_tex_ids_[i] = id;
-      any_new_tex = true;
-      REXLOG_INFO("PromptGlyphs: loaded '{}' ({}x{})", key_sv, w, h);
-    } else {
-      glyph_missing_cache_.insert(std::move(key));
-      REXLOG_WARN("PromptGlyphs: failed to load '{}'", path.string());
+    glyph_inflight_cache_.insert(key);
+    EnsureGlyphWorkerStarted();
+    {
+      std::lock_guard<std::mutex> lock(glyph_io_mutex_);
+      glyph_decode_queue_.push_back({std::move(key), path});
     }
+    queued_any = true;
+  }
+  if (queued_any) {
+    glyph_io_cv_.notify_one();
   }
 
   ++overlay_frame_;
@@ -728,8 +791,7 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
 bool D3D12ImmediateDrawer::DrawPromptQuadList(uint32_t rt_w, uint32_t rt_h) {
   auto& backend = D3D12Backend::Instance();
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(pso_triangles_.Get());
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1030,8 +1092,7 @@ void D3D12ImmediateDrawer::RenderCustomCursor(bool state_already_bound) {
 
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
   if (!state_already_bound) {
-    ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-    cmd->SetDescriptorHeaps(2, heaps);
+    backend.SetDescriptorHeapsIfChanged();
     cmd->SetGraphicsRootSignature(root_sig_.Get());
     cmd->SetPipelineState(pso_triangles_.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

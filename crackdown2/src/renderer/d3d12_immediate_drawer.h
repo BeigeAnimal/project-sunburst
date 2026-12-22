@@ -1,12 +1,15 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -86,9 +89,32 @@ class D3D12ImmediateDrawer final : public rex::IOverlayRenderer {
       return std::hash<std::string_view>{}(sv);
     }
   };
+  struct GlyphDecodeRequest {
+    std::string key;
+    std::filesystem::path path;
+  };
+  struct GlyphDecodeResult {
+    std::string key;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgba;
+    bool ok = false;
+  };
+  void EnsureGlyphWorkerStarted();
+  void StopGlyphWorker();
+  void GlyphWorkerLoop();
+
   std::unordered_map<std::string, ImTextureID, TransparentStringHash, std::equal_to<>>
       glyph_tex_cache_;
   std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> glyph_missing_cache_;
+  std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> glyph_inflight_cache_;
+  std::mutex glyph_io_mutex_;
+  std::condition_variable glyph_io_cv_;
+  std::deque<GlyphDecodeRequest> glyph_decode_queue_;
+  std::vector<GlyphDecodeResult> glyph_decode_results_;
+  std::thread glyph_worker_;
+  bool glyph_worker_stop_ = false;
+  bool glyph_worker_started_ = false;
   std::vector<crackdown2::PromptRenderQuad> prompt_quads_;
   std::vector<ImTextureID> prompt_tex_ids_;
 

@@ -72,9 +72,14 @@ class AAPass {
   static void ComputeHaltonJitter(uint64_t frame_index, float& out_x, float& out_y);
 
  private:
-  bool EnsureCommonPipelines();
+  bool EnsureRootSigAndSamplers();
+  bool EnsureFxaaPipeline();
+  bool EnsureSmaaPipelines();
+  bool EnsureMvPipelines();
+  bool EnsureFsraaPipelines();
+  bool EnsureRcasPipeline();
   bool EnsureTargets(uint32_t width, uint32_t height, bool need_smaa, bool need_mv,
-                     bool need_dlaa_depth, bool need_fsraa, bool need_sharp);
+                     bool need_dlaa_depth, bool need_fsraa, bool need_sharp, bool need_uav);
   void RunRcas(ID3D12GraphicsCommandList* cmd, DescriptorHandle src_srv, uint32_t width,
                uint32_t height, float sharpness);
   bool EnsureNgxInitialized();
@@ -91,7 +96,8 @@ class AAPass {
   bool RunXess(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs);
 
   // Common fullscreen triangle root signature & VS/PS PSOs
-  bool pipelines_ready_ = false;
+  bool root_sig_ready_ = false;
+  std::vector<uint8_t> fs_vs_bc_;
   ComPtr<ID3D12RootSignature> root_sig_;
   ComPtr<ID3D12PipelineState> fxaa_pso_;
   ComPtr<ID3D12PipelineState> smaa_edge_pso_;
@@ -108,9 +114,10 @@ class AAPass {
   uint32_t cur_width_ = 0;
   uint32_t cur_height_ = 0;
 
-  // Shared AA output (R8G8B8A8_UNORM, ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS)
+  // Shared AA output (R8G8B8A8_UNORM, ALLOW_RENDER_TARGET; ALLOW_UNORDERED_ACCESS only when DLAA/XeSS need it)
   ComPtr<ID3D12Resource> aa_output_;
   D3D12_RESOURCE_STATES aa_output_state_ = D3D12_RESOURCE_STATE_COMMON;
+  bool aa_output_has_uav_ = false;
   DescriptorHandle aa_output_rtv_{};
   DescriptorHandle aa_output_srv_{};
 

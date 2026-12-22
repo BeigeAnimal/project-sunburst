@@ -692,6 +692,7 @@ void AAPass::ReleaseTargets() {
     st = D3D12_RESOURCE_STATE_COMMON;
   };
   release_tex(aa_output_, aa_output_state_);
+  aa_output_has_uav_ = false;
   release_tex(sharp_output_, sharp_output_state_);
   release_tex(smaa_edges_, smaa_edges_state_);
   release_tex(smaa_weights_, smaa_weights_state_);
@@ -743,21 +744,16 @@ void AAPass::Shutdown() {
   fsraa_resolve_pso_.Reset();
   fsraa_rcas_pso_.Reset();
   root_sig_.Reset();
-  pipelines_ready_ = false;
+  fs_vs_bc_.clear();
+  root_sig_ready_ = false;
 }
 
-bool AAPass::EnsureCommonPipelines() {
-  if (pipelines_ready_) return true;
+bool AAPass::EnsureRootSigAndSamplers() {
+  if (root_sig_ready_) return true;
   auto& backend = D3D12Backend::Instance();
   ID3D12Device* dev = backend.device();
   if (!dev) return false;
 
-  // Root signature:
-  //   0: SRV table t0 (1 descriptor)
-  //   1: SRV table t1 (1 descriptor)
-  //   2: Sampler table s0 (linear)
-  //   3: Sampler table s1 (point)
-  //   4: 20 x 32-bit root constants at b0 (AAConstants)
   D3D12_DESCRIPTOR_RANGE r_t0{};
   r_t0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
   r_t0.NumDescriptors = 1;
@@ -819,38 +815,9 @@ bool AAPass::EnsureCommonPipelines() {
     return false;
   }
 
-  auto& sc = ShaderCache::Instance();
-  auto vs = sc.CompileHlsl(kFullscreenVs, false);
-  auto fxaa_ps = sc.CompileHlsl(kFxaaPs, true);
-  auto smaa_edge_ps = sc.CompileHlsl(kSmaaEdgePs, true);
-  auto smaa_weight_ps = sc.CompileHlsl(kSmaaWeightPs, true);
-  auto smaa_blend_ps = sc.CompileHlsl(kSmaaBlendPs, true);
-  auto mv_ps = sc.CompileHlsl(kMotionVectorDepthPs, true);
-  auto mv_only_ps = sc.CompileHlsl(kMotionVectorOnlyPs, true);
-  auto fsraa_resolve_ps = sc.CompileHlsl(kFsraaResolvePs, true);
-  auto fsraa_rcas_ps = sc.CompileHlsl(kFsraaRcasPs, true);
-
-  const DXGI_FORMAT fmt_rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
-  const DXGI_FORMAT fmt_rg8 = DXGI_FORMAT_R8G8_UNORM;
-  const DXGI_FORMAT fmt_rg16f = DXGI_FORMAT_R16G16_FLOAT;
-  const DXGI_FORMAT fmts_mv[2] = {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
-
-  fxaa_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, fxaa_ps, &fmt_rgba8, 1);
-  smaa_edge_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, smaa_edge_ps, &fmt_rg8, 1);
-  smaa_weight_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, smaa_weight_ps, &fmt_rgba8, 1);
-  smaa_blend_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, smaa_blend_ps, &fmt_rgba8, 1);
-  mv_depth_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, mv_ps, fmts_mv, 2);
-  mv_only_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, mv_only_ps, &fmt_rg16f, 1);
-  fsraa_resolve_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, fsraa_resolve_ps, &fmt_rgba8, 1);
-  fsraa_rcas_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), vs, fsraa_rcas_ps, &fmt_rgba8, 1);
-
-  if (!fxaa_pso_ || !smaa_edge_pso_ || !smaa_weight_pso_ || !smaa_blend_pso_ || !mv_depth_pso_ ||
-      !mv_only_pso_ || !fsraa_resolve_pso_ || !fsraa_rcas_pso_) {
-    REXLOG_ERROR(
-        "AAPass: failed to compile one or more AA PSOs (fxaa={} smaa={}/{}/{} mv={}/{} fsraa={}/{})",
-        fxaa_pso_ != nullptr, smaa_edge_pso_ != nullptr, smaa_weight_pso_ != nullptr,
-        smaa_blend_pso_ != nullptr, mv_depth_pso_ != nullptr, mv_only_pso_ != nullptr,
-        fsraa_resolve_pso_ != nullptr, fsraa_rcas_pso_ != nullptr);
+  fs_vs_bc_ = ShaderCache::Instance().CompileHlsl(kFullscreenVs, false);
+  if (fs_vs_bc_.empty()) {
+    REXLOG_ERROR("AAPass: failed to compile fullscreen VS");
     return false;
   }
 
@@ -875,13 +842,107 @@ bool AAPass::EnsureCommonPipelines() {
     dev->CreateSampler(&sd, point_sampler_.cpu);
   }
 
-  pipelines_ready_ = true;
-  REXLOG_INFO("AAPass: initialized FXAA + 3-pass SMAA + DLAA MV pipelines");
+  root_sig_ready_ = true;
   return true;
 }
 
+bool AAPass::EnsureFxaaPipeline() {
+  if (fxaa_pso_) return true;
+  if (!EnsureRootSigAndSamplers()) return false;
+  const DXGI_FORMAT fmt_rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  auto fxaa_ps = ShaderCache::Instance().CompileHlsl(kFxaaPs, true);
+  fxaa_pso_ = CreateFullscreenPso(D3D12Backend::Instance().device(), root_sig_.Get(), fs_vs_bc_,
+                                  fxaa_ps, &fmt_rgba8, 1);
+  if (!fxaa_pso_) REXLOG_ERROR("AAPass: failed to compile FXAA PSO");
+  return fxaa_pso_ != nullptr;
+}
+
+bool AAPass::EnsureSmaaPipelines() {
+  if (smaa_edge_pso_ && smaa_weight_pso_ && smaa_blend_pso_) return true;
+  if (!EnsureRootSigAndSamplers()) return false;
+  auto& sc = ShaderCache::Instance();
+  ID3D12Device* dev = D3D12Backend::Instance().device();
+  const DXGI_FORMAT fmt_rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  const DXGI_FORMAT fmt_rg8 = DXGI_FORMAT_R8G8_UNORM;
+  if (!smaa_edge_pso_) {
+    smaa_edge_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                         sc.CompileHlsl(kSmaaEdgePs, true), &fmt_rg8, 1);
+  }
+  if (!smaa_weight_pso_) {
+    smaa_weight_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                           sc.CompileHlsl(kSmaaWeightPs, true), &fmt_rgba8, 1);
+  }
+  if (!smaa_blend_pso_) {
+    smaa_blend_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                          sc.CompileHlsl(kSmaaBlendPs, true), &fmt_rgba8, 1);
+  }
+  if (!smaa_edge_pso_ || !smaa_weight_pso_ || !smaa_blend_pso_) {
+    REXLOG_ERROR("AAPass: failed to compile SMAA PSOs ({}/{}/{})",
+                 smaa_edge_pso_ != nullptr, smaa_weight_pso_ != nullptr, smaa_blend_pso_ != nullptr);
+    return false;
+  }
+  return true;
+}
+
+bool AAPass::EnsureMvPipelines() {
+  if (mv_depth_pso_ && mv_only_pso_) return true;
+  if (!EnsureRootSigAndSamplers()) return false;
+  auto& sc = ShaderCache::Instance();
+  ID3D12Device* dev = D3D12Backend::Instance().device();
+  const DXGI_FORMAT fmt_rg16f = DXGI_FORMAT_R16G16_FLOAT;
+  const DXGI_FORMAT fmts_mv[2] = {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+  if (!mv_depth_pso_) {
+    mv_depth_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                        sc.CompileHlsl(kMotionVectorDepthPs, true), fmts_mv, 2);
+  }
+  if (!mv_only_pso_) {
+    mv_only_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                       sc.CompileHlsl(kMotionVectorOnlyPs, true), &fmt_rg16f, 1);
+  }
+  if (!mv_depth_pso_ || !mv_only_pso_) {
+    REXLOG_ERROR("AAPass: failed to compile MV PSOs ({}/{})",
+                 mv_depth_pso_ != nullptr, mv_only_pso_ != nullptr);
+    return false;
+  }
+  return true;
+}
+
+bool AAPass::EnsureFsraaPipelines() {
+  if (fsraa_resolve_pso_ && fsraa_rcas_pso_) return true;
+  if (!EnsureRootSigAndSamplers()) return false;
+  auto& sc = ShaderCache::Instance();
+  ID3D12Device* dev = D3D12Backend::Instance().device();
+  const DXGI_FORMAT fmt_rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  if (!fsraa_resolve_pso_) {
+    fsraa_resolve_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                             sc.CompileHlsl(kFsraaResolvePs, true), &fmt_rgba8, 1);
+  }
+  if (!fsraa_rcas_pso_) {
+    fsraa_rcas_pso_ = CreateFullscreenPso(dev, root_sig_.Get(), fs_vs_bc_,
+                                          sc.CompileHlsl(kFsraaRcasPs, true), &fmt_rgba8, 1);
+  }
+  if (!fsraa_resolve_pso_ || !fsraa_rcas_pso_) {
+    REXLOG_ERROR("AAPass: failed to compile FSRAA PSOs ({}/{})",
+                 fsraa_resolve_pso_ != nullptr, fsraa_rcas_pso_ != nullptr);
+    return false;
+  }
+  return true;
+}
+
+bool AAPass::EnsureRcasPipeline() {
+  if (fsraa_rcas_pso_) return true;
+  if (!EnsureRootSigAndSamplers()) return false;
+  const DXGI_FORMAT fmt_rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
+  fsraa_rcas_pso_ = CreateFullscreenPso(D3D12Backend::Instance().device(), root_sig_.Get(),
+                                        fs_vs_bc_,
+                                        ShaderCache::Instance().CompileHlsl(kFsraaRcasPs, true),
+                                        &fmt_rgba8, 1);
+  if (!fsraa_rcas_pso_) REXLOG_ERROR("AAPass: failed to compile RCAS PSO");
+  return fsraa_rcas_pso_ != nullptr;
+}
+
 bool AAPass::EnsureTargets(uint32_t width, uint32_t height, bool need_smaa, bool need_mv,
-                           bool need_dlaa_depth, bool need_fsraa, bool need_sharp) {
+                           bool need_dlaa_depth, bool need_fsraa, bool need_sharp, bool need_uav) {
   auto& backend = D3D12Backend::Instance();
   ID3D12Device* dev = backend.device();
   if (!dev || width == 0 || height == 0) return false;
@@ -896,6 +957,7 @@ bool AAPass::EnsureTargets(uint32_t width, uint32_t height, bool need_smaa, bool
         st = D3D12_RESOURCE_STATE_COMMON;
       };
       release_tex(aa_output_, aa_output_state_);
+      aa_output_has_uav_ = false;
       release_tex(sharp_output_, sharp_output_state_);
       release_tex(smaa_edges_, smaa_edges_state_);
       release_tex(smaa_weights_, smaa_weights_state_);
@@ -944,11 +1006,20 @@ bool AAPass::EnsureTargets(uint32_t width, uint32_t height, bool need_smaa, bool
     return true;
   };
 
+  if (need_uav && aa_output_ && !aa_output_has_uav_) {
+    backend.TrackFrameResource(std::move(aa_output_));
+    aa_output_state_ = D3D12_RESOURCE_STATE_COMMON;
+  }
+  const D3D12_RESOURCE_FLAGS aa_out_flags =
+      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+      (need_uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+  const bool creating_aa_out = (aa_output_ == nullptr);
   if (!make_tex(aa_output_, aa_output_state_, aa_output_rtv_, &aa_output_srv_,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+                DXGI_FORMAT_R8G8B8A8_UNORM, aa_out_flags)) {
     return false;
+  }
+  if (creating_aa_out) {
+    aa_output_has_uav_ = need_uav;
   }
 
   if (need_sharp) {
@@ -1107,8 +1178,7 @@ void AAPass::RunFxaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
   backend.TransitionResource(aa_output_.Get(), aa_output_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
   aa_output_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(fxaa_pso_.Get());
   cmd->OMSetRenderTargets(1, &aa_output_rtv_.cpu, FALSE, nullptr);
@@ -1139,8 +1209,7 @@ void AAPass::RunFxaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
 
 void AAPass::RunSmaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs) {
   auto& backend = D3D12Backend::Instance();
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
 
   D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(inputs.width),
@@ -1222,7 +1291,7 @@ bool AAPass::RunDlaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
   if (!EnsureDlaaFeature(cmd, inputs.width, inputs.height)) {
     return false;
   }
-  if (!EnsureTargets(inputs.width, inputs.height, false, true, true, false, false)) {
+  if (!EnsureTargets(inputs.width, inputs.height, false, true, true, false, false, true)) {
     return false;
   }
 
@@ -1260,8 +1329,7 @@ bool AAPass::RunDlaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
     cmd->ClearRenderTargetView(mv_tex_rtv_.cpu, kZero, 0, nullptr);
     cmd->ClearRenderTargetView(dlaa_depth_rtv_.cpu, kZero, 0, nullptr);
   } else {
-    ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-    cmd->SetDescriptorHeaps(2, heaps);
+    backend.SetDescriptorHeapsIfChanged();
     cmd->SetGraphicsRootSignature(root_sig_.Get());
     cmd->SetPipelineState(mv_depth_pso_.Get());
 
@@ -1318,6 +1386,7 @@ bool AAPass::RunDlaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
 
   NVSDK_NGX_Result res = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, dlss_handle_, ngx_params_, &ep);
 
+  backend.InvalidateDescriptorHeaps();
   emit_barriers({
       make_bar(inputs.color_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -1340,8 +1409,7 @@ bool AAPass::RunDlaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
 
 void AAPass::RunFsraa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs) {
   auto& backend = D3D12Backend::Instance();
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
 
   D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(inputs.width),
@@ -1582,7 +1650,7 @@ bool AAPass::RunXess(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
   if (!EnsureXessFeature(inputs.width, inputs.height)) {
     return false;
   }
-  if (!EnsureTargets(inputs.width, inputs.height, false, true, true, false, false)) {
+  if (!EnsureTargets(inputs.width, inputs.height, false, true, true, false, false, true)) {
     return false;
   }
 
@@ -1620,8 +1688,7 @@ bool AAPass::RunXess(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
     cmd->ClearRenderTargetView(mv_tex_rtv_.cpu, kZero, 0, nullptr);
     cmd->ClearRenderTargetView(dlaa_depth_rtv_.cpu, kZero, 0, nullptr);
   } else {
-    ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-    cmd->SetDescriptorHeaps(2, heaps);
+    backend.SetDescriptorHeapsIfChanged();
     cmd->SetGraphicsRootSignature(root_sig_.Get());
     cmd->SetPipelineState(mv_depth_pso_.Get());
 
@@ -1676,6 +1743,7 @@ bool AAPass::RunXess(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs)
 
   xess_result_t res = g_xess_api.d3d12_execute(xess_ctx_, cmd, &ep);
 
+  backend.InvalidateDescriptorHeaps();
   emit_barriers({
       make_bar(inputs.color_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -1702,8 +1770,7 @@ void AAPass::RunRcas(ID3D12GraphicsCommandList* cmd, DescriptorHandle src_srv, u
                              D3D12_RESOURCE_STATE_RENDER_TARGET);
   sharp_output_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
-  ID3D12DescriptorHeap* heaps[2] = {backend.srv_heap(), backend.sampler_heap()};
-  cmd->SetDescriptorHeaps(2, heaps);
+  backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(fsraa_rcas_pso_.Get());
   cmd->OMSetRenderTargets(1, &sharp_output_rtv_.cpu, FALSE, nullptr);
@@ -1738,11 +1805,11 @@ DescriptorHandle AAPass::ApplySharpness(ID3D12Resource* color_res, DescriptorHan
   if (sharpness <= 0.001f || !color_res || !color_srv.valid() || width == 0 || height == 0) {
     return {};
   }
-  if (!EnsureCommonPipelines()) return {};
+  if (!EnsureRcasPipeline()) return {};
   auto& backend = D3D12Backend::Instance();
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
   if (!cmd) return {};
-  if (!EnsureTargets(width, height, false, false, false, false, true)) return {};
+  if (!EnsureTargets(width, height, false, false, false, false, true, false)) return {};
 
   RunRcas(cmd, color_srv, width, height, sharpness);
   if (out_res) *out_res = sharp_output_.Get();
@@ -1756,17 +1823,34 @@ DescriptorHandle AAPass::Apply(AntiAliasingMode mode, const AAPassInputs& inputs
       inputs.width == 0 || inputs.height == 0) {
     return {};
   }
-  if (!EnsureCommonPipelines()) return {};
-
   auto& backend = D3D12Backend::Instance();
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
   if (!cmd) return {};
 
   const bool want_fsraa = (mode == AntiAliasingMode::kFsraa);
   const bool want_smaa = (mode == AntiAliasingMode::kSmaa);
+  const bool want_uav = (mode == AntiAliasingMode::kDlaa || mode == AntiAliasingMode::kXessAa);
   const bool want_sharp = (!want_fsraa && inputs.sharpness > 0.001f);
+  switch (mode) {
+    case AntiAliasingMode::kFxaa:
+      if (!EnsureFxaaPipeline()) return {};
+      break;
+    case AntiAliasingMode::kSmaa:
+      if (!EnsureSmaaPipelines()) return {};
+      break;
+    case AntiAliasingMode::kDlaa:
+    case AntiAliasingMode::kXessAa:
+      if (!EnsureMvPipelines()) return {};
+      break;
+    case AntiAliasingMode::kFsraa:
+      if (!EnsureMvPipelines() || !EnsureFsraaPipelines()) return {};
+      break;
+    default:
+      return {};
+  }
+  if (want_sharp && !EnsureRcasPipeline()) return {};
   if (!EnsureTargets(inputs.width, inputs.height, want_smaa, want_fsraa, false, want_fsraa,
-                     want_sharp)) {
+                     want_sharp, want_uav)) {
     return {};
   }
 
@@ -1796,7 +1880,8 @@ DescriptorHandle AAPass::Apply(AntiAliasingMode mode, const AAPassInputs& inputs
           dlaa_fallback_logged_ = true;
           REXLOG_WARN("AAPass: DLAA unavailable on this GPU/driver; falling back to SMAA");
         }
-        if (!EnsureTargets(inputs.width, inputs.height, true, false, false, false, false)) {
+        if (!EnsureSmaaPipelines() ||
+            !EnsureTargets(inputs.width, inputs.height, true, false, false, false, false, false)) {
           return {};
         }
         RunSmaa(cmd, inputs);
@@ -1815,7 +1900,8 @@ DescriptorHandle AAPass::Apply(AntiAliasingMode mode, const AAPassInputs& inputs
           xess_fallback_logged_ = true;
           REXLOG_WARN("AAPass: Intel XeSS AA unavailable on this GPU/driver; falling back to SMAA");
         }
-        if (!EnsureTargets(inputs.width, inputs.height, true, false, false, false, false)) {
+        if (!EnsureSmaaPipelines() ||
+            !EnsureTargets(inputs.width, inputs.height, true, false, false, false, false, false)) {
           return {};
         }
         RunSmaa(cmd, inputs);

@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -38,6 +39,17 @@ enum class DisplayMode : uint32_t {
 };
 
 using Microsoft::WRL::ComPtr;
+
+enum class UploadTag : uint8_t {
+  kOther = 0,
+  kTex,
+  kVfStatic,
+  kVfDyn,
+  kVbStatic,
+  kVbDyn,
+  kIb,
+  kCount,
+};
 
 struct UploadAllocation {
   void* cpu_ptr = nullptr;
@@ -104,6 +116,10 @@ class D3D12Backend {
   void OnWindowFocusGained();
   void SetOverlayRenderer(rex::IOverlayRenderer* renderer) { overlay_renderer_ = renderer; }
   void SetCursorDrawer(D3D12ImmediateDrawer* drawer) { cursor_drawer_ = drawer; }
+  void SetPreShutdownCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pre_shutdown_cb_ = std::move(cb);
+  }
   D3D12ImmediateDrawer* cursor_drawer() const { return cursor_drawer_; }
   HWND hwnd() const { return hwnd_; }
 
@@ -113,7 +129,8 @@ class D3D12Backend {
   void WaitForGpuIdle();
 
   // Upload ring allocation (256-byte aligned by default)
-  UploadAllocation AllocateUpload(uint32_t size, uint32_t alignment = 256);
+  UploadAllocation AllocateUpload(uint32_t size, uint32_t alignment = 256,
+                                  UploadTag tag = UploadTag::kOther);
 
   // Hardware occlusion queries (per-frame heap + readback buffer, zero-stall async read)
   uint32_t AllocateOcclusionQuery(uint32_t& out_frame_idx, uint64_t& out_fence);
@@ -144,6 +161,17 @@ class D3D12Backend {
   ID3D12RootSignature* xenos_root_signature() const { return xenos_root_sig_.Get(); }
   ID3D12DescriptorHeap* srv_heap() const { return srv_heap_.Get(); }
   ID3D12DescriptorHeap* sampler_heap() const { return sampler_heap_.Get(); }
+  D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_start() const { return srv_gpu_start_; }
+  D3D12_GPU_DESCRIPTOR_HANDLE sampler_gpu_start() const { return sampler_gpu_start_; }
+  void SetDescriptorHeapsIfChanged();
+  void InvalidateDescriptorHeaps() { bound_heaps_valid_ = false; }
+  void RecordArenaUpload(ID3D12Resource* dst_arena, uint64_t dst_off,
+                         ID3D12Resource* src_upload, uint64_t src_off, uint64_t bytes,
+                         bool is_new_copy_dest);
+  bool RecordTextureUpload(ID3D12Resource* dst_tex, uint32_t subresource,
+                           ID3D12Resource* src_upload, uint64_t src_off, DXGI_FORMAT format,
+                           uint32_t width, uint32_t height, uint32_t row_pitch);
+  void FinalizeNewTextureUpload(ID3D12Resource* dst_tex);
 
   ID3D12Resource* current_backbuffer() const { return backbuffers_[backbuffer_index_].Get(); }
   D3D12_CPU_DESCRIPTOR_HANDLE current_backbuffer_rtv() const;
@@ -151,6 +179,8 @@ class D3D12Backend {
   uint32_t height() const { return height_; }
   uint32_t frame_index() const { return frame_index_; }
   bool frame_open() const { return frame_open_; }
+  uint64_t last_wait_us() const { return last_wait_us_.load(std::memory_order_relaxed); }
+  uint64_t last_present_us() const { return last_present_us_.load(std::memory_order_relaxed); }
 
   std::mutex& mutex() { return mutex_; }
 
@@ -172,6 +202,7 @@ class D3D12Backend {
 
   struct FrameContext {
     ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12CommandAllocator> upload_allocator;
     ComPtr<ID3D12Resource> upload_buffer;
     uint8_t* upload_cpu_ptr = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS upload_gpu_base = 0;
@@ -187,6 +218,8 @@ class D3D12Backend {
     const uint64_t* occ_cpu_ptr = nullptr;
     uint32_t occ_cursor = 0;
     std::vector<ComPtr<ID3D12Resource>> transient_resources;
+    std::array<uint64_t, static_cast<size_t>(UploadTag::kCount)> upload_bytes{};
+    std::array<uint32_t, static_cast<size_t>(UploadTag::kCount)> upload_calls{};
   };
 
   std::mutex mutex_;
@@ -209,12 +242,14 @@ class D3D12Backend {
   std::atomic<uint64_t> display_mode_request_gen_{0};
   std::atomic<uint64_t> ui_window_applied_gen_{0};
   std::atomic<bool> reenter_fullscreen_requested_{false};
+  std::atomic<bool> verify_fullscreen_state_{false};
   uint64_t ui_dispatched_gen_ = 0;
   uint64_t applied_display_mode_gen_ = 0;
   DisplayMode applied_display_mode_ = DisplayMode::kWindowed;
   bool dxgi_exclusive_active_ = false;
   rex::IOverlayRenderer* overlay_renderer_ = nullptr;
   D3D12ImmediateDrawer* cursor_drawer_ = nullptr;
+  std::function<void()> pre_shutdown_cb_;
 
   ComPtr<IDXGIFactory4> factory_;
   ComPtr<ID3D12Device> device_;
@@ -222,6 +257,11 @@ class D3D12Backend {
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<IDXGISwapChain3> swapchain_;
   ComPtr<ID3D12GraphicsCommandList> cmd_list_;
+  ComPtr<ID3D12GraphicsCommandList> upload_cmd_list_;
+  bool upload_cmd_open_ = false;
+  std::vector<ID3D12Resource*> upload_dirty_arenas_;
+  std::vector<ID3D12Resource*> upload_dirty_textures_;
+  std::vector<D3D12_RESOURCE_BARRIER> upload_barriers_;
   ComPtr<ID3D12RootSignature> xenos_root_sig_;
 
   ComPtr<ID3D12Fence> fence_;
@@ -230,11 +270,14 @@ class D3D12Backend {
   mutable std::atomic<uint64_t> last_completed_fence_{0};
   uint64_t GetCompletedFenceValue(uint64_t min_needed) const;
 
+  std::atomic<uint64_t> last_wait_us_{0};
+  std::atomic<uint64_t> last_present_us_{0};
   std::array<FrameContext, kFrameCount> frames_{};
   std::array<ComPtr<ID3D12Resource>, kFrameCount> backbuffers_{};
   uint32_t frame_index_ = 0;
   uint32_t backbuffer_index_ = 0;
   bool frame_open_ = false;
+  bool bound_heaps_valid_ = false;
 
   // Descriptor heaps
   ComPtr<ID3D12DescriptorHeap> srv_heap_;

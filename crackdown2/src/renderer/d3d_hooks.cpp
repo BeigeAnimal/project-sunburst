@@ -405,22 +405,7 @@ void Hook_D3DDevice_EndTiling(uint32_t device_addr, uint32_t resolve_flags,
 void Hook_D3DDevice_SetPredication(uint32_t /*device_addr*/, uint32_t mask) {
   auto& dev = NativeD3DDevice::Instance();
   dev.FlushPendingBeginVertices();
-  // Predicated tiling is unnecessary on native D3D12 (we render the whole frame in one pass).
-  // DIAG: log the first calls and every distinct mask so we can see how the game tiles.
-  static std::atomic<uint32_t> s_calls{0};
-  static std::atomic<uint32_t> s_seen{0};
   dev.pred_mask_ = mask;
-  const uint32_t bit = 1u << (mask & 31u);
-  const bool need_seen = (s_seen.load(std::memory_order_relaxed) & bit) == 0;
-  const uint32_t cur_calls = s_calls.load(std::memory_order_relaxed);
-  if (need_seen || cur_calls < 40) {
-    const uint32_t n = (cur_calls < 40) ? s_calls.fetch_add(1, std::memory_order_relaxed)
-                                        : cur_calls;
-    const bool is_new = need_seen && ((s_seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0);
-    if (is_new || n < 40) {
-      REXLOG_INFO("SetPredication#{}: mask=0x{:X}{}", n, mask, is_new ? " (new)" : "");
-    }
-  }
 }
 
 uint32_t Hook_D3DDevice_SetShaderGPRAllocation(uint32_t /*device_addr*/, uint32_t /*flags*/,

@@ -29,6 +29,12 @@ namespace crackdown2 {
 
 namespace {
 
+#ifdef _WIN32
+std::mutex g_wic_mutex;
+Microsoft::WRL::ComPtr<IWICImagingFactory> g_wic_factory;
+bool g_wic_shutdown = false;
+#endif
+
 // Xbox 360 button masks (matching kbm_input.cpp / mouse_menu.cpp).
 constexpr uint16_t kBtnDPadUp = 0x0001u;
 constexpr uint16_t kBtnDPadDown = 0x0002u;
@@ -62,6 +68,12 @@ PromptGlyphs& PromptGlyphs::Instance() {
 }
 
 void PromptGlyphs::Initialize(const std::filesystem::path& exe_dir) {
+#ifdef _WIN32
+  {
+    std::lock_guard<std::mutex> wlock(g_wic_mutex);
+    g_wic_shutdown = false;
+  }
+#endif
   std::lock_guard<std::mutex> lock(mtx_);
   std::error_code ec;
   const std::filesystem::path candidates[] = {
@@ -86,6 +98,11 @@ void PromptGlyphs::Initialize(const std::filesystem::path& exe_dir) {
 
 void PromptGlyphs::Shutdown() {
   ClearAll();
+#ifdef _WIN32
+  std::lock_guard<std::mutex> wlock(g_wic_mutex);
+  g_wic_shutdown = true;
+  g_wic_factory.Reset();
+#endif
 }
 
 void PromptGlyphs::SetKbmActive(bool active) {
@@ -388,9 +405,17 @@ bool PromptGlyphs::LoadPngRgba(const std::filesystem::path& path, uint32_t& out_
 
   using Microsoft::WRL::ComPtr;
   ComPtr<IWICImagingFactory> factory;
-  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&factory));
-  if (FAILED(hr) || !factory) return false;
+  {
+    std::lock_guard<std::mutex> wlock(g_wic_mutex);
+    if (g_wic_shutdown) return false;
+    if (!g_wic_factory) {
+      const HRESULT chr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&g_wic_factory));
+      if (FAILED(chr) || !g_wic_factory) return false;
+    }
+    factory = g_wic_factory;
+  }
+  HRESULT hr = S_OK;
 
   ComPtr<IWICBitmapDecoder> decoder;
   hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,

@@ -6,7 +6,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "renderer/aa_pass.h"
@@ -55,12 +57,20 @@ struct GuestTexture {
   uint64_t stitched_gen = 0;
   ComPtr<ID3D12Resource> resource;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  DXGI_FORMAT res_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t res_w = 0;
+  uint32_t res_h = 0;
+  D3D12_RESOURCE_FLAGS res_flags = D3D12_RESOURCE_FLAG_NONE;
   DescriptorHandle srv{};
   DescriptorHandle rtv{};
   // Per-tile snapshots for tile-sized textures reused across predicated tiles (e.g. 1280x484 normals).
   struct TileVariant {
     ComPtr<ID3D12Resource> resource;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    DXGI_FORMAT res_format = DXGI_FORMAT_UNKNOWN;
+    uint32_t res_w = 0;
+    uint32_t res_h = 0;
+    D3D12_RESOURCE_FLAGS res_flags = D3D12_RESOURCE_FLAG_NONE;
     DescriptorHandle srv{};
     DescriptorHandle rtv{};
   };
@@ -85,6 +95,10 @@ struct GuestSurface {
   float last_clear_z = -1.0f;
   ComPtr<ID3D12Resource> resource;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  DXGI_FORMAT res_format = DXGI_FORMAT_UNKNOWN;
+  uint32_t res_w = 0;
+  uint32_t res_h = 0;
+  D3D12_RESOURCE_FLAGS res_flags = D3D12_RESOURCE_FLAG_NONE;
   DescriptorHandle rtv{};
   DescriptorHandle dsv{};
   DescriptorHandle srv{};
@@ -374,6 +388,7 @@ class NativeD3DDevice {
     return vsync_preset_.load(std::memory_order_acquire);
   }
   static const char* GetVsyncPresetName(uint32_t preset);
+  void StopBackgroundThreads();
 
  private:
   NativeD3DDevice() = default;
@@ -392,7 +407,12 @@ class NativeD3DDevice {
                                       DXGI_FORMAT ds_format,
                                       const GuestSurface* ds_surf = nullptr);
   void EnsurePsoLibraryInitialized();
+  void StartPsoPrewarmThread();
   void FlushPsoLibrary();
+  void ClearLocked(uint32_t device_addr, uint32_t count, uint32_t rects_addr, uint32_t flags,
+                   uint32_t color, float z, uint32_t stencil);
+  void ClearFLocked(uint32_t device_addr, uint32_t flags, uint32_t rect_addr, uint32_t color_addr,
+                    float z, uint32_t stencil);
   bool ShouldScaleSurface(uint32_t w, uint32_t h) const;
   bool IsShadowMapSurface(uint32_t w, uint32_t h, bool is_depth) const;
   float EffectiveShadowScale() const;
@@ -401,7 +421,8 @@ class NativeD3DDevice {
   uint32_t ScaleY(uint32_t v) const;
   void ApplyPendingResolutionChange();
   void SaveGraphicsSettings() const;
-  void BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[4], GuestSurface* ds_surf);
+  void BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[4], GuestSurface* ds_surf,
+                                    bool viewport_disabled);
   bool AllocateStaticBuffer(ID3D12GraphicsCommandList* cmd, uint32_t alloc_bytes,
                             ID3D12Resource* src_upload_buf, uint64_t src_upload_off,
                             uint32_t copy_bytes, ComPtr<ID3D12Resource>& out_owned,
@@ -488,25 +509,67 @@ class NativeD3DDevice {
   // share the live GPU resolve target and its per-tile snapshots.
   std::unordered_map<uint32_t, uint32_t> resolved_by_data_addr_;
   uint64_t resolve_gen_counter_ = 0;
+  uint64_t tex_resolve_seq_ = 0;
   GuestTexture* ResolveTextureAlias(GuestTexture* tex);
   std::unordered_map<uint32_t, GuestSurface> surfaces_;
   std::unordered_map<uint32_t, GuestVertexDecl> vertex_decls_;
   std::unordered_map<uint32_t, GuestShader> shaders_;
   std::unordered_map<uint32_t, GuestQuery> queries_;
+  struct PsoKey {
+    uint64_t vs_hash;
+    uint64_t ps_hash;
+    uint64_t decl_hash;
+    uint32_t topo_type;
+    uint32_t num_rts;
+    uint32_t rt_fmts[4];
+    uint32_t ds_fmt;
+    uint32_t rb_blend[4];
+    uint32_t depth_ctrl;
+    uint32_t stencil_masks;
+    uint32_t color_mask;
+    uint32_t cull_bits;
+    int32_t depth_bias;
+    uint32_t slope_bias_bits;
+    uint32_t clamp_bias_bits;
+  };
+  struct ManifestInputElem {
+    char semantic_name[32]{};
+    uint32_t semantic_index = 0;
+    uint32_t dxgi_format = 0;
+    uint32_t input_slot = 0;
+    uint32_t aligned_byte_offset = 0;
+    uint32_t input_slot_class = 0;
+    uint32_t instance_data_step_rate = 0;
+  };
+  struct PsoManifestEntry {
+    uint64_t pso_hash = 0;
+    PsoKey key{};
+    std::vector<ManifestInputElem> layout;
+  };
+
   std::vector<uint8_t> pso_library_blob_;  // must outlive pso_library_
   ComPtr<ID3D12PipelineLibrary> pso_library_;
+  std::mutex pso_lib_mutex_;
+  std::mutex pso_cache_mutex_;
+  std::mutex pso_manifest_mutex_;
+  std::mutex pso_io_mutex_;
+  uint64_t pso_save_gen_ = 0;
+  std::vector<PsoManifestEntry> pso_manifest_entries_;
+  std::unordered_set<uint64_t> pso_manifest_seen_;
+  std::atomic<bool> pso_prewarm_stop_{false};
+  std::thread pso_prewarm_thread_;
   bool pso_library_init_tried_ = false;
-  bool pso_library_dirty_ = false;
-  uint64_t pso_library_dirty_swap_ = 0;
-  uint64_t stat_pso_lib_hits_ = 0;
-  uint64_t stat_pso_lib_misses_ = 0;
+  std::atomic<bool> pso_library_dirty_{false};
+  std::atomic<uint64_t> pso_library_dirty_swap_{0};
+  std::atomic<uint64_t> stat_pso_lib_hits_{0};
+  std::atomic<uint64_t> stat_pso_lib_misses_{0};
   std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pso_cache_;
   struct HotPsoEntry {
     uint64_t key_words[16]{};
     size_t key_size = 0;
     ID3D12PipelineState* pso = nullptr;
   };
-  static constexpr size_t kHotPsoSlots = 8;
+  static constexpr size_t kHotPsoSlots = 256;
   HotPsoEntry hot_pso_cache_[kHotPsoSlots]{};
 
   struct StaticBufferArena {
@@ -516,6 +579,12 @@ class NativeD3DDevice {
     uint32_t cursor = 0;
   };
   std::vector<StaticBufferArena> static_buffer_arenas_;
+  struct PlacedTexHeap {
+    ComPtr<ID3D12Heap> heap;
+    uint64_t capacity = 0;
+    uint64_t cursor = 0;
+  };
+  std::vector<PlacedTexHeap> tex_heaps_;
 
   struct CachedGpuBuffer {
     ComPtr<ID3D12Resource> resource;  // non-null only for oversized (>4 MB) dedicated buffers
@@ -537,10 +606,10 @@ class NativeD3DDevice {
     uint64_t key = UINT64_MAX;
     CachedGpuBuffer* entry = nullptr;
   };
-  std::array<HotBufSlot, 64> hot_ib_cache_{};
-  std::array<HotBufSlot, 64> hot_vb_cache_{};
+  std::array<HotBufSlot, 256> hot_ib_cache_{};
+  std::array<HotBufSlot, 256> hot_vb_cache_{};
   CachedGpuBuffer* LookupStaticIb(uint64_t key) {
-    auto& slot = hot_ib_cache_[(key ^ (key >> 6) ^ (key >> 12)) & 63u];
+    auto& slot = hot_ib_cache_[(key ^ (key >> 8) ^ (key >> 16)) & 255u];
     if (slot.entry && slot.key == key) return slot.entry;
     CachedGpuBuffer* ptr = &static_ib_cache_[key];
     slot.key = key;
@@ -548,7 +617,7 @@ class NativeD3DDevice {
     return ptr;
   }
   CachedGpuBuffer* LookupStaticVb(uint64_t key) {
-    auto& slot = hot_vb_cache_[(key ^ (key >> 6) ^ (key >> 12)) & 63u];
+    auto& slot = hot_vb_cache_[(key ^ (key >> 8) ^ (key >> 16)) & 255u];
     if (slot.entry && slot.key == key) return slot.entry;
     CachedGpuBuffer* ptr = &static_vb_cache_[key];
     slot.key = key;
@@ -558,7 +627,12 @@ class NativeD3DDevice {
   std::unordered_map<uint32_t, std::vector<uint64_t>> static_ib_keys_by_addr_;
   std::unordered_map<uint32_t, std::vector<uint64_t>> static_vb_keys_by_addr_;
   std::unordered_map<uint32_t, uint32_t> buffer_lock_counts_;
-  void InvalidateBufferCaches(uint32_t data_addr, bool mark_dynamic);
+  std::unordered_set<uint32_t> pending_write_unlocks_;
+  void InvalidateBufferCaches(uint32_t data_addr, bool mark_dynamic, uint32_t size_bytes = 0);
+  void InvalidateFrameVFetchRange(uint32_t start_addr, uint32_t size_bytes);
+  void ResetFrameVFetchTable();
+  const GuestVertexBuffer* FindVertexBuffer(uint32_t vb_addr);
+  const GuestIndexBuffer* FindIndexBuffer(uint32_t ib_addr);
 
   // Bound pipeline state
   std::array<uint32_t, 4> render_targets_{};
@@ -590,6 +664,12 @@ class NativeD3DDevice {
   uint32_t dest_blend_alpha_ = 0;
 
   BeginVerticesState begin_vertices_{};
+  // Reusable scratch storage for EndVertices so we don't zero-init ~17 KB on the stack per call.
+  uint32_t bv_live_regs_[24]{};
+  uint32_t bv_live_textures_[20]{};
+  std::array<uint8_t, 20 * 24> bv_live_fetch_consts_{};
+  std::array<uint8_t, 256 * 16> bv_live_vs_const_f_{};
+  std::array<uint8_t, 224 * 16> bv_live_ps_const_f_{};
   DescriptorHandle default_sampler_{};
   DescriptorHandle point_sampler_{};
   // Per-fetch-constant samplers (address modes + filters from CDevice texture fetch constants).
@@ -635,30 +715,76 @@ class NativeD3DDevice {
   float cur_frame_vp_[16]{};
   float prev_frame_vp_[16]{};
 
-  // Per-frame constant-buffer deduplication cache (avoids redundant 8.5 KB uploads per draw)
-  uint64_t cb_cache_frame_ = UINT64_MAX;
-  std::array<uint8_t, 256 * 16> last_vs_cb_raw_{};
-  std::array<uint8_t, 224 * 16> last_ps_cb_raw_{};
-  std::array<uint32_t, 128> last_sh_cb_raw_{};
-  std::array<uint32_t, 64> last_vfetch_cb_raw_{};
-  D3D12_GPU_VIRTUAL_ADDRESS last_vs_cb_gpu_ = 0;
-  D3D12_GPU_VIRTUAL_ADDRESS last_ps_cb_gpu_ = 0;
-  D3D12_GPU_VIRTUAL_ADDRESS last_sh_cb_gpu_ = 0;
-  D3D12_GPU_VIRTUAL_ADDRESS last_vfetch_cb_gpu_ = 0;
-  uint32_t last_vs_cb_bytes_ = 0;
-  uint32_t last_ps_cb_bytes_ = 0;
-  // 1-slot hot lookup caches (invalidated on ResourceRelease) to cut per-draw map lookups.
+  // Per-frame multi-slot constant-buffer deduplication ring caches
+  static constexpr uint32_t kVsCbRingSlots = 8u;
+  static constexpr uint32_t kPsCbRingSlots = 8u;
+  static constexpr uint32_t kShCbRingSlots = 16u;
+  static constexpr uint32_t kVfCbRingSlots = 16u;
+  struct VsCbSlot {
+    uint64_t frame = UINT64_MAX;
+    uint64_t hash = 0;
+    uint32_t bytes = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
+    std::array<uint8_t, 256 * 16> raw{};
+  };
+  struct PsCbSlot {
+    uint64_t frame = UINT64_MAX;
+    uint64_t hash = 0;
+    uint32_t bytes = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
+    std::array<uint8_t, 224 * 16> raw{};
+  };
+  struct ShCbSlot {
+    uint64_t frame = UINT64_MAX;
+    uint64_t hash = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
+    std::array<uint32_t, 128> raw{};
+  };
+  struct VfCbSlot {
+    uint64_t frame = UINT64_MAX;
+    uint64_t hash = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
+    std::array<uint32_t, 64> raw{};
+  };
+  std::array<VsCbSlot, kVsCbRingSlots> vs_cb_ring_{};
+  std::array<PsCbSlot, kPsCbRingSlots> ps_cb_ring_{};
+  std::array<ShCbSlot, kShCbRingSlots> sh_cb_ring_{};
+  std::array<VfCbSlot, kVfCbRingSlots> vf_cb_ring_{};
+  uint32_t last_vs_cb_slot_ = 0;
+  uint32_t vs_cb_cursor_ = 0;
+  uint32_t last_ps_cb_slot_ = 0;
+  uint32_t ps_cb_cursor_ = 0;
+  uint32_t last_sh_cb_slot_ = 0;
+  uint32_t sh_cb_cursor_ = 0;
+  uint32_t last_vf_cb_slot_ = 0;
+  uint32_t vf_cb_cursor_ = 0;
+  // 1-slot / small hot lookup caches (invalidated on ResourceRelease) to cut per-draw map lookups.
   uint32_t hot_vs_addr_ = 0;
   GuestShader* hot_vs_ptr_ = nullptr;
   uint32_t hot_ps_addr_ = 0;
   GuestShader* hot_ps_ptr_ = nullptr;
   uint32_t hot_decl_addr_ = 0;
   const GuestVertexDecl* hot_decl_ptr_ = nullptr;
-  // Reusable scratch buffers for DrawVerticesUP(D3DPT_RECTLIST) to avoid per-draw heap allocs.
+  std::array<uint32_t, 5> hot_surf_addr_{};  // 0..3 rotating color RTs, 4 = depth
+  std::array<GuestSurface*, 5> hot_surf_ptr_{};
+  uint32_t hot_surf_cursor_ = 0;
+  std::array<uint32_t, 4> hot_vb_addr_{};
+  std::array<const GuestVertexBuffer*, 4> hot_vb_ptr_{};
+  uint32_t hot_vb_cursor_ = 0;
+  uint32_t hot_ib_addr_ = 0;
+  const GuestIndexBuffer* hot_ib_ptr_ = nullptr;
+  // Reusable scratch buffers for DrawVerticesUP(D3DPT_RECTLIST) and texture uploads.
   std::vector<uint8_t> rectlist_swap_scratch_;
   std::vector<uint8_t> rectlist_v3_scratch_;
+  std::vector<uint8_t> tex_row_scratch_;
+  std::vector<uint8_t> tex_block_scratch_;
+  std::vector<uint8_t> vb_expand_scratch_;
+  // Cached list of full-res / half-res depth surfaces for Clear() mirroring.
+  std::vector<uint32_t> depth_mirror_addrs_;
+  bool depth_mirror_dirty_ = true;
   uint64_t xenos_state_frame_ = UINT64_MAX;
-  bool xenos_state_bound_ = false;
+  bool xenos_root_bound_ = false;
+  bool xenos_ia_bound_ = false;
   uint64_t rt_state_frame_ = UINT64_MAX;
   bool rt_state_valid_ = false;
   uint32_t last_num_rts_ = 0;
@@ -708,18 +834,79 @@ class NativeD3DDevice {
     uint32_t srv_2d = 0;
     uint32_t srv_cube = 0;
     uint32_t bias_bits = 0;
+    uint32_t fc_dw0 = 0;
+    uint32_t fc_dw3 = 0;
+    uint32_t fc_dw4 = 0;
+    uint32_t aniso_preset = UINT32_MAX;
+    uint32_t sampler_idx = 0;
   };
   std::array<TexSlotCache, 20> tex_slot_cache_{};
   const GuestShader* last_prepared_vs_ = nullptr;
   const GuestVertexDecl* last_prepared_decl_ = nullptr;
 
+  struct ResolvedVFetchSlot {
+    uint8_t valid = 0;
+    uint8_t stream = 0;
+    uint16_t type = 0;
+    uint32_t offset = 0;
+  };
+  struct CachedVFetchMapping {
+    uint64_t vs_hash = 0;
+    uint64_t decl_hash = 0;
+    uint8_t count = 0;
+    ResolvedVFetchSlot slots[16]{};
+  };
+  std::unordered_map<uint64_t, CachedVFetchMapping> vfetch_map_cache_;
+  uint64_t last_vf_map_vs_ = 0;
+  uint64_t last_vf_map_decl_ = 0;
+  const CachedVFetchMapping* last_vf_map_ptr_ = nullptr;
+
   struct FrameVFetchVb {
+    uint32_t key = 0;
+    uint32_t gen = 0;
     D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
     uint32_t bytes = 0;
     uint64_t sample_hash = 0;
+    bool is_promoted = false;
   };
+  static constexpr uint32_t kFrameVFetchTableSize = 4096u;  // power of 2
   uint64_t frame_vfetch_vb_frame_ = UINT64_MAX;
-  std::unordered_map<uint32_t, FrameVFetchVb> frame_vfetch_vb_cache_;
+  uint32_t frame_vfetch_gen_ = 1u;
+  std::array<FrameVFetchVb, kFrameVFetchTableSize> frame_vfetch_table_{};
+
+  // Persistent per-slice cache for programmable-vfetch draws whose parent physical VB pool
+  // was marked dynamic (e.g. shared pool mixing static meshes and dynamic/streamed data).
+  // Slices that stay unchanged across frames are promoted to DEFAULT-heap VRAM and stop
+  // re-uploading every frame; slices that keep mutating stay in the per-frame upload ring.
+  struct VFetchSliceEntry {
+    ComPtr<ID3D12Resource> resource;
+    D3D12_GPU_VIRTUAL_ADDRESS static_gpu_addr = 0;
+    uint32_t capacity = 0;
+    uint32_t arena_capacity = 0;
+    uint64_t content_hash = 0;
+    uint32_t unchanged_frames = 0;
+    uint32_t changes = 0;
+    uint64_t last_seen_frame = UINT64_MAX;
+    uint64_t last_hash_check_frame = UINT64_MAX;
+  };
+  struct HotVfSliceSlot {
+    uint32_t key = 0;
+    VFetchSliceEntry* entry = nullptr;
+  };
+  struct RetiredVFetchSlice {
+    uint64_t retire_frame = 0;
+    ID3D12Resource* arena_res = nullptr;
+    uint64_t arena_off = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
+    uint32_t capacity = 0;
+  };
+  std::unordered_map<uint32_t, VFetchSliceEntry> vfetch_slice_cache_;
+  std::array<HotVfSliceSlot, 256> hot_vf_slice_cache_{};
+  std::vector<RetiredVFetchSlice> retired_vfetch_slices_;
+  std::vector<RetiredVFetchSlice> free_vfetch_slices_;
+  size_t vfetch_slice_prune_bucket_ = 0;
+  uint64_t stat_vfetch_slice_static_bytes_ = 0;
+  uint64_t vfetch_slice_last_prune_frame_ = UINT64_MAX;
 
   // Diagnostic counters
   uint64_t stat_swaps_ = 0;
