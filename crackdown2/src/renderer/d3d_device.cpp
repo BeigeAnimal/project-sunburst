@@ -1738,6 +1738,7 @@ uint32_t NativeD3DDevice::ResourceRelease(uint32_t res_addr) {
         if (tv.resource) backend.TrackFrameResource(std::move(tv.resource));
       }
       textures_.erase(tit);
+      InvalidateHotTex(res_addr);
       ++resolve_gen_counter_;
     }
     auto sit = surfaces_.find(res_addr);
@@ -1747,6 +1748,8 @@ uint32_t NativeD3DDevice::ResourceRelease(uint32_t res_addr) {
       }
       surfaces_.erase(sit);
       depth_mirror_dirty_ = true;
+      rt_state_valid_ = false;
+      last_rt_fast_.valid = false;
     }
     auto dit = vertex_decls_.find(res_addr);
     if (dit != vertex_decls_.end()) {
@@ -1824,25 +1827,25 @@ void NativeD3DDevice::InvalidateBufferCaches(uint32_t data_addr, bool mark_dynam
   if (!data_addr) return;
   if (auto vit = static_vb_keys_by_addr_.find(data_addr); vit != static_vb_keys_by_addr_.end()) {
     for (uint64_t k : vit->second) {
-      if (auto it = static_vb_cache_.find(k); it != static_vb_cache_.end()) {
+      if (auto* entry = static_vb_cache_.Find(k)) {
         if (mark_dynamic) {
-          it->second.is_dynamic = true;
+          entry->is_dynamic = true;
         } else {
-          it->second.content_hash = 0;
-          it->second.last_checked_frame = UINT64_MAX;
+          entry->content_hash = 0;
+          entry->last_checked_frame = UINT64_MAX;
         }
       }
     }
   }
   if (auto iit = static_ib_keys_by_addr_.find(data_addr); iit != static_ib_keys_by_addr_.end()) {
     for (uint64_t k : iit->second) {
-      if (auto it = static_ib_cache_.find(k); it != static_ib_cache_.end()) {
+      if (auto* entry = static_ib_cache_.Find(k)) {
         if (mark_dynamic) {
-          it->second.is_dynamic = true;
+          entry->is_dynamic = true;
         } else {
-          it->second.content_hash = 0;
-          it->second.last_checked_frame = UINT64_MAX;
-          it->second.max_vtx_cache.clear();
+          entry->content_hash = 0;
+          entry->last_checked_frame = UINT64_MAX;
+          entry->max_vtx_cache.Clear();
         }
       }
     }
@@ -1859,6 +1862,7 @@ uint32_t NativeD3DDevice::ResourceLock(uint32_t res_addr, uint32_t /*type*/, uin
   if (auto it = textures_.find(res_addr); it != textures_.end()) {
     it->second.uploaded_hash = 0;  // mark dirty
     it->second.gpu_owned = false;
+    InvalidateHotTex(res_addr);
     is_tex = true;
   }
   uint32_t base_ptr = p_data ? p_data : p_base_data;
@@ -1896,6 +1900,7 @@ void NativeD3DDevice::ResourceUnlock(uint32_t res_addr) {
   if (auto it = textures_.find(res_addr); it != textures_.end()) {
     it->second.uploaded_hash = 0;
     it->second.gpu_owned = false;
+    InvalidateHotTex(res_addr);
     ++resolve_gen_counter_;
     return;
   }
@@ -1951,21 +1956,45 @@ void NativeD3DDevice::TextureLockRect(uint32_t tex_addr, uint32_t /*level*/, uin
   tex->uploaded_hash = 0;
   tex->last_checked_frame = UINT64_MAX;
   tex->gpu_owned = false;
+  InvalidateHotTex(tex_addr);
   ++resolve_gen_counter_;
 }
 
 GuestTexture* NativeD3DDevice::GetOrDiscoverTexture(uint32_t tex_addr) {
   if (!tex_addr || !guest_base_) return nullptr;
+  auto& hslot = hot_tex_cache_[HotTexIndex(tex_addr)];
+  if (hslot.ptr && hslot.addr == tex_addr) {
+    const uint8_t* tp = GuestVirtPtr(guest_base_, tex_addr);
+    uint32_t raw_dw1 = 0;
+    std::memcpy(&raw_dw1, tp + 32, 4);
+    if (hslot.ptr->gpu_owned) {
+      if (raw_dw1 == hslot.raw_dw1) return hslot.ptr;
+    } else if (raw_dw1 == hslot.raw_dw1) {
+      uint32_t raw_dw0 = 0, raw_dw2 = 0, raw_dw5 = 0;
+      std::memcpy(&raw_dw0, tp + 28, 4);
+      std::memcpy(&raw_dw2, tp + 36, 4);
+      std::memcpy(&raw_dw5, tp + 48, 4);
+      if (raw_dw0 == hslot.raw_dw0 && raw_dw2 == hslot.raw_dw2 && raw_dw5 == hslot.raw_dw5) {
+        return hslot.ptr;
+      }
+    }
+  }
   auto it = textures_.find(tex_addr);
   if (it != textures_.end()) {
-    const uint32_t live_dw1 = ReadBE32(guest_base_, tex_addr + 32);
+    const uint8_t* tp = GuestVirtPtr(guest_base_, tex_addr);
+    uint32_t raw_dw0 = 0, raw_dw1 = 0, raw_dw2 = 0, raw_dw5 = 0;
+    std::memcpy(&raw_dw1, tp + 32, 4);
+    const uint32_t live_dw1 = BSwap32(raw_dw1);
     const uint32_t live_data = live_dw1 & 0xFFFFF000u;
     if (!it->second.gpu_owned) {
-      const uint32_t live_dw0 = ReadBE32(guest_base_, tex_addr + 28);
+      std::memcpy(&raw_dw0, tp + 28, 4);
+      std::memcpy(&raw_dw2, tp + 36, 4);
+      std::memcpy(&raw_dw5, tp + 48, 4);
+      const uint32_t live_dw0 = BSwap32(raw_dw0);
       const uint8_t live_sign = static_cast<uint8_t>((live_dw0 >> 2) & 0xFFu);
-      const uint32_t live_dw2 = ReadBE32(guest_base_, tex_addr + 36);
+      const uint32_t live_dw2 = BSwap32(raw_dw2);
       const uint32_t live_fmt = live_dw1 & 0x3Fu;
-      const uint32_t live_dim = (ReadBE32(guest_base_, tex_addr + 48) >> 9) & 3u;
+      const uint32_t live_dim = (BSwap32(raw_dw5) >> 9) & 3u;
       const uint32_t live_w = std::clamp((live_dw2 & 0x1FFFu) + 1u, 1u, 8192u);
       const uint32_t live_h =
           it->second.is_cube ? live_w
@@ -1981,8 +2010,10 @@ GuestTexture* NativeD3DDevice::GetOrDiscoverTexture(uint32_t tex_addr) {
           if (tv.resource) D3D12Backend::Instance().TrackFrameResource(std::move(tv.resource));
         }
         textures_.erase(it);
+        hslot = {};
         ++resolve_gen_counter_;
       } else {
+        hslot = {tex_addr, raw_dw0, raw_dw1, raw_dw2, raw_dw5, &it->second};
         return &it->second;
       }
     } else {
@@ -1992,6 +2023,9 @@ GuestTexture* NativeD3DDevice::GetOrDiscoverTexture(uint32_t tex_addr) {
         it->second.resolve_gen = 0;
         it->second.uploaded_hash = 0;
         it->second.last_checked_frame = UINT64_MAX;
+        hslot = {};
+      } else {
+        hslot = {tex_addr, 0u, raw_dw1, 0u, 0u, &it->second};
       }
       return &it->second;
     }
@@ -2315,6 +2349,8 @@ void NativeD3DDevice::EnsureSurfaceMinSize(GuestSurface& surf, uint32_t min_w, u
   surf.res_format = DXGI_FORMAT_UNKNOWN;
   surf.res_flags = D3D12_RESOURCE_FLAG_NONE;
   depth_mirror_dirty_ = true;
+  rt_state_valid_ = false;
+  last_rt_fast_.valid = false;
   if (guest_base_ && surf.guest_obj) {
     const uint32_t size_word =
         (((new_w - 1u) & 0x3FFFu) << 18) | (((new_h - 1u) & 0x7FFFu) << 3);
@@ -2896,6 +2932,32 @@ void NativeD3DDevice::SetIndices(uint32_t device_addr, uint32_t ib_addr) {
   }
 }
 
+void NativeD3DDevice::SubmitMeshDrawFast(uint32_t device_addr, const MeshStreamBind* binds,
+                                         uint32_t bind_count, bool update_ib, uint32_t ib_addr,
+                                         bool do_draw, uint32_t prim_type, uint32_t start_index,
+                                         uint32_t index_count, uint32_t vertex_count) {
+  FlushPendingBeginVertices();
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (uint32_t i = 0; i < bind_count; ++i) {
+    const auto& b = binds[i];
+    if (b.stream < streams_.size()) {
+      streams_[b.stream] = {b.vb_addr, 0u, b.stride};
+    }
+  }
+  if (update_ib) {
+    index_buffer_ = ib_addr;
+    if (device_addr && guest_base_) {
+      WriteBE32(guest_base_, device_addr + CDeviceOffset::kIndexBuffer, ib_addr);
+    }
+  }
+  if (!do_draw) return;
+  if (ib_addr) {
+    DrawIndexedVerticesLocked(device_addr, prim_type, 0, start_index, index_count);
+  } else {
+    DrawVerticesLocked(device_addr, prim_type, 0u, vertex_count);
+  }
+}
+
 void NativeD3DDevice::SetTexture(uint32_t device_addr, uint32_t sampler, uint32_t tex_addr) {
   std::lock_guard<std::mutex> lock(mutex_);
   // Xbox 360 D3DVERTEXTEXTURESAMPLER0..3 = 256..259 (or 257..260 on PC D3D9) -> slots 16..19.
@@ -2939,29 +3001,31 @@ void NativeD3DDevice::SetPixelShader(uint32_t device_addr, uint32_t shader_addr)
 
 void NativeD3DDevice::SetVertexShaderConstantF(uint32_t device_addr, uint32_t start_reg,
                                                uint32_t data_addr, uint32_t count) {
+  if (!data_addr || !guest_base_ || count == 0u || start_reg >= 256u) return;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!data_addr || !guest_base_ || start_reg >= 256) return;
   count = std::min(count, 256u - start_reg);
   const uint8_t* src = GuestVirtPtr(guest_base_, data_addr);
-  CopySwap32(&vs_const_f_[start_reg * 4], src, count * 16u);
-  uint32_t dev = device_addr ? device_addr : device_guest_addr_;
+  const uint32_t dev = device_addr ? device_addr : device_guest_addr_;
   if (dev) {
     std::memcpy(GuestVirtPtr(guest_base_, dev + CDeviceOffset::kVsConstants + start_reg * 16u),
                 src, count * 16u);
+  } else {
+    CopySwap32(&vs_const_f_[start_reg * 4], src, count * 16u);
   }
 }
 
 void NativeD3DDevice::SetPixelShaderConstantF(uint32_t device_addr, uint32_t start_reg,
                                               uint32_t data_addr, uint32_t count) {
+  if (!data_addr || !guest_base_ || count == 0u || start_reg >= 224u) return;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!data_addr || !guest_base_ || start_reg >= 224) return;
   count = std::min(count, 224u - start_reg);
   const uint8_t* src = GuestVirtPtr(guest_base_, data_addr);
-  CopySwap32(&ps_const_f_[start_reg * 4], src, count * 16u);
-  uint32_t dev = device_addr ? device_addr : device_guest_addr_;
+  const uint32_t dev = device_addr ? device_addr : device_guest_addr_;
   if (dev) {
     std::memcpy(GuestVirtPtr(guest_base_, dev + CDeviceOffset::kPsConstants + start_reg * 16u),
                 src, count * 16u);
+  } else {
+    CopySwap32(&ps_const_f_[start_reg * 4], src, count * 16u);
   }
 }
 
@@ -3025,8 +3089,44 @@ void NativeD3DDevice::SetDestBlendAlpha(uint32_t /*d*/, uint32_t v) { std::lock_
 
 void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[4],
                                                    GuestSurface* ds_surf,
-                                                   bool viewport_disabled) {
+                                                   bool viewport_disabled,
+                                                   const uint8_t* dev_ptr) {
   auto& backend = D3D12Backend::Instance();
+  const uint8_t* dp = dev_ptr ? dev_ptr
+                              : ((device_guest_addr_ && guest_base_)
+                                     ? GuestVirtPtr(guest_base_, device_guest_addr_)
+                                     : nullptr);
+  uint32_t raw_scissor_en = 0u;
+  if (dp) std::memcpy(&raw_scissor_en, dp + CDeviceOffset::kScissorTestEnable, 4);
+  const bool scissor_en = (raw_scissor_en != 0u);
+  const uint32_t bb_w = backend.width();
+  const uint32_t bb_h = backend.height();
+  if (rt_state_valid_ && last_rt_fast_.valid && rt_state_frame_ == stat_swaps_ &&
+      last_rt_fast_.frame == stat_swaps_ && last_rt_fast_.vp_disabled == viewport_disabled &&
+      last_rt_fast_.scissor_en == scissor_en && last_rt_fast_.pred_mask == pred_mask_ &&
+      last_rt_fast_.tiling_count == tiling_count_ &&
+      last_rt_fast_.tile1_top == tile_rects_[1].top && last_rt_fast_.bb_w == bb_w &&
+      last_rt_fast_.bb_h == bb_h && last_rt_fast_.ds_ptr == ds_surf &&
+      last_rt_fast_.rt_ptrs[0] == rt_surfs[0] && last_rt_fast_.rt_ptrs[1] == rt_surfs[1] &&
+      last_rt_fast_.rt_ptrs[2] == rt_surfs[2] && last_rt_fast_.rt_ptrs[3] == rt_surfs[3] &&
+      std::memcmp(last_rt_fast_.vp_bytes, &viewport_, 24) == 0 &&
+      std::memcmp(last_rt_fast_.sc_bytes, &scissor_, 16) == 0) {
+    bool states_ok = true;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (const GuestSurface* s = rt_surfs[i]) {
+        if (s->resource && s->rtv.cpu.ptr &&
+            (s->state != D3D12_RESOURCE_STATE_RENDER_TARGET || s->cleared_by_resolve)) {
+          states_ok = false;
+          break;
+        }
+      }
+    }
+    if (states_ok && ds_surf && ds_surf->resource && ds_surf->dsv.cpu.ptr &&
+        (ds_surf->state != D3D12_RESOURCE_STATE_DEPTH_WRITE || ds_surf->cleared_by_resolve)) {
+      states_ok = false;
+    }
+    if (states_ok) return;
+  }
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
 
   D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4]{};
@@ -3187,8 +3287,6 @@ void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[
     last_vp_ = vp;
   }
 
-  const bool scissor_en =
-      (device_guest_addr_ && guest_base_) && (ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kScissorTestEnable) != 0);
   D3D12_RECT sc{};
   if (scissor_en && scissor_.right > scissor_.left && scissor_.bottom > scissor_.top) {
     sc = {static_cast<LONG>(std::lround(scissor_.left * rt_sx)),
@@ -3241,6 +3339,19 @@ void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[
     last_sc_ = sc;
   }
   rt_state_valid_ = true;
+  last_rt_fast_.valid = true;
+  last_rt_fast_.frame = stat_swaps_;
+  for (uint32_t i = 0; i < 4; ++i) last_rt_fast_.rt_ptrs[i] = rt_surfs[i];
+  last_rt_fast_.ds_ptr = ds_surf;
+  last_rt_fast_.vp_disabled = viewport_disabled;
+  last_rt_fast_.scissor_en = scissor_en;
+  last_rt_fast_.pred_mask = pred_mask_;
+  last_rt_fast_.tiling_count = tiling_count_;
+  last_rt_fast_.tile1_top = tile_rects_[1].top;
+  last_rt_fast_.bb_w = bb_w;
+  last_rt_fast_.bb_h = bb_h;
+  std::memcpy(last_rt_fast_.vp_bytes, &viewport_, 24);
+  std::memcpy(last_rt_fast_.sc_bytes, &scissor_, 16);
 }
 
 ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
@@ -3250,27 +3361,88 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
                                                      const DXGI_FORMAT rt_formats[4],
                                                      uint32_t num_rts,
                                                      DXGI_FORMAT ds_format,
-                                                     const GuestSurface* ds_surf) {
+                                                     const GuestSurface* ds_surf,
+                                                     const uint8_t* dev_ptr,
+                                                     uint32_t* out_stencil_ref) {
   // Read hardware RB_DEPTHCONTROL (+10548), RB_STENCILREFMASK (+10496), RB_COLOR_MASK (+10460),
   // and RB_BLENDCONTROL0..3 (+10552, 10584, 10588, 10592) directly so BOTH unhooked d3d9ltcg
   // setters and inlined game register writes are honored 100%.
-  uint32_t depth_ctrl = 0;
-  uint32_t stencil_rm = 0x00FFFF00u;
-  uint32_t color_mask = 0x0000FFFFu;
-  uint32_t rb_blend[4] = {0x00010001u, 0x00010001u, 0x00010001u, 0x00010001u};
-  if (device_guest_addr_ && guest_base_) {
-    depth_ctrl = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kRbDepthControl);
-    stencil_rm = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kRbStencilRefMask);
-    color_mask = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kRbColorMask);
+  const uint8_t* dp = dev_ptr ? dev_ptr
+                              : ((device_guest_addr_ && guest_base_)
+                                     ? GuestVirtPtr(guest_base_, device_guest_addr_)
+                                     : nullptr);
+  auto LoadRaw32 = [](const uint8_t* p, uint32_t off) -> uint32_t {
+    uint32_t v = 0;
+    std::memcpy(&v, p + off, 4);
+    return v;
+  };
+  uint32_t raw_depth_ctrl = 0u;
+  uint32_t raw_stencil_rm = BSwap32(0x00FFFF00u);
+  uint32_t raw_color_mask = BSwap32(0x0000FFFFu);
+  uint32_t raw_rb_blend[4]{};
+  uint32_t raw_sc_mode = 0u;
+  uint32_t raw_scale_bits = 0u, raw_offset_bits = 0u, raw_clamp_bits = 0u;
+  if (dp) {
+    raw_depth_ctrl = LoadRaw32(dp, CDeviceOffset::kRbDepthControl);
+    raw_stencil_rm = LoadRaw32(dp, CDeviceOffset::kRbStencilRefMask);
+    raw_color_mask = LoadRaw32(dp, CDeviceOffset::kRbColorMask);
     static constexpr uint32_t kRbBlendOff[4] = {
         CDeviceOffset::kRbBlendControl0, CDeviceOffset::kRbBlendControl1,
         CDeviceOffset::kRbBlendControl2, CDeviceOffset::kRbBlendControl3};
     const uint32_t blend_count = std::min<uint32_t>(num_rts, 4u);
     for (uint32_t i = 0; i < blend_count; ++i) {
-      uint32_t v = ReadBE32(guest_base_, device_guest_addr_ + kRbBlendOff[i]);
+      raw_rb_blend[i] = LoadRaw32(dp, kRbBlendOff[i]);
+    }
+    raw_sc_mode = LoadRaw32(dp, CDeviceOffset::kPaSuScModeCntl);
+    raw_scale_bits = LoadRaw32(dp, CDeviceOffset::kPaSuPolyOffsetFrontScale);
+    raw_offset_bits = LoadRaw32(dp, CDeviceOffset::kPaSuPolyOffsetFrontOffset);
+    raw_clamp_bits = LoadRaw32(dp, CDeviceOffset::kPaSuPolyOffsetFrontClamp);
+  }
+  const uint64_t ps_hash = ps ? ps->hash : 0ull;
+  const uint64_t eff_decl_hash = vs.uses_programmable_vfetch ? 0ull : (decl ? decl->hash : 0ull);
+  const bool is_depth_only_fast = (num_rts == 0 || (BSwap32(raw_color_mask) & 0xFu) == 0u);
+  bool is_shadow_cast = false;
+  if (is_depth_only_fast && ds_format != DXGI_FORMAT_UNKNOWN && depth_stencil_) {
+    const GuestSurface* ds = ds_surf ? ds_surf : GetOrDiscoverSurface(depth_stencil_, true);
+    if (ds) {
+      is_shadow_cast = (ds->width == ds->height && ds->width >= 256u) ||
+                       (ds->width == 1024u && ds->height == 2048u);
+    }
+  }
+  if (last_pso_fast_.valid && last_pso_fast_.pso &&
+      last_pso_fast_.vs_hash == vs.hash && last_pso_fast_.ps_hash == ps_hash &&
+      last_pso_fast_.decl_hash == eff_decl_hash && last_pso_fast_.prim_type == prim_type &&
+      last_pso_fast_.num_rts == num_rts && last_pso_fast_.ds_fmt == ds_format &&
+      last_pso_fast_.is_shadow_cast == is_shadow_cast &&
+      last_pso_fast_.raw_depth_ctrl == raw_depth_ctrl &&
+      last_pso_fast_.raw_stencil_rm == raw_stencil_rm &&
+      last_pso_fast_.raw_color_mask == raw_color_mask &&
+      last_pso_fast_.raw_sc_mode == raw_sc_mode &&
+      (is_shadow_cast || (last_pso_fast_.raw_scale == raw_scale_bits &&
+                          last_pso_fast_.raw_offset == raw_offset_bits &&
+                          last_pso_fast_.raw_clamp == raw_clamp_bits)) &&
+      last_pso_fast_.rt_fmts[0] == rt_formats[0] && last_pso_fast_.rt_fmts[1] == rt_formats[1] &&
+      last_pso_fast_.rt_fmts[2] == rt_formats[2] && last_pso_fast_.rt_fmts[3] == rt_formats[3] &&
+      last_pso_fast_.raw_rb_blend[0] == raw_rb_blend[0] &&
+      last_pso_fast_.raw_rb_blend[1] == raw_rb_blend[1] &&
+      last_pso_fast_.raw_rb_blend[2] == raw_rb_blend[2] &&
+      last_pso_fast_.raw_rb_blend[3] == raw_rb_blend[3]) {
+    if (out_stencil_ref) *out_stencil_ref = last_pso_fast_.stencil_ref;
+    return last_pso_fast_.pso;
+  }
+
+  uint32_t depth_ctrl = BSwap32(raw_depth_ctrl);
+  uint32_t stencil_rm = BSwap32(raw_stencil_rm);
+  uint32_t color_mask = BSwap32(raw_color_mask);
+  uint32_t rb_blend[4] = {0x00010001u, 0x00010001u, 0x00010001u, 0x00010001u};
+  if (dp) {
+    const uint32_t blend_count = std::min<uint32_t>(num_rts, 4u);
+    for (uint32_t i = 0; i < blend_count; ++i) {
+      uint32_t v = BSwap32(raw_rb_blend[i]);
       rb_blend[i] = v ? v : 0x00010001u;
     }
   }
+  if (out_stencil_ref) *out_stencil_ref = stencil_rm & 0xFFu;
   const bool stencil_enable = (ds_format != DXGI_FORMAT_UNKNOWN) && ((depth_ctrl & 1u) != 0);
   const bool z_enable = (ds_format != DXGI_FORMAT_UNKNOWN) && (((depth_ctrl >> 1) & 1u) != 0);
   const bool z_write = ((depth_ctrl >> 2) & 1u) != 0;
@@ -3278,18 +3450,8 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
   const D3D12_COMPARISON_FUNC z_func =
       static_cast<D3D12_COMPARISON_FUNC>(std::clamp<uint32_t>(z_func_raw + 1u, 1u, 8u));
 
-  const uint32_t sc_mode =
-      (device_guest_addr_ && guest_base_) ? ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kPaSuScModeCntl) : 0u;
+  const uint32_t sc_mode = BSwap32(raw_sc_mode);
   const uint32_t cull_bits = (prim_type == D3DPT_RECTLIST) ? 0u : (sc_mode & 0x7u);
-  bool is_shadow_cast = false;
-  const bool is_depth_only = (num_rts == 0 || (color_mask & 0xFu) == 0u);
-  if (is_depth_only && ds_format != DXGI_FORMAT_UNKNOWN && depth_stencil_) {
-    const GuestSurface* ds = ds_surf ? ds_surf : GetOrDiscoverSurface(depth_stencil_, true);
-    if (ds) {
-      is_shadow_cast = (ds->width == ds->height && ds->width >= 256u) ||
-                       (ds->width == 1024u && ds->height == 2048u);
-    }
-  }
   int32_t depth_bias = 0;
   float slope_depth_bias = 0.0f;
   float depth_bias_clamp = 0.0f;
@@ -3299,14 +3461,14 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
     depth_bias = 64;
     slope_depth_bias = 2.0f;
     depth_bias_clamp = 0.0f;
-  } else if (device_guest_addr_ && guest_base_) {
-    // Guest PA_SU_POLY_OFFSET_FRONT_SCALE (+10696, reg 0x2304, 1/16 subpixel units),
-    // PA_SU_POLY_OFFSET_FRONT_OFFSET (+10700, reg 0x2305), CLAMP (+10712, reg 0x2308).
-    // Note: Xbox 360 D3DDevice_SetRenderState_DepthBias writes +10700 directly without toggling
-    // PA_SU_SC_MODE_CNTL (+10568) bits 11..13, so apply whenever scale or offset is non-zero.
-    const float raw_scale = ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kPaSuPolyOffsetFrontScale);
-    const float raw_offset = ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kPaSuPolyOffsetFrontOffset);
-    const float raw_clamp = ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kPaSuPolyOffsetFrontClamp);
+  } else if (dp) {
+    const uint32_t s_u = BSwap32(raw_scale_bits);
+    const uint32_t o_u = BSwap32(raw_offset_bits);
+    const uint32_t c_u = BSwap32(raw_clamp_bits);
+    float raw_scale = 0.0f, raw_offset = 0.0f, raw_clamp = 0.0f;
+    std::memcpy(&raw_scale, &s_u, 4);
+    std::memcpy(&raw_offset, &o_u, 4);
+    std::memcpy(&raw_clamp, &c_u, 4);
     if (std::isfinite(raw_scale) && raw_scale != 0.0f) {
       slope_depth_bias = std::clamp(raw_scale * (1.0f / 16.0f), -64.0f, 64.0f);
     }
@@ -3332,8 +3494,8 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
 
   PsoKey key{};
   key.vs_hash = vs.hash;
-  key.ps_hash = ps ? ps->hash : 0ull;
-  key.decl_hash = vs.uses_programmable_vfetch ? 0ull : (decl ? decl->hash : 0ull);
+  key.ps_hash = ps_hash;
+  key.decl_hash = eff_decl_hash;
   key.topo_type = static_cast<uint32_t>(XenosPrimTypeToTopologyType(prim_type)) |
                   ((prim_type == D3DPT_TRIANGLESTRIP) ? 0x100u : 0u);
   key.num_rts = num_rts;
@@ -3364,12 +3526,43 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
 
   static_assert(sizeof(PsoKey) <= sizeof(HotPsoEntry::key_words),
                 "PsoKey exceeds HotPsoEntry::key_words");
+  auto RecordLastPsoFast = [&](ID3D12PipelineState* pso) {
+    last_pso_fast_.valid = (pso != nullptr);
+    last_pso_fast_.vs_hash = vs.hash;
+    last_pso_fast_.ps_hash = ps_hash;
+    last_pso_fast_.decl_hash = eff_decl_hash;
+    last_pso_fast_.prim_type = prim_type;
+    last_pso_fast_.num_rts = num_rts;
+    for (uint32_t i = 0; i < 4; ++i) {
+      last_pso_fast_.rt_fmts[i] = rt_formats[i];
+      last_pso_fast_.raw_rb_blend[i] = raw_rb_blend[i];
+    }
+    last_pso_fast_.ds_fmt = ds_format;
+    last_pso_fast_.is_shadow_cast = is_shadow_cast;
+    last_pso_fast_.raw_depth_ctrl = raw_depth_ctrl;
+    last_pso_fast_.raw_stencil_rm = raw_stencil_rm;
+    last_pso_fast_.raw_color_mask = raw_color_mask;
+    last_pso_fast_.raw_sc_mode = raw_sc_mode;
+    last_pso_fast_.raw_scale = raw_scale_bits;
+    last_pso_fast_.raw_offset = raw_offset_bits;
+    last_pso_fast_.raw_clamp = raw_clamp_bits;
+    last_pso_fast_.stencil_ref = stencil_rm & 0xFFu;
+    last_pso_fast_.pso = pso;
+  };
+  uint64_t mix = key.vs_hash ^ (key.ps_hash * 0x9E3779B97F4A7C15ull) ^ (key.decl_hash >> 4) ^
+                 (static_cast<uint64_t>(key.rb_blend[0]) << 1) ^
+                 (static_cast<uint64_t>(key.depth_ctrl) << 17) ^
+                 (static_cast<uint64_t>(key.cull_bits) << 29) ^
+                 (static_cast<uint64_t>(key.color_mask) << 33) ^
+                 (static_cast<uint64_t>(key.rt_fmts[0]) << 41) ^
+                 (static_cast<uint64_t>(key.ds_fmt) << 49) ^
+                 static_cast<uint64_t>(key.topo_type);
   const size_t hot_slot =
-      static_cast<size_t>(key.vs_hash ^ key.ps_hash ^ (key.decl_hash >> 4) ^ prim_type) &
-      (kHotPsoSlots - 1u);
+      static_cast<size_t>((mix * 11400714819323198485ull) >> 54) & (kHotPsoSlots - 1u);
   auto& hot_entry = hot_pso_cache_[hot_slot];
   if (hot_entry.pso && hot_entry.key_size == sizeof(PsoKey) &&
       std::memcmp(&key, hot_entry.key_words, sizeof(PsoKey)) == 0) {
+    RecordLastPsoFast(hot_entry.pso);
     return hot_entry.pso;
   }
   const uint64_t pso_hash = XXH3_64bits(&key, sizeof(key));
@@ -3380,6 +3573,7 @@ ID3D12PipelineState* NativeD3DDevice::GetOrCreatePso(const CompiledShader& vs,
       std::memcpy(hot_entry.key_words, &key, sizeof(PsoKey));
       hot_entry.key_size = sizeof(PsoKey);
       hot_entry.pso = it->second.Get();
+      RecordLastPsoFast(hot_entry.pso);
       return hot_entry.pso;
     }
   }
@@ -4105,15 +4299,23 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   EnsureDefaultSamplers();
 
   // Sync shaders, vertex_decl_, and textures (0..19) from CDevice shadow state in case setters were inlined
-  if (device_guest_addr_ && guest_base_) {
-    uint32_t live_vs = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVertexShader);
-    uint32_t live_ps = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kPixelShader);
-    uint32_t live_decl = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVertexDecl);
+  const uint8_t* dev_ptr = (device_guest_addr_ && guest_base_)
+                               ? GuestVirtPtr(guest_base_, device_guest_addr_)
+                               : nullptr;
+  auto LoadBE32Fast = [](const uint8_t* p, uint32_t off) -> uint32_t {
+    uint32_t v = 0;
+    std::memcpy(&v, p + off, 4);
+    return BSwap32(v);
+  };
+  if (dev_ptr) {
+    uint32_t live_vs = LoadBE32Fast(dev_ptr, CDeviceOffset::kVertexShader);
+    uint32_t live_ps = LoadBE32Fast(dev_ptr, CDeviceOffset::kPixelShader);
+    uint32_t live_decl = LoadBE32Fast(dev_ptr, CDeviceOffset::kVertexDecl);
     if (live_vs) vertex_shader_ = live_vs;
     pixel_shader_ = live_ps;
     if (live_decl) vertex_decl_ = live_decl;
     for (uint32_t ti = 0; ti < 20u; ++ti) {
-      bound_textures_[ti] = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kTexture0 + ti * 4u);
+      bound_textures_[ti] = LoadBE32Fast(dev_ptr, CDeviceOffset::kTexture0 + ti * 4u);
     }
   }
 
@@ -4160,8 +4362,10 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
     num_rts = 1;
   }
 
-  ID3D12PipelineState* pso = GetOrCreatePso(*vs_sh->compiled, ps_compiled,
-                                            decl, prim_type, rt_formats, num_rts, ds_format, ds_surf);
+  uint32_t cached_stencil_ref = 0u;
+  ID3D12PipelineState* pso = GetOrCreatePso(*vs_sh->compiled, ps_compiled, decl, prim_type,
+                                            rt_formats, num_rts, ds_format, ds_surf, dev_ptr,
+                                            &cached_stencil_ref);
   if (!pso) {
     ++stat_draws_no_pso_;
     return false;
@@ -4194,11 +4398,12 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   };
   const uint32_t aniso_preset = aniso_preset_.load(std::memory_order_acquire);
   auto GetCachedSamplerIndex = [&](uint32_t slot, TexSlotCache& tc) -> uint32_t {
-    if (!device_guest_addr_ || !guest_base_) return default_sampler_.index;
-    const uint32_t fc = device_guest_addr_ + CDeviceOffset::kFetchConstants + slot * 24u;
-    const uint32_t dw0 = ReadBE32(guest_base_, fc + 0);
-    const uint32_t dw3 = ReadBE32(guest_base_, fc + 12);
-    const uint32_t dw4 = ReadBE32(guest_base_, fc + 16);
+    if (!dev_ptr) return default_sampler_.index;
+    const uint32_t fc_off = CDeviceOffset::kFetchConstants + slot * 24u;
+    uint32_t dw0 = 0, dw3 = 0, dw4 = 0;
+    std::memcpy(&dw0, dev_ptr + fc_off + 0, 4);
+    std::memcpy(&dw3, dev_ptr + fc_off + 12, 4);
+    std::memcpy(&dw4, dev_ptr + fc_off + 16, 4);
     if (tc.aniso_preset == aniso_preset && tc.fc_dw0 == dw0 && tc.fc_dw3 == dw3 &&
         tc.fc_dw4 == dw4) {
       return tc.sampler_idx;
@@ -4319,9 +4524,9 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   // Upload all 256 VS+PS bool constants (8 DWORDs) directly from CDevice + 10112..10143
   // (VS bools 0..127 at +10112..10124, PS bools 128..255 at +10128..10140) so BOTH
   // unhooked SetVertexShaderConstantB/SetPixelShaderConstantB and inlined writes work.
-  if (device_guest_addr_ && guest_base_) {
+  if (dev_ptr) {
     for (uint32_t bi = 0; bi < 8; ++bi) {
-      shared_cb[64 + bi] = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVsBoolConstants + bi * 4u);
+      shared_cb[64 + bi] = LoadBE32Fast(dev_ptr, CDeviceOffset::kVsBoolConstants + bi * 4u);
     }
   } else {
     shared_cb[64] = vs_const_b_;
@@ -4337,7 +4542,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   auto WriteF32 = [&](uint32_t idx, float v) { std::memcpy(&shared_cb[idx], &v, 4); };
   // c27: D3DRS_VIEWPORTENABLE == FALSE (PA_CL_VTE_CNTL +10572 bit 0 == 0) screen-space pixel -> NDC
   const bool viewport_disabled =
-      (device_guest_addr_ && guest_base_) && ((ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kPaClVteCntl) & 1u) == 0);
+      dev_ptr && ((LoadBE32Fast(dev_ptr, CDeviceOffset::kPaClVteCntl) & 1u) == 0);
   uint32_t rt_w = guest_width_, rt_h = guest_height_;
   float draw_sx = 1.0f;
   float draw_sy = 1.0f;
@@ -4388,12 +4593,14 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   // Hardware alpha test (RB_COLORCONTROL +10556: bit 3 = enable, bits 0..2 = func; RB_ALPHA_REF +10500 = float).
   uint32_t spec_flags = 0u;
   float alpha_thresh = 0.0f;
-  if (device_guest_addr_ && guest_base_) {
-    const uint32_t rb_cc = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kRbColorControlReg);
+  if (dev_ptr) {
+    const uint32_t rb_cc = LoadBE32Fast(dev_ptr, CDeviceOffset::kRbColorControlReg);
     if ((rb_cc & 0x8u) != 0u) {
       const uint32_t afunc = rb_cc & 0x7u;
       if (afunc != 7u) {  // != ALWAYS
-        const float aref = ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kRbAlphaRef);
+        const uint32_t abits = LoadBE32Fast(dev_ptr, CDeviceOffset::kRbAlphaRef);
+        float aref = 0.0f;
+        std::memcpy(&aref, &abits, 4);
         spec_flags |= 2u | (afunc << 3u);  // SPEC_CONSTANT_ALPHA_TEST + exact D3DCMPFUNC
         alpha_thresh = aref;
       }
@@ -4445,14 +4652,29 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
       vs_gpu_addr = last.gpu_addr;
     } else {
       const uint64_t h = XXH3_64bits(vs_src_ptr, vs_need_bytes);
-      for (uint32_t k = 0; k < kVsCbRingSlots; ++k) {
-        if (k == last_vs_cb_slot_) continue;
+      const uint32_t hb = static_cast<uint32_t>(h) & 255u;
+      const uint8_t hint = vs_cb_ht_[hb];
+      if (hint != 0u) {
+        const uint32_t k = hint - 1u;
         auto& s = vs_cb_ring_[k];
         if (s.frame == stat_swaps_ && s.bytes == vs_need_bytes && s.hash == h &&
             std::memcmp(vs_src_ptr, s.raw.data(), vs_need_bytes) == 0) {
           vs_gpu_addr = s.gpu_addr;
           last_vs_cb_slot_ = k;
-          break;
+        }
+      }
+      if (!vs_gpu_addr) {
+        for (uint32_t p = 1u; p < 8u; ++p) {
+          const uint8_t h2 = vs_cb_ht_[(hb + p) & 255u];
+          if (h2 == 0u) break;
+          const uint32_t k = h2 - 1u;
+          auto& s = vs_cb_ring_[k];
+          if (s.frame == stat_swaps_ && s.bytes == vs_need_bytes && s.hash == h &&
+              std::memcmp(vs_src_ptr, s.raw.data(), vs_need_bytes) == 0) {
+            vs_gpu_addr = s.gpu_addr;
+            last_vs_cb_slot_ = k;
+            break;
+          }
         }
       }
       if (!vs_gpu_addr) {
@@ -4460,7 +4682,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         if (!vs_up.cpu_ptr) return false;
         const uint32_t idx = vs_cb_cursor_++ & (kVsCbRingSlots - 1u);
         auto& dst = vs_cb_ring_[idx];
-        if (device_guest_addr_ && guest_base_) {
+        if (dev_ptr) {
           CopyRawAndSwap32(vs_up.cpu_ptr, dst.raw.data(), vs_src_ptr, vs_need_bytes);
         } else {
           std::memcpy(vs_up.cpu_ptr, vs_src_ptr, vs_need_bytes);
@@ -4472,6 +4694,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         dst.gpu_addr = vs_up.gpu_addr;
         vs_gpu_addr = vs_up.gpu_addr;
         last_vs_cb_slot_ = idx;
+        vs_cb_ht_[hb] = static_cast<uint8_t>(idx + 1u);
       }
     }
   }
@@ -4488,14 +4711,29 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
       ps_gpu_addr = last.gpu_addr;
     } else {
       const uint64_t h = XXH3_64bits(ps_src_ptr, ps_need_bytes);
-      for (uint32_t k = 0; k < kPsCbRingSlots; ++k) {
-        if (k == last_ps_cb_slot_) continue;
+      const uint32_t hb = static_cast<uint32_t>(h) & 255u;
+      const uint8_t hint = ps_cb_ht_[hb];
+      if (hint != 0u) {
+        const uint32_t k = hint - 1u;
         auto& s = ps_cb_ring_[k];
         if (s.frame == stat_swaps_ && s.bytes == ps_need_bytes && s.hash == h &&
             std::memcmp(ps_src_ptr, s.raw.data(), ps_need_bytes) == 0) {
           ps_gpu_addr = s.gpu_addr;
           last_ps_cb_slot_ = k;
-          break;
+        }
+      }
+      if (!ps_gpu_addr) {
+        for (uint32_t p = 1u; p < 8u; ++p) {
+          const uint8_t h2 = ps_cb_ht_[(hb + p) & 255u];
+          if (h2 == 0u) break;
+          const uint32_t k = h2 - 1u;
+          auto& s = ps_cb_ring_[k];
+          if (s.frame == stat_swaps_ && s.bytes == ps_need_bytes && s.hash == h &&
+              std::memcmp(ps_src_ptr, s.raw.data(), ps_need_bytes) == 0) {
+            ps_gpu_addr = s.gpu_addr;
+            last_ps_cb_slot_ = k;
+            break;
+          }
         }
       }
       if (!ps_gpu_addr) {
@@ -4503,7 +4741,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         if (!ps_up.cpu_ptr) return false;
         const uint32_t idx = ps_cb_cursor_++ & (kPsCbRingSlots - 1u);
         auto& dst = ps_cb_ring_[idx];
-        if (device_guest_addr_ && guest_base_) {
+        if (dev_ptr) {
           CopyRawAndSwap32(ps_up.cpu_ptr, dst.raw.data(), ps_src_ptr, ps_need_bytes);
         } else {
           std::memcpy(ps_up.cpu_ptr, ps_src_ptr, ps_need_bytes);
@@ -4515,6 +4753,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         dst.gpu_addr = ps_up.gpu_addr;
         ps_gpu_addr = ps_up.gpu_addr;
         last_ps_cb_slot_ = idx;
+        ps_cb_ht_[hb] = static_cast<uint8_t>(idx + 1u);
       }
     }
   }
@@ -4527,14 +4766,29 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
       sh_gpu_addr = last.gpu_addr;
     } else {
       const uint64_t h = XXH3_64bits(shared_cb, sizeof(shared_cb));
-      for (uint32_t k = 0; k < kShCbRingSlots; ++k) {
-        if (k == last_sh_cb_slot_) continue;
+      const uint32_t hb = static_cast<uint32_t>(h) & 255u;
+      const uint8_t hint = sh_cb_ht_[hb];
+      if (hint != 0u) {
+        const uint32_t k = hint - 1u;
         auto& s = sh_cb_ring_[k];
         if (s.frame == stat_swaps_ && s.hash == h &&
             std::memcmp(shared_cb, s.raw.data(), sizeof(shared_cb)) == 0) {
           sh_gpu_addr = s.gpu_addr;
           last_sh_cb_slot_ = k;
-          break;
+        }
+      }
+      if (!sh_gpu_addr) {
+        for (uint32_t p = 1u; p < 8u; ++p) {
+          const uint8_t h2 = sh_cb_ht_[(hb + p) & 255u];
+          if (h2 == 0u) break;
+          const uint32_t k = h2 - 1u;
+          auto& s = sh_cb_ring_[k];
+          if (s.frame == stat_swaps_ && s.hash == h &&
+              std::memcmp(shared_cb, s.raw.data(), sizeof(shared_cb)) == 0) {
+            sh_gpu_addr = s.gpu_addr;
+            last_sh_cb_slot_ = k;
+            break;
+          }
         }
       }
       if (!sh_gpu_addr) {
@@ -4549,11 +4803,12 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         dst.gpu_addr = sh_up.gpu_addr;
         sh_gpu_addr = sh_up.gpu_addr;
         last_sh_cb_slot_ = idx;
+        sh_cb_ht_[hb] = static_cast<uint8_t>(idx + 1u);
       }
     }
   }
 
-  BindRenderTargetsAndViewport(rt_surfs, ds_surf, viewport_disabled);
+  BindRenderTargetsAndViewport(rt_surfs, ds_surf, viewport_disabled, dev_ptr);
   ID3D12GraphicsCommandList* cmd = backend.cmd_list();
   const bool new_frame_state = (xenos_state_frame_ != stat_swaps_);
   if (!xenos_root_bound_ || new_frame_state) {
@@ -4598,18 +4853,20 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
     cmd->IASetPrimitiveTopology(topo);
     last_topo_ = topo;
   }
-  if (device_guest_addr_ && guest_base_) {
-    const uint32_t stencil_ref = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kRbStencilRefMask) & 0xFFu;
-    if (stencil_ref != last_stencil_ref_) {
-      cmd->OMSetStencilRef(stencil_ref);
-      last_stencil_ref_ = stencil_ref;
+  if (dev_ptr) {
+    if (cached_stencil_ref != last_stencil_ref_) {
+      cmd->OMSetStencilRef(cached_stencil_ref);
+      last_stencil_ref_ = cached_stencil_ref;
     }
-    const float blend_factor[4] = {
-        ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kRbBlendRed),
-        ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kRbBlendGreen),
-        ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kRbBlendBlue),
-        ReadBEFloat(guest_base_, device_guest_addr_ + CDeviceOffset::kRbBlendAlpha),
-    };
+    const uint32_t br = LoadBE32Fast(dev_ptr, CDeviceOffset::kRbBlendRed);
+    const uint32_t bg = LoadBE32Fast(dev_ptr, CDeviceOffset::kRbBlendGreen);
+    const uint32_t bb = LoadBE32Fast(dev_ptr, CDeviceOffset::kRbBlendBlue);
+    const uint32_t ba = LoadBE32Fast(dev_ptr, CDeviceOffset::kRbBlendAlpha);
+    float blend_factor[4]{};
+    std::memcpy(&blend_factor[0], &br, 4);
+    std::memcpy(&blend_factor[1], &bg, 4);
+    std::memcpy(&blend_factor[2], &bb, 4);
+    std::memcpy(&blend_factor[3], &ba, 4);
     if (std::memcmp(blend_factor, last_blend_factor_, sizeof(blend_factor)) != 0) {
       cmd->OMSetBlendFactor(blend_factor);
       std::memcpy(last_blend_factor_, blend_factor, sizeof(blend_factor));
@@ -5415,14 +5672,29 @@ void NativeD3DDevice::BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd,
       vf_gpu_addr = last.gpu_addr;
     } else {
       const uint64_t h = XXH3_64bits(vfetch_cb, sizeof(vfetch_cb));
-      for (uint32_t k = 0; k < kVfCbRingSlots; ++k) {
-        if (k == last_vf_cb_slot_) continue;
+      const uint32_t hb = static_cast<uint32_t>(h) & 127u;
+      const uint8_t hint = vf_cb_ht_[hb];
+      if (hint != 0u) {
+        const uint32_t k = hint - 1u;
         auto& s = vf_cb_ring_[k];
         if (s.frame == stat_swaps_ && s.hash == h &&
             std::memcmp(vfetch_cb, s.raw.data(), sizeof(vfetch_cb)) == 0) {
           vf_gpu_addr = s.gpu_addr;
           last_vf_cb_slot_ = k;
-          break;
+        }
+      }
+      if (!vf_gpu_addr) {
+        for (uint32_t p = 1u; p < 8u; ++p) {
+          const uint8_t h2 = vf_cb_ht_[(hb + p) & 127u];
+          if (h2 == 0u) break;
+          const uint32_t k = h2 - 1u;
+          auto& s = vf_cb_ring_[k];
+          if (s.frame == stat_swaps_ && s.hash == h &&
+              std::memcmp(vfetch_cb, s.raw.data(), sizeof(vfetch_cb)) == 0) {
+            vf_gpu_addr = s.gpu_addr;
+            last_vf_cb_slot_ = k;
+            break;
+          }
         }
       }
       if (!vf_gpu_addr) {
@@ -5437,6 +5709,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd,
           dst.gpu_addr = vf_up.gpu_addr;
           vf_gpu_addr = vf_up.gpu_addr;
           last_vf_cb_slot_ = idx;
+          vf_cb_ht_[hb] = static_cast<uint8_t>(idx + 1u);
         }
       }
     }
@@ -5449,8 +5722,13 @@ void NativeD3DDevice::BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd,
 
 void NativeD3DDevice::DrawVertices(uint32_t device_addr, uint32_t prim_type,
                                    uint32_t start_vertex, uint32_t vertex_count) {
-  OpGuard og(last_op_, in_op_, "DrawVertices");
   std::lock_guard<std::mutex> lock(mutex_);
+  DrawVerticesLocked(device_addr, prim_type, start_vertex, vertex_count);
+}
+
+void NativeD3DDevice::DrawVerticesLocked(uint32_t device_addr, uint32_t prim_type,
+                                         uint32_t start_vertex, uint32_t vertex_count) {
+  OpGuard og(last_op_, in_op_, "DrawVertices");
   if (vertex_count == 0 || !guest_base_) return;
   if (!PrepareDrawPipeline(device_addr, prim_type)) return;
 
@@ -5552,8 +5830,14 @@ void NativeD3DDevice::DrawVertices(uint32_t device_addr, uint32_t prim_type,
 void NativeD3DDevice::DrawIndexedVertices(uint32_t device_addr, uint32_t prim_type,
                                           int32_t base_vertex, uint32_t start_index,
                                           uint32_t index_count) {
-  OpGuard og(last_op_, in_op_, "DrawIndexedVertices");
   std::lock_guard<std::mutex> lock(mutex_);
+  DrawIndexedVerticesLocked(device_addr, prim_type, base_vertex, start_index, index_count);
+}
+
+void NativeD3DDevice::DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t prim_type,
+                                                int32_t base_vertex, uint32_t start_index,
+                                                uint32_t index_count) {
+  OpGuard og(last_op_, in_op_, "DrawIndexedVertices");
   if (index_count == 0 || !guest_base_) return;
   if (device_guest_addr_) {
     uint32_t live_ib = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kIndexBuffer);
@@ -5652,7 +5936,7 @@ void NativeD3DDevice::DrawIndexedVertices(uint32_t device_addr, uint32_t prim_ty
         entry.hashed_src_bytes = copy_bytes;
         entry.content_hash = SafePhys3PointHash(ib_data, ib_src, copy_bytes);
         entry.last_checked_frame = stat_swaps_;
-        entry.max_vtx_cache.clear();
+        entry.max_vtx_cache.Clear();
       }
       if (!use_dynamic_ib) {
         static_ib_entry = &entry;
@@ -5681,10 +5965,10 @@ void NativeD3DDevice::DrawIndexedVertices(uint32_t device_addr, uint32_t prim_ty
   bool have_minmax = false;
   const uint64_t slice_key = (static_cast<uint64_t>(start_index) << 32) | index_count;
   if (static_ib_entry) {
-    if (auto mit = static_ib_entry->max_vtx_cache.find(slice_key);
-        mit != static_ib_entry->max_vtx_cache.end()) {
-      min_vtx = static_cast<uint32_t>(mit->second >> 32);
-      max_vtx = static_cast<uint32_t>(mit->second & 0xFFFFFFFFu);
+    uint64_t packed = 0;
+    if (static_ib_entry->max_vtx_cache.Find(slice_key, packed)) {
+      min_vtx = static_cast<uint32_t>(packed >> 32);
+      max_vtx = static_cast<uint32_t>(packed & 0xFFFFFFFFu);
       have_minmax = true;
     }
   }
@@ -5700,7 +5984,7 @@ void NativeD3DDevice::DrawIndexedVertices(uint32_t device_addr, uint32_t prim_ty
     if (min_vtx == UINT32_MAX) min_vtx = 0;
     if (static_ib_entry) {
       const uint64_t packed = (static_cast<uint64_t>(min_vtx) << 32) | max_vtx;
-      static_ib_entry->max_vtx_cache.emplace(slice_key, packed);
+      static_ib_entry->max_vtx_cache.Insert(slice_key, packed);
     }
   }
   const uint32_t vtx_span = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(base_vertex) + max_vtx + 1));
@@ -8801,9 +9085,12 @@ void NativeD3DDevice::ApplyPendingResolutionChange() {
     }
   }
   for (auto& tc : tex_slot_cache_) tc = TexSlotCache{};
+  hot_tex_cache_.fill({});
   hot_surf_addr_.fill(0);
   hot_surf_ptr_.fill(nullptr);
   rt_state_valid_ = false;
+  last_rt_fast_.valid = false;
+  last_pso_fast_.valid = false;
   REXLOG_INFO(
       "NativeD3DDevice: applied live graphics res={} aspect={} ({:.4f}, {}x{}) shadows={} ({:.2f}x)",
       GetResolutionPresetName(res_preset_), GetAspectRatioPresetName(aspect_preset_), target_aspect,

@@ -5,7 +5,10 @@
 #include "generated/default/crackdown2_init.h"
 
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include "cd2_log.h"
 
 #include <rex/ppc/hook.h>
@@ -433,6 +436,513 @@ void Hook_D3DDevice_RunCommandBuffer(uint32_t /*device_addr*/, uint32_t /*cmd_bu
   // 3D world geometry renders via Crackdown 2's direct D3D9 draw path.
 }
 
+// Guest globals used by Crackdown 2's hot mesh draw emitters and command-stream
+// state appliers (sub_8224F1D8, sub_8266E3B8, sub_82B91B08, sub_8266F070, sub_8266F490).
+namespace MeshEmitAddr {
+constexpr uint32_t kDeviceHolder = 0x832BCBB8u;   // device ptr at +4 (0x832BCBBC)
+constexpr uint32_t kFlushDirtyFn = 0x832BD6B4u;   // void (*)(uint32_t dirty_mask)
+constexpr uint32_t kCumMask = 0x832BD73Cu;
+constexpr uint32_t kDirtyMask = 0x832BD7F4u;
+constexpr uint32_t kDirtyMask2 = 0x832BD7F8u;
+constexpr uint32_t kDirty128 = 0x832BD800u;       // 128-byte dirty table cleared via dcbzl
+constexpr uint32_t kRsDirty = 0x832BE880u;        // 3x uint32_t render-state dirty masks
+constexpr uint32_t kSsDirty = 0x832BE898u;        // uint32_t sampler-state dirty mask[sampler]
+constexpr uint32_t kPrimType = 0x832BE93Cu;
+constexpr uint32_t kCachedTex = 0x832BE940u;      // uint32_t cached texture ptr[sampler]
+constexpr uint32_t kCachedDecl = 0x832BE990u;
+constexpr uint32_t kCachedIb = 0x832BE994u;
+constexpr uint32_t kCachedStreamCount = 0x832BE998u;
+constexpr uint32_t kCullPredMode = 0x832BE99Cu;   // 0=draw, 1=draw if !flag, 2=draw if flag
+constexpr uint32_t kCachedStreams = 0x832BE9A0u;  // { uint32_t vb; uint32_t offset; }[]
+constexpr uint32_t kLast91BD08 = 0x832BEB60u;
+constexpr uint32_t kLastCanDraw = 0x830806FCu;
+constexpr uint32_t kSavedTexCur = 0x83800D7Cu;
+constexpr uint32_t kOrthoEps = 0x8211499Cu;       // float threshold in sub_82B8B6E0
+constexpr uint32_t kCDevAlphaFlag = 12028u;       // sub_8291BD08: (val >> 31) & 1
+constexpr uint32_t kCDevStreamPtrs = 12636u;      // cleared when unbinding null stream in sub_8266E3B8
+constexpr uint32_t kCDevStreamFlags = 12704u;
+}  // namespace MeshEmitAddr
+
+inline bool EvalMeshDrawPredicate(uint8_t* base, uint32_t dev) {
+  const uint32_t flag = (ReadBE32(base, dev + MeshEmitAddr::kCDevAlphaFlag) >> 31) & 1u;
+  WriteBE32(base, MeshEmitAddr::kLast91BD08, flag);
+  const uint32_t mode = ReadBE32(base, MeshEmitAddr::kCullPredMode);
+  const bool can_draw = (mode == 0u) || (mode == 1u && flag == 0u) || (mode == 2u && flag != 0u);
+  base[MeshEmitAddr::kLastCanDraw] = can_draw ? 1u : 0u;
+  return can_draw;
+}
+
+inline void SetCachedTextureDirect(uint8_t* base, uint32_t dev, uint32_t sampler, uint32_t tex) {
+  const uint32_t slot_addr = MeshEmitAddr::kCachedTex + sampler * 4u;
+  const uint32_t prev = ReadBE32(base, slot_addr);
+  if (prev == tex) return;
+  if (prev == 0u) {
+    WriteBE32(base, MeshEmitAddr::kDirtyMask,
+              ReadBE32(base, MeshEmitAddr::kDirtyMask) | 0x02000000u);
+  }
+  WriteBE32(base, slot_addr, tex);
+  NativeD3DDevice::Instance().SetTexture(dev, sampler, tex);
+}
+
+inline bool DeclPktsEqual(const uint8_t* base, uint32_t a, uint32_t b) {
+  if (ReadBE32(base, a + 4u) != ReadBE32(base, b + 4u)) return false;
+  const uint32_t count = base[a + 8u];
+  if (count != base[b + 8u]) return false;
+  if (base[a + 9u] != base[b + 9u]) return false;
+  if (base[a + 10u] != base[b + 10u]) return false;
+  if (count != 0u &&
+      std::memcmp(base + a + 12u, base + b + 12u, static_cast<size_t>(count) * 12u) != 0) {
+    return false;
+  }
+  return true;
+}
+
+inline uint32_t DiffMeshStreams(uint8_t* base, uint32_t dev, uint32_t cmd,
+                                bool clear_guest_null_streams,
+                                NativeD3DDevice::MeshStreamBind (&out_binds)[16]) {
+  const uint32_t stream_count = ReadBE16(base, cmd + 2u);
+  const uint32_t prev_count = ReadBE32(base, MeshEmitAddr::kCachedStreamCount);
+  uint32_t bind_count = 0u;
+  for (uint32_t i = 0u; i < stream_count; ++i) {
+    const uint32_t vb = ReadBE32(base, cmd + 20u + i * 4u);
+    const uint32_t slot_addr = MeshEmitAddr::kCachedStreams + i * 8u;
+    const uint32_t cached_vb = ReadBE32(base, slot_addr);
+    const uint32_t cached_off = ReadBE32(base, slot_addr + 4u);
+    if (cached_vb != vb || cached_off != 0u) {
+      WriteBE32(base, slot_addr, vb);
+      WriteBE32(base, slot_addr + 4u, 0u);
+      const uint32_t stride = vb ? ReadBE16(base, vb + 32u) : 0u;
+      if (clear_guest_null_streams && !vb) {
+        WriteBE32(base, dev + MeshEmitAddr::kCDevStreamPtrs + i * 4u, 0u);
+        base[dev + MeshEmitAddr::kCDevStreamFlags + i] = 0u;
+      }
+      if (i < 16u && bind_count < 16u) {
+        out_binds[bind_count++] = {i, vb, stride};
+      }
+    }
+  }
+  for (uint32_t i = stream_count; i < prev_count; ++i) {
+    const uint32_t slot_addr = MeshEmitAddr::kCachedStreams + i * 8u;
+    if (ReadBE32(base, slot_addr) != 0u) {
+      WriteBE32(base, slot_addr, 0u);
+      WriteBE32(base, slot_addr + 4u, 0u);
+      if (clear_guest_null_streams) {
+        WriteBE32(base, dev + MeshEmitAddr::kCDevStreamPtrs + i * 4u, 0u);
+        base[dev + MeshEmitAddr::kCDevStreamFlags + i] = 0u;
+      }
+      if (i < 16u && bind_count < 16u) {
+        out_binds[bind_count++] = {i, 0u, 0u};
+      }
+    }
+  }
+  WriteBE32(base, MeshEmitAddr::kCachedStreamCount, stream_count);
+  return bind_count;
+}
+
+inline void RunSub8224F1D8(PPCContext& ctx, uint8_t* base, uint32_t cmd) {
+  const uint32_t flush_fn = ReadBE32(base, MeshEmitAddr::kFlushDirtyFn);
+  if (flush_fn) {
+    ctx.r3.u64 = ReadBE32(base, MeshEmitAddr::kDirtyMask);
+    ctx.ctr.u64 = flush_fn;
+    REX_CALL_INDIRECT_FUNC(flush_fn);
+  }
+  const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+  NativeD3DDevice::MeshStreamBind binds[16];
+  const uint32_t bind_count = DiffMeshStreams(base, dev, cmd, false, binds);
+  WriteBE32(base, MeshEmitAddr::kDirtyMask, 0u);
+  std::memset(base + MeshEmitAddr::kDirty128, 0, 128);
+  const bool can_draw = EvalMeshDrawPredicate(base, dev);
+  const uint32_t ib = ReadBE32(base, cmd + 16u);
+  if (ib) {
+    const bool update_ib = (ReadBE32(base, MeshEmitAddr::kCachedIb) != ib);
+    if (update_ib) WriteBE32(base, MeshEmitAddr::kCachedIb, ib);
+    if (update_ib || can_draw || bind_count != 0u) {
+      NativeD3DDevice::Instance().SubmitMeshDrawFast(
+          dev, binds, bind_count, update_ib, ib, can_draw,
+          ReadBE32(base, MeshEmitAddr::kPrimType),
+          ReadBE32(base, cmd + 8u), ReadBE32(base, cmd + 12u), 0u);
+    }
+  } else if (can_draw || bind_count != 0u) {
+    NativeD3DDevice::Instance().SubmitMeshDrawFast(
+        dev, binds, bind_count, false, 0u, can_draw,
+        ReadBE32(base, MeshEmitAddr::kPrimType),
+        0u, 0u, ReadBE32(base, cmd + 4u));
+  }
+}
+
+inline uint32_t RunSub82B91B08(PPCContext& ctx, uint8_t* base, uint32_t pkt) {
+  WriteBE32(base, MeshEmitAddr::kPrimType, ReadBE32(base, pkt + 20u));
+  uint32_t cur = pkt + 32u;
+  if (ReadBE32(base, pkt) & 0xFFFFFu) {
+    ctx.r3.u64 = pkt;
+    sub_82B91740(ctx, base);
+    cur = ctx.r3.u32;
+  }
+  WriteBE32(base, MeshEmitAddr::kCumMask,
+            ReadBE32(base, MeshEmitAddr::kCumMask) | ReadBE32(base, pkt + 4u));
+  uint32_t tex_mask = ReadBE32(base, pkt + 12u);
+  if (tex_mask != 0u) {
+    const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+    for (uint32_t sampler = 0u; tex_mask != 0u; tex_mask >>= 1u, ++sampler) {
+      if (tex_mask & 1u) {
+        SetCachedTextureDirect(base, dev, sampler, ReadBE32(base, cur));
+        cur += 4u;
+      }
+    }
+    WriteBE32(base, MeshEmitAddr::kDirtyMask2,
+              ReadBE32(base, MeshEmitAddr::kDirtyMask2) | ReadBE32(base, pkt + 16u));
+  }
+  // Inlined sub_82B905D8 (render states)
+  if (ReadBE32(base, pkt) & 0x400000u) {
+    WriteBE32(base, MeshEmitAddr::kRsDirty,
+              ReadBE32(base, MeshEmitAddr::kRsDirty) | ReadBE32(base, cur));
+    WriteBE32(base, MeshEmitAddr::kRsDirty + 4u,
+              ReadBE32(base, MeshEmitAddr::kRsDirty + 4u) | ReadBE32(base, cur + 4u));
+    WriteBE32(base, MeshEmitAddr::kRsDirty + 8u,
+              ReadBE32(base, MeshEmitAddr::kRsDirty + 8u) | ReadBE32(base, cur + 8u));
+    cur += 12u;
+    const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+    uint32_t id = ReadBE32(base, cur);
+    while (id < 404u) {
+      const uint32_t fn = ReadBE32(base, dev + id + 64u);
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = ReadBE32(base, cur + 4u);
+      cur += 8u;
+      ctx.ctr.u64 = fn;
+      REX_CALL_INDIRECT_FUNC(fn);
+      id = ReadBE32(base, cur);
+    }
+    cur += 4u;
+  }
+  // Inlined sub_82B90690 (sampler states)
+  if (ReadBE32(base, pkt) & 0x800000u) {
+    uint32_t ss_mask = ReadBE32(base, cur);
+    cur += 4u;
+    const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+    uint32_t ss_dirty_addr = MeshEmitAddr::kSsDirty;
+    for (uint32_t sampler = 0u; ss_mask != 0u; ss_mask >>= 1u, ++sampler, ss_dirty_addr += 4u) {
+      if (!(ss_mask & 1u)) continue;
+      WriteBE32(base, ss_dirty_addr, ReadBE32(base, ss_dirty_addr) | ReadBE32(base, cur));
+      cur += 4u;
+      uint32_t id = ReadBE32(base, cur);
+      while (id < 80u) {
+        const uint32_t fn = ReadBE32(base, dev + id + 468u);
+        ctx.r3.u64 = dev;
+        ctx.r4.u64 = sampler;
+        ctx.r5.u64 = ReadBE32(base, cur + 4u);
+        cur += 8u;
+        ctx.ctr.u64 = fn;
+        REX_CALL_INDIRECT_FUNC(fn);
+        id = ReadBE32(base, cur);
+      }
+      cur += 4u;
+    }
+  }
+  if (ReadBE32(base, pkt) & 0x100000u) {
+    const uint32_t cached_decl = ReadBE32(base, MeshEmitAddr::kCachedDecl);
+    if (!cached_decl || !DeclPktsEqual(base, cached_decl, cur)) {
+      WriteBE32(base, MeshEmitAddr::kCachedDecl, cur);
+      WriteBE32(base, MeshEmitAddr::kDirtyMask,
+                ReadBE32(base, MeshEmitAddr::kDirtyMask) | 0x00100000u);
+      NativeD3DDevice::Instance().SetVertexDeclaration(
+          ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u), ReadBE32(base, cur));
+    }
+    cur += (static_cast<uint32_t>(base[cur + 8u]) + 1u) * 12u;
+  }
+  return cur;
+}
+
+inline uint32_t RunSub8266F070(PPCContext& ctx, uint8_t* base, uint32_t pkt, uint32_t flags) {
+  WriteBE32(base, MeshEmitAddr::kPrimType, ReadBE32(base, pkt + 20u));
+  uint32_t cur = pkt + 32u;
+  if (ReadBE32(base, pkt) & 0xFFFFFu) {
+    ctx.r3.u64 = pkt;
+    ctx.r4.u64 = flags;
+    sub_8266EA48(ctx, base);
+    cur = ctx.r3.u32;
+  }
+  WriteBE32(base, MeshEmitAddr::kCumMask,
+            ReadBE32(base, MeshEmitAddr::kCumMask) | ReadBE32(base, pkt + 4u));
+  uint32_t tex_mask = ReadBE32(base, pkt + 12u);
+  if (tex_mask != 0u) {
+    WriteBE32(base, MeshEmitAddr::kSavedTexCur, cur);
+    const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+    const bool apply_tex = (flags & 0x20u) != 0u;
+    for (uint32_t sampler = 0u; tex_mask != 0u; tex_mask >>= 1u, ++sampler) {
+      if (tex_mask & 1u) {
+        if (apply_tex) SetCachedTextureDirect(base, dev, sampler, ReadBE32(base, cur));
+        cur += 4u;
+      }
+    }
+    WriteBE32(base, MeshEmitAddr::kDirtyMask2,
+              ReadBE32(base, MeshEmitAddr::kDirtyMask2) | ReadBE32(base, pkt + 16u));
+  }
+  if (ReadBE32(base, pkt) & 0x400000u) {
+    ctx.r3.u64 = cur;
+    ctx.r4.u64 = flags;
+    sub_8266EF18(ctx, base);
+    cur = ctx.r3.u32;
+  }
+  if (ReadBE32(base, pkt) & 0x800000u) {
+    uint32_t ss_mask = ReadBE32(base, cur);
+    cur += 4u;
+    const bool apply_ss = (flags & 0x40000000u) != 0u;
+    uint32_t ss_dirty_addr = MeshEmitAddr::kSsDirty;
+    for (uint32_t sampler = 0u; ss_mask != 0u; ss_mask >>= 1u, ++sampler, ss_dirty_addr += 4u) {
+      if (!(ss_mask & 1u)) continue;
+      WriteBE32(base, ss_dirty_addr, ReadBE32(base, ss_dirty_addr) | ReadBE32(base, cur));
+      cur += 4u;
+      uint32_t id = ReadBE32(base, cur);
+      while (id < 80u) {
+        const uint32_t val = ReadBE32(base, cur + 4u);
+        cur += 8u;
+        if (apply_ss) {
+          const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+          const uint32_t fn = ReadBE32(base, dev + id + 468u);
+          ctx.r3.u64 = dev;
+          ctx.r4.u64 = sampler;
+          ctx.r5.u64 = val;
+          ctx.ctr.u64 = fn;
+          REX_CALL_INDIRECT_FUNC(fn);
+        }
+        id = ReadBE32(base, cur);
+      }
+      cur += 4u;
+    }
+  }
+  if (ReadBE32(base, pkt) & 0x100000u) {
+    const uint32_t cached_decl = ReadBE32(base, MeshEmitAddr::kCachedDecl);
+    if (!cached_decl || !DeclPktsEqual(base, cached_decl, cur)) {
+      WriteBE32(base, MeshEmitAddr::kCachedDecl, cur);
+      WriteBE32(base, MeshEmitAddr::kDirtyMask,
+                ReadBE32(base, MeshEmitAddr::kDirtyMask) | 0x00100000u);
+      NativeD3DDevice::Instance().SetVertexDeclaration(
+          ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u), ReadBE32(base, cur));
+    }
+    cur += (static_cast<uint32_t>(base[cur + 8u]) + 1u) * 12u;
+  }
+  return cur;
+}
+
+struct Vec4f {
+  float x, y, z, w;
+};
+
+inline Vec4f LoadBEVec4(const uint8_t* base, uint32_t addr) {
+  return {
+      std::bit_cast<float>(ReadBE32(base, addr)),
+      std::bit_cast<float>(ReadBE32(base, addr + 4u)),
+      std::bit_cast<float>(ReadBE32(base, addr + 8u)),
+      std::bit_cast<float>(ReadBE32(base, addr + 12u)),
+  };
+}
+
+inline void StoreBEVec4(uint8_t* base, uint32_t addr, const Vec4f& v) {
+  WriteBE32(base, addr, std::bit_cast<uint32_t>(v.x));
+  WriteBE32(base, addr + 4u, std::bit_cast<uint32_t>(v.y));
+  WriteBE32(base, addr + 8u, std::bit_cast<uint32_t>(v.z));
+  WriteBE32(base, addr + 12u, std::bit_cast<uint32_t>(v.w));
+}
+
+inline float Dot3(const Vec4f& a, const Vec4f& b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+inline Vec4f Cross3W0(const Vec4f& a, const Vec4f& b) {
+  return {
+      a.y * b.z - a.z * b.y,
+      a.z * b.x - a.x * b.z,
+      a.x * b.y - a.y * b.x,
+      0.0f,
+  };
+}
+
+inline Vec4f NormAll4(const Vec4f& v, float len_sq) {
+  if (len_sq == 0.0f) return {0.0f, 0.0f, 0.0f, 0.0f};
+  const float inv = 1.0f / std::sqrt(len_sq);
+  return {v.x * inv, v.y * inv, v.z * inv, v.w * inv};
+}
+
+}  // namespace
+}  // namespace crackdown2::renderer
+
+// Fast native replacement for sub_8224F1D8 (~66.5% of DrawIndexedVertices calls).
+// Bypasses PPC ABI frames, bitmask math, SetStreamSource/SetIndices/Draw trampolines,
+// per-call BeginVertices flushes, per-stream mutex locks, and unused guest VB writes.
+REX_HOOK_RAW(sub_8224F1D8) {
+  crackdown2::renderer::RunSub8224F1D8(ctx, base, ctx.r3.u32);
+}
+
+// Fast native replacement for sub_82B91B08 (inlines sub_82B8FBF0, sub_82B905D8, sub_82B90690,
+// sub_82385398, sub_82B8AA88, and sub_82B8A938).
+REX_HOOK_RAW(sub_82B91B08) {
+  ctx.r3.u64 = crackdown2::renderer::RunSub82B91B08(ctx, base, ctx.r3.u32);
+}
+
+// Fast native replacement for sub_8266F070 (masked command-stream state applier).
+REX_HOOK_RAW(sub_8266F070) {
+  ctx.r3.u64 = crackdown2::renderer::RunSub8266F070(ctx, base, ctx.r3.u32, ctx.r4.u32);
+}
+
+// Fast native replacement for sub_8266F490 (command-stream draw batch loop; inlines sub_82B8ACB0
+// and calls RunSub8224F1D8 / RunSub82B91B08 / RunSub8266F070 directly).
+REX_HOOK_RAW(sub_8266F490) {
+  using namespace crackdown2::renderer;
+  uint32_t r26 = ctx.r3.u32;
+  uint32_t cur = ctx.r4.u32;
+  const uint32_t end = ctx.r5.u32;
+  const uint32_t flags = ctx.r6.u32;
+  const uint32_t ctx_pair = ctx.r7.u32;
+  const bool direct_mode = (flags & 0x40000000u) != 0u;
+  do {
+    const uint32_t hdr_ptr = (cur + 15u) & ~15u;
+    const uint32_t flag_200k = ReadBE32(base, hdr_ptr) & 0x200000u;
+    if (direct_mode) {
+      ctx.r3.u64 = hdr_ptr;
+      sub_82B91FB8(ctx, base);
+      cur = ctx.r3.u32;
+    } else {
+      RunSub82B91B08(ctx, base, ReadBE32(base, ctx_pair));
+      WriteBE32(base, MeshEmitAddr::kSavedTexCur, 0u);
+      cur = RunSub8266F070(ctx, base, hdr_ptr, flags);
+      const uint32_t cb = ReadBE32(base, ctx_pair + 4u);
+      if (cb) {
+        ctx.r3.u64 = 0u;
+        ctx.r4.u64 = hdr_ptr;
+        ctx.r5.u64 = ReadBE32(base, MeshEmitAddr::kSavedTexCur);
+        ctx.ctr.u64 = cb;
+        REX_CALL_INDIRECT_FUNC(cb);
+      }
+    }
+    if (flag_200k) {
+      WriteBE32(base, MeshEmitAddr::kDirtyMask,
+                ReadBE32(base, MeshEmitAddr::kDirtyMask) | flag_200k);
+      r26 = cur;
+      const uint32_t draw_cmd = cur;
+      cur += ReadBE16(base, cur);
+      RunSub8224F1D8(ctx, base, draw_cmd);
+    } else {
+      // Inlined sub_82B8ACB0(r26)
+      const uint32_t flush_fn = ReadBE32(base, MeshEmitAddr::kFlushDirtyFn);
+      if (flush_fn) {
+        ctx.r3.u64 = ReadBE32(base, MeshEmitAddr::kDirtyMask);
+        ctx.ctr.u64 = flush_fn;
+        REX_CALL_INDIRECT_FUNC(flush_fn);
+      }
+      WriteBE32(base, MeshEmitAddr::kDirtyMask, 0u);
+      std::memset(base + MeshEmitAddr::kDirty128, 0, 128);
+      const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+      if (EvalMeshDrawPredicate(base, dev)) {
+        const uint32_t ib = ReadBE32(base, r26 + 16u);
+        if (ib) {
+          NativeD3DDevice::Instance().SubmitMeshDrawFast(
+              dev, nullptr, 0u, false, ib, true,
+              ReadBE32(base, MeshEmitAddr::kPrimType),
+              ReadBE32(base, r26 + 8u), ReadBE32(base, r26 + 12u), 0u);
+        } else {
+          NativeD3DDevice::Instance().SubmitMeshDrawFast(
+              dev, nullptr, 0u, false, 0u, true,
+              ReadBE32(base, MeshEmitAddr::kPrimType),
+              0u, 0u, ReadBE32(base, r26 + 4u));
+        }
+      }
+    }
+  } while (cur < end);
+}
+
+// Fast native replacement for sub_82B8B6E0 (pure leaf 4x4 matrix upper-3x3 orthonormalizer).
+REX_HOOK_RAW(sub_82B8B6E0) {
+  using namespace crackdown2::renderer;
+  const uint32_t out_addr = ctx.r3.u32;
+  const uint32_t in_addr = ctx.r4.u32;
+  const Vec4f r0 = LoadBEVec4(base, in_addr);
+  const Vec4f r1 = LoadBEVec4(base, in_addr + 16u);
+  const Vec4f r2 = LoadBEVec4(base, in_addr + 32u);
+  const Vec4f r3 = LoadBEVec4(base, in_addr + 48u);
+  const float ls0 = Dot3(r0, r0);
+  const float ls1 = Dot3(r1, r1);
+  const float ls2 = Dot3(r2, r2);
+  const float len0 = std::sqrt(ls0);
+  const float len1 = std::sqrt(ls1);
+  const float len2 = std::sqrt(ls2);
+  const float eps = std::bit_cast<float>(ReadBE32(base, MeshEmitAddr::kOrthoEps));
+
+  Vec4f row[3] = {NormAll4(r0, ls0), NormAll4(r1, ls1), NormAll4(r2, ls2)};
+
+  uint32_t ia = 1u, ib = 2u, ic = 0u;
+  if (len0 > eps) {
+    if (!(len1 > eps)) {
+      ia = 2u; ib = 0u; ic = 1u;
+    } else if (!(len2 > eps)) {
+      ia = 0u; ib = 1u; ic = 2u;
+    } else {
+      const float d12 = std::fabs(Dot3(row[1], row[2]));
+      const float d20 = std::fabs(Dot3(row[2], row[0]));
+      const float d01 = std::fabs(Dot3(row[0], row[1]));
+      if (d12 < d20) {
+        if (d12 < d01) {
+          ia = 1u; ib = 2u; ic = 0u;
+        } else {
+          ia = 0u; ib = 1u; ic = 2u;
+        }
+      } else if (d20 < d01) {
+        ia = 2u; ib = 0u; ic = 1u;
+      } else {
+        ia = 0u; ib = 1u; ic = 2u;
+      }
+    }
+  }
+
+  const Vec4f c = Cross3W0(row[ia], row[ib]);
+  row[ic] = NormAll4(c, Dot3(c, c));
+  const Vec4f b = Cross3W0(row[ic], row[ia]);
+  row[ib] = NormAll4(b, Dot3(b, b));
+
+  StoreBEVec4(base, out_addr, row[0]);
+  StoreBEVec4(base, out_addr + 16u, row[1]);
+  StoreBEVec4(base, out_addr + 32u, row[2]);
+  StoreBEVec4(base, out_addr + 48u, r3);
+}
+
+// Fast native replacement for sub_8266E3B8 (~27.2% of DrawIndexedVertices calls).
+// Also eliminates the inlined dead PM4 ring-buffer writes on null stream unbinds while
+// keeping NativeD3DDevice stream state and guest CDevice null-stream slots synchronized.
+REX_HOOK_RAW(sub_8266E3B8) {
+  using namespace crackdown2::renderer;
+  const uint32_t cmd = ctx.r3.u32;
+  sub_82B89AF8(ctx, base);
+  const uint32_t flush_fn = ReadBE32(base, MeshEmitAddr::kFlushDirtyFn);
+  if (flush_fn) {
+    ctx.r3.u64 = ReadBE32(base, MeshEmitAddr::kDirtyMask);
+    ctx.ctr.u64 = flush_fn;
+    REX_CALL_INDIRECT_FUNC(flush_fn);
+  }
+  const uint32_t dev = ReadBE32(base, MeshEmitAddr::kDeviceHolder + 4u);
+  NativeD3DDevice::MeshStreamBind binds[16];
+  const uint32_t bind_count = DiffMeshStreams(base, dev, cmd, true, binds);
+  WriteBE32(base, MeshEmitAddr::kDirtyMask, 0u);
+  std::memset(base + MeshEmitAddr::kDirty128, 0, 128);
+  const uint32_t ib = ReadBE32(base, cmd + 16u);
+  bool update_ib = false;
+  if (ib && ReadBE32(base, MeshEmitAddr::kCachedIb) != ib) {
+    WriteBE32(base, MeshEmitAddr::kCachedIb, ib);
+    update_ib = true;
+  }
+  const bool can_draw = EvalMeshDrawPredicate(base, dev);
+  if (update_ib || can_draw || bind_count != 0u) {
+    const uint32_t index_count = ib ? ReadBE32(base, ib + 32u) : 0u;
+    const uint32_t vertex_count = ib ? 0u : ReadBE32(base, cmd + 4u);
+    NativeD3DDevice::Instance().SubmitMeshDrawFast(
+        dev, binds, bind_count, update_ib, ib, can_draw,
+        ReadBE32(base, MeshEmitAddr::kPrimType),
+        0u, index_count, vertex_count);
+  }
+}
+
+namespace crackdown2::renderer {
+namespace {
+
+
 uint32_t Hook_CDevice_EmitWindowScissor(uint32_t /*device_addr*/, uint32_t ring_ptr) {
   return ring_ptr ? ring_ptr : NativeD3DDevice::Instance().dummy_ring_addr();
 }
@@ -447,6 +957,7 @@ uint32_t Hook_D3DDevice_SetRingBufferParameters(uint32_t /*device_addr*/, uint32
 // ============================================================================
 // Crackdown 2 Xbox 360 D3D9x (d3d9ltcg.lib) REX_HOOK registrations
 // ============================================================================
+
 
 // Device lifecycle & Swap
 REX_HOOK(sub_82918AE8, crackdown2::renderer::Hook_Direct3D_CreateDevice)

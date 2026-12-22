@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -199,9 +200,19 @@ class NativeD3DDevice {
   uint32_t stat_pred_skipped_ = 0;
   void BeginTiling(uint32_t device_addr, uint32_t flags, uint32_t count, uint32_t tile_rects_addr,
                    uint32_t clear_color_addr, float clear_z, uint32_t clear_stencil);
+  struct MeshStreamBind {
+    uint32_t stream = 0;
+    uint32_t vb_addr = 0;
+    uint32_t stride = 0;
+  };
   void SetStreamSource(uint32_t device_addr, uint32_t stream, uint32_t vb_addr,
                        uint32_t offset_bytes, uint32_t stride);
   void SetIndices(uint32_t device_addr, uint32_t ib_addr);
+  // Batched fast path for decompiled guest mesh draw emitters (sub_8224F1D8 / sub_8266E3B8):
+  // flushes pending BeginVertices and locks mutex_ once for all stream, IB, and draw updates.
+  void SubmitMeshDrawFast(uint32_t device_addr, const MeshStreamBind* binds, uint32_t bind_count,
+                          bool update_ib, uint32_t ib_addr, bool do_draw, uint32_t prim_type,
+                          uint32_t start_index, uint32_t index_count, uint32_t vertex_count);
   void SetTexture(uint32_t device_addr, uint32_t sampler, uint32_t tex_addr);
   void SetVertexDeclaration(uint32_t device_addr, uint32_t decl_addr);
   void SetVertexShader(uint32_t device_addr, uint32_t shader_addr);
@@ -405,10 +416,16 @@ class NativeD3DDevice {
                                       const GuestVertexDecl* decl, uint32_t prim_type,
                                       const DXGI_FORMAT rt_formats[4], uint32_t num_rts,
                                       DXGI_FORMAT ds_format,
-                                      const GuestSurface* ds_surf = nullptr);
+                                      const GuestSurface* ds_surf = nullptr,
+                                      const uint8_t* dev_ptr = nullptr,
+                                      uint32_t* out_stencil_ref = nullptr);
   void EnsurePsoLibraryInitialized();
   void StartPsoPrewarmThread();
   void FlushPsoLibrary();
+  void DrawVerticesLocked(uint32_t device_addr, uint32_t prim_type, uint32_t start_vertex,
+                          uint32_t vertex_count);
+  void DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t prim_type, int32_t base_vertex,
+                                 uint32_t start_index, uint32_t index_count);
   void ClearLocked(uint32_t device_addr, uint32_t count, uint32_t rects_addr, uint32_t flags,
                    uint32_t color, float z, uint32_t stencil);
   void ClearFLocked(uint32_t device_addr, uint32_t flags, uint32_t rect_addr, uint32_t color_addr,
@@ -422,7 +439,7 @@ class NativeD3DDevice {
   void ApplyPendingResolutionChange();
   void SaveGraphicsSettings() const;
   void BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[4], GuestSurface* ds_surf,
-                                    bool viewport_disabled);
+                                    bool viewport_disabled, const uint8_t* dev_ptr = nullptr);
   bool AllocateStaticBuffer(ID3D12GraphicsCommandList* cmd, uint32_t alloc_bytes,
                             ID3D12Resource* src_upload_buf, uint64_t src_upload_off,
                             uint32_t copy_bytes, ComPtr<ID3D12Resource>& out_owned,
@@ -569,8 +586,63 @@ class NativeD3DDevice {
     size_t key_size = 0;
     ID3D12PipelineState* pso = nullptr;
   };
-  static constexpr size_t kHotPsoSlots = 256;
+  static constexpr size_t kHotPsoSlots = 1024;
   HotPsoEntry hot_pso_cache_[kHotPsoSlots]{};
+  struct LastPsoFast {
+    bool valid = false;
+    uint64_t vs_hash = 0;
+    uint64_t ps_hash = 0;
+    uint64_t decl_hash = 0;
+    uint32_t prim_type = 0;
+    uint32_t num_rts = 0;
+    DXGI_FORMAT rt_fmts[4]{};
+    DXGI_FORMAT ds_fmt = DXGI_FORMAT_UNKNOWN;
+    bool is_shadow_cast = false;
+    uint32_t raw_depth_ctrl = 0;
+    uint32_t raw_stencil_rm = 0;
+    uint32_t raw_color_mask = 0;
+    uint32_t raw_rb_blend[4]{};
+    uint32_t raw_sc_mode = 0;
+    uint32_t raw_scale = 0;
+    uint32_t raw_offset = 0;
+    uint32_t raw_clamp = 0;
+    uint32_t stencil_ref = 0;
+    ID3D12PipelineState* pso = nullptr;
+  };
+  LastPsoFast last_pso_fast_{};
+  struct HotTexSlot {
+    uint32_t addr = 0;
+    uint32_t raw_dw0 = 0;
+    uint32_t raw_dw1 = 0;
+    uint32_t raw_dw2 = 0;
+    uint32_t raw_dw5 = 0;
+    GuestTexture* ptr = nullptr;
+  };
+  static constexpr size_t kHotTexSlots = 512;
+  std::array<HotTexSlot, kHotTexSlots> hot_tex_cache_{};
+  static size_t HotTexIndex(uint32_t addr) {
+    return static_cast<size_t>((addr * 2654435761u) >> 23) & (kHotTexSlots - 1u);
+  }
+  void InvalidateHotTex(uint32_t addr) {
+    auto& slot = hot_tex_cache_[HotTexIndex(addr)];
+    if (slot.addr == addr) slot = {};
+  }
+  struct LastRtFast {
+    bool valid = false;
+    uint64_t frame = UINT64_MAX;
+    const GuestSurface* rt_ptrs[4]{};
+    const GuestSurface* ds_ptr = nullptr;
+    bool vp_disabled = false;
+    bool scissor_en = false;
+    uint32_t pred_mask = 0;
+    uint32_t tiling_count = 0;
+    LONG tile1_top = 0;
+    uint32_t bb_w = 0;
+    uint32_t bb_h = 0;
+    uint8_t vp_bytes[24]{};
+    uint8_t sc_bytes[16]{};
+  };
+  LastRtFast last_rt_fast_{};
 
   struct StaticBufferArena {
     ComPtr<ID3D12Resource> resource;
@@ -586,6 +658,104 @@ class NativeD3DDevice {
   };
   std::vector<PlacedTexHeap> tex_heaps_;
 
+  struct SliceMinMaxCache {
+    uint64_t last_key = UINT64_MAX;
+    uint64_t last_val = 0;
+    uint64_t inline_keys[8]{};
+    uint64_t inline_vals[8]{};
+    uint32_t inline_count = 0;
+    struct Slot {
+      uint64_t key = 0;  // empty iff (key & 0xFFFFFFFFull) == 0 (index_count > 0 for valid entries)
+      uint64_t val = 0;
+    };
+    std::vector<Slot> overflow;
+    uint32_t overflow_count = 0;
+    bool Find(uint64_t key, uint64_t& out_val) {
+      if (key == last_key) {
+        out_val = last_val;
+        return true;
+      }
+      for (uint32_t i = 0; i < inline_count; ++i) {
+        if (inline_keys[i] == key) {
+          last_key = key;
+          last_val = inline_vals[i];
+          out_val = last_val;
+          return true;
+        }
+      }
+      if (!overflow.empty()) {
+        const size_t mask = overflow.size() - 1u;
+        size_t idx = static_cast<size_t>((key * 11400714819323198485ull) >> 48) & mask;
+        for (;;) {
+          const auto& s = overflow[idx];
+          if ((s.key & 0xFFFFFFFFull) == 0ull) return false;
+          if (s.key == key) {
+            last_key = key;
+            last_val = s.val;
+            out_val = s.val;
+            return true;
+          }
+          idx = (idx + 1u) & mask;
+        }
+      }
+      return false;
+    }
+    void Insert(uint64_t key, uint64_t val) {
+      last_key = key;
+      last_val = val;
+      for (uint32_t i = 0; i < inline_count; ++i) {
+        if (inline_keys[i] == key) {
+          inline_vals[i] = val;
+          return;
+        }
+      }
+      if (inline_count < 8u) {
+        inline_keys[inline_count] = key;
+        inline_vals[inline_count] = val;
+        ++inline_count;
+        return;
+      }
+      if (overflow.empty()) {
+        overflow.resize(32u);
+      } else if ((overflow_count + 1u) * 10u >= overflow.size() * 6u) {
+        Rehash(overflow.size() * 2u);
+      }
+      const size_t mask = overflow.size() - 1u;
+      size_t idx = static_cast<size_t>((key * 11400714819323198485ull) >> 48) & mask;
+      for (;;) {
+        auto& s = overflow[idx];
+        if ((s.key & 0xFFFFFFFFull) == 0ull) {
+          s.key = key;
+          s.val = val;
+          ++overflow_count;
+          return;
+        }
+        if (s.key == key) {
+          s.val = val;
+          return;
+        }
+        idx = (idx + 1u) & mask;
+      }
+    }
+    void Clear() {
+      last_key = UINT64_MAX;
+      last_val = 0;
+      inline_count = 0;
+      overflow.clear();
+      overflow_count = 0;
+    }
+    void Rehash(size_t new_cap) {
+      std::vector<Slot> nt(new_cap);
+      const size_t mask = new_cap - 1u;
+      for (const auto& s : overflow) {
+        if ((s.key & 0xFFFFFFFFull) == 0ull) continue;
+        size_t idx = static_cast<size_t>((s.key * 11400714819323198485ull) >> 48) & mask;
+        while ((nt[idx].key & 0xFFFFFFFFull) != 0ull) idx = (idx + 1u) & mask;
+        nt[idx] = s;
+      }
+      overflow.swap(nt);
+    }
+  };
   struct CachedGpuBuffer {
     ComPtr<ID3D12Resource> resource;  // non-null only for oversized (>4 MB) dedicated buffers
     D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
@@ -598,28 +768,83 @@ class NativeD3DDevice {
     uint64_t last_changed_frame = UINT64_MAX;
     uint32_t unchanged_frames = 0;
     bool is_dynamic = false;
-    std::unordered_map<uint64_t, uint64_t> max_vtx_cache;
+    SliceMinMaxCache max_vtx_cache;
   };
-  std::unordered_map<uint64_t, CachedGpuBuffer> static_ib_cache_;
-  std::unordered_map<uint64_t, CachedGpuBuffer> static_vb_cache_;
+  struct FlatGpuBufMap {
+    struct Slot {
+      uint64_t key = 0;
+      uint32_t idx_plus_1 = 0;
+    };
+    std::deque<CachedGpuBuffer> pool;  // pointer-stable across growth/rehash
+    std::vector<Slot> table;
+    static size_t HashSlot(uint64_t key, size_t mask) {
+      return static_cast<size_t>((key * 11400714819323198485ull) >> 48) & mask;
+    }
+    CachedGpuBuffer* Find(uint64_t key) {
+      if (table.empty()) return nullptr;
+      const size_t mask = table.size() - 1u;
+      size_t idx = HashSlot(key, mask);
+      for (;;) {
+        const auto& s = table[idx];
+        if (s.idx_plus_1 == 0u) return nullptr;
+        if (s.key == key) return &pool[s.idx_plus_1 - 1u];
+        idx = (idx + 1u) & mask;
+      }
+    }
+    CachedGpuBuffer* GetOrCreate(uint64_t key) {
+      if (table.empty()) {
+        table.resize(256u);
+      } else if ((pool.size() + 1u) * 10u >= table.size() * 6u) {
+        Rehash(table.size() * 2u);
+      }
+      const size_t mask = table.size() - 1u;
+      size_t idx = HashSlot(key, mask);
+      for (;;) {
+        auto& s = table[idx];
+        if (s.idx_plus_1 == 0u) {
+          pool.emplace_back();
+          const uint32_t p = static_cast<uint32_t>(pool.size());
+          s.key = key;
+          s.idx_plus_1 = p;
+          return &pool[p - 1u];
+        }
+        if (s.key == key) return &pool[s.idx_plus_1 - 1u];
+        idx = (idx + 1u) & mask;
+      }
+    }
+    void Rehash(size_t new_cap) {
+      std::vector<Slot> nt(new_cap);
+      const size_t mask = new_cap - 1u;
+      for (const auto& s : table) {
+        if (s.idx_plus_1 == 0u) continue;
+        size_t idx = HashSlot(s.key, mask);
+        while (nt[idx].idx_plus_1 != 0u) idx = (idx + 1u) & mask;
+        nt[idx] = s;
+      }
+      table.swap(nt);
+    }
+  };
+  FlatGpuBufMap static_ib_cache_;
+  FlatGpuBufMap static_vb_cache_;
   struct HotBufSlot {
     uint64_t key = UINT64_MAX;
     CachedGpuBuffer* entry = nullptr;
   };
-  std::array<HotBufSlot, 256> hot_ib_cache_{};
-  std::array<HotBufSlot, 256> hot_vb_cache_{};
+  static constexpr size_t kHotBufSlots = 1024u;
+  std::array<HotBufSlot, kHotBufSlots> hot_ib_cache_{};
+  std::array<HotBufSlot, kHotBufSlots> hot_vb_cache_{};
   CachedGpuBuffer* LookupStaticIb(uint64_t key) {
-    auto& slot = hot_ib_cache_[(key ^ (key >> 8) ^ (key >> 16)) & 255u];
+    auto& slot = hot_ib_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 54)];
     if (slot.entry && slot.key == key) return slot.entry;
-    CachedGpuBuffer* ptr = &static_ib_cache_[key];
+    CachedGpuBuffer* ptr = static_ib_cache_.GetOrCreate(key);
     slot.key = key;
     slot.entry = ptr;
     return ptr;
   }
   CachedGpuBuffer* LookupStaticVb(uint64_t key) {
-    auto& slot = hot_vb_cache_[(key ^ (key >> 8) ^ (key >> 16)) & 255u];
+    auto& slot = hot_vb_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 54)];
     if (slot.entry && slot.key == key) return slot.entry;
-    CachedGpuBuffer* ptr = &static_vb_cache_[key];
+    CachedGpuBuffer* ptr = static_vb_cache_.GetOrCreate(key);
     slot.key = key;
     slot.entry = ptr;
     return ptr;
@@ -715,11 +940,15 @@ class NativeD3DDevice {
   float cur_frame_vp_[16]{};
   float prev_frame_vp_[16]{};
 
-  // Per-frame multi-slot constant-buffer deduplication ring caches
-  static constexpr uint32_t kVsCbRingSlots = 8u;
-  static constexpr uint32_t kPsCbRingSlots = 8u;
-  static constexpr uint32_t kShCbRingSlots = 16u;
-  static constexpr uint32_t kVfCbRingSlots = 16u;
+  // Per-frame hash-indexed multi-slot constant-buffer deduplication ring caches
+  static constexpr uint32_t kVsCbRingSlots = 64u;
+  static constexpr uint32_t kPsCbRingSlots = 64u;
+  static constexpr uint32_t kShCbRingSlots = 64u;
+  static constexpr uint32_t kVfCbRingSlots = 32u;
+  std::array<uint8_t, 256> vs_cb_ht_{};
+  std::array<uint8_t, 256> ps_cb_ht_{};
+  std::array<uint8_t, 256> sh_cb_ht_{};
+  std::array<uint8_t, 128> vf_cb_ht_{};
   struct VsCbSlot {
     uint64_t frame = UINT64_MAX;
     uint64_t hash = 0;
