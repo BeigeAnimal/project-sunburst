@@ -13,6 +13,24 @@
 
 namespace crackdown2::renderer {
 
+namespace {
+bool NoRenderThreadEnv() {
+#if defined(_WIN32)
+  char* val = nullptr;
+  size_t len = 0;
+  bool off = false;
+  if (_dupenv_s(&val, &len, "CD2_NO_RENDER_THREAD") == 0 && val) {
+    off = (val[0] == '1');
+    std::free(val);
+  }
+  return off;
+#else
+  const char* val = std::getenv("CD2_NO_RENDER_THREAD");
+  return val && val[0] == '1';
+#endif
+}
+}  // namespace
+
 D3D12Backend& D3D12Backend::Instance() {
   static D3D12Backend instance;
   return instance;
@@ -298,8 +316,28 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
 
   if (!CreateXenosRootSignature()) return false;
 
+  render_thread_enabled_ = !NoRenderThreadEnv();
+  if (render_thread_enabled_) {
+    if (cmd_ring_.Init()) {
+      sync_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (sync_event_) {
+        cmd_recorder_.Configure(&cmd_ring_, nullptr);
+        StartRenderThread();
+      } else {
+        cmd_ring_.Destroy();
+        render_thread_enabled_ = false;
+      }
+    } else {
+      render_thread_enabled_ = false;
+    }
+  }
+  if (!render_thread_enabled_) {
+    cmd_recorder_.Configure(nullptr, cmd_list_.Get());
+  }
+
   initialized_.store(true, std::memory_order_release);
-  REXLOG_INFO("D3D12Backend: initialized native D3D12 renderer ({}x{})", width_, height_);
+  REXLOG_INFO("D3D12Backend: initialized native D3D12 renderer ({}x{}, replay_thread={})",
+              width_, height_, render_thread_enabled_ ? "ON" : "OFF");
   return true;
 }
 
@@ -311,8 +349,21 @@ void D3D12Backend::Shutdown() {
     pre_cb = std::move(pre_shutdown_cb_);
   }
   if (pre_cb) pre_cb();
+  StopRenderThread();
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
+  cmd_recorder_.Configure(nullptr, nullptr);
+  pending_transient_resources_.clear();
+  pending_free_srvs_.clear();
+  {
+    std::lock_guard<std::mutex> cblock(cb_mutex_);
+    cb_queue_.clear();
+  }
+  if (sync_event_) {
+    CloseHandle(sync_event_);
+    sync_event_ = nullptr;
+  }
+  cmd_ring_.Destroy();
 
   if (queue_ && fence_ && fence_event_) {
     const uint64_t val = next_fence_value_++;
@@ -335,6 +386,7 @@ void D3D12Backend::Shutdown() {
     f.occ_readback.Reset();
     f.occ_query_heap.Reset();
     f.transient_resources.clear();
+    f.deferred_free_srvs.clear();
     f.upload_buffer.Reset();
     f.upload_allocator.Reset();
     f.allocator.Reset();
@@ -370,7 +422,9 @@ void D3D12Backend::Shutdown() {
   device_.Reset();
   factory_.Reset();
   frame_open_ = false;
+  worker_frame_open_ = false;
   bound_heaps_valid_ = false;
+  render_thread_enabled_ = false;
 }
 
 bool D3D12Backend::CreateSwapChainResources() {
@@ -888,7 +942,394 @@ void D3D12Backend::WaitForFrame(uint32_t frame_idx) {
   last_wait_us_.store(wait_us, std::memory_order_relaxed);
 }
 
+void D3D12Backend::StartRenderThread() {
+  if (worker_running_.load(std::memory_order_acquire)) return;
+  worker_stop_.store(false, std::memory_order_release);
+  worker_running_.store(true, std::memory_order_release);
+  worker_thread_ = std::thread([this]() { RenderThreadMain(); });
+}
+
+void D3D12Backend::StopRenderThread() {
+  if (!worker_running_.load(std::memory_order_acquire)) return;
+  DrainRenderThread();
+  worker_stop_.store(true, std::memory_order_release);
+  cmd_ring_.FlushProducer(true);
+  cmd_ring_.WakeConsumer();
+  if (worker_thread_.joinable()) {
+    worker_thread_.join();
+  }
+  worker_running_.store(false, std::memory_order_release);
+}
+
+void D3D12Backend::NotifySyncWaiter() {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (sync_waiting_.load(std::memory_order_relaxed) != 0u && sync_event_) {
+    SetEvent(sync_event_);
+  }
+}
+
+void D3D12Backend::WaitForWorkerFrameSeq(uint64_t needed_seq) {
+  if (needed_seq == 0 || !render_thread_enabled_ ||
+      !worker_running_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq) return;
+  cmd_ring_.FlushProducer(true);
+  for (int i = 0; i < 2048; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+    if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq) return;
+  }
+  for (;;) {
+    sync_waiting_.store(1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq) {
+      sync_waiting_.store(0u, std::memory_order_relaxed);
+      return;
+    }
+    if (sync_event_) {
+      WaitForSingleObject(sync_event_, 5);
+    }
+    sync_waiting_.store(0u, std::memory_order_relaxed);
+  }
+}
+
+void D3D12Backend::DrainRenderThread() {
+  if (!render_thread_enabled_ || !worker_running_.load(std::memory_order_acquire)) return;
+  const uint64_t id = ++guest_sync_seq_;
+  cmd_ring_.Push(CmdOp::kFenceSync, CmdFenceSync{id}, true);
+  if (worker_done_sync_seq_.load(std::memory_order_acquire) >= id) return;
+  for (int i = 0; i < 2048; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+    if (worker_done_sync_seq_.load(std::memory_order_acquire) >= id) return;
+  }
+  for (;;) {
+    sync_waiting_.store(1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (worker_done_sync_seq_.load(std::memory_order_acquire) >= id) {
+      sync_waiting_.store(0u, std::memory_order_relaxed);
+      return;
+    }
+    if (sync_event_) {
+      WaitForSingleObject(sync_event_, 5);
+    }
+    sync_waiting_.store(0u, std::memory_order_relaxed);
+  }
+}
+
+bool D3D12Backend::HasPendingDisplayOrResize() const {
+  return display_mode_request_gen_.load(std::memory_order_acquire) != applied_display_mode_gen_ ||
+         reenter_fullscreen_requested_.load(std::memory_order_acquire) ||
+         verify_fullscreen_state_.load(std::memory_order_acquire) ||
+         pending_width_.load(std::memory_order_acquire) != 0u ||
+         pending_height_.load(std::memory_order_acquire) != 0u;
+}
+
+void D3D12Backend::RenderThreadMain() {
+#if defined(_WIN32)
+  SetThreadDescription(GetCurrentThread(), L"CD2 D3D12 Replay");
+#endif
+  CmdPacketHeader hdr{};
+  const uint8_t* payload = nullptr;
+  while (cmd_ring_.PopPacket(hdr, payload, worker_stop_)) {
+    ExecutePacket(hdr, payload);
+    const bool flush = (hdr.op == CmdOp::kEndFrameAndPresent || hdr.op == CmdOp::kFenceSync);
+    cmd_ring_.AdvancePacket(hdr, flush);
+  }
+  cmd_ring_.FlushConsumer();
+}
+
+void D3D12Backend::ExecutePacket(const CmdPacketHeader& hdr, const uint8_t* payload) {
+  switch (hdr.op) {
+    case CmdOp::kBeginFrame: {
+      CmdBeginFrame p{};
+      std::memcpy(&p, payload, sizeof(p));
+      WorkerBeginFrame(p.slot);
+      return;
+    }
+    case CmdOp::kEndFrameAndPresent: {
+      CmdEndFrameAndPresent p{};
+      std::memcpy(&p, payload, sizeof(p));
+      WorkerEndFrameAndPresent(p.slot, p.guest_seq, p.fence_val, p.vsync != 0u);
+      return;
+    }
+    case CmdOp::kBindBackbufferTarget: {
+      struct CmdBindBackbufferTarget p{};
+      std::memcpy(&p, payload, sizeof(p));
+      if (worker_frame_open_) WorkerBindBackbufferTarget(p.width, p.height);
+      return;
+    }
+    case CmdOp::kOMSetBackbufferTarget: {
+      if (worker_frame_open_) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_cpu_start_;
+        rtv.ptr += static_cast<SIZE_T>(worker_backbuffer_index_) * rtv_stride_;
+        cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      }
+      return;
+    }
+    case CmdOp::kSetDescriptorHeapsIfChanged:
+      if (worker_frame_open_) WorkerSetDescriptorHeapsIfChanged();
+      return;
+    case CmdOp::kInvalidateDescriptorHeaps:
+      bound_heaps_valid_ = false;
+      return;
+    case CmdOp::kSetGraphicsRootSignature: {
+      if (!worker_frame_open_) return;
+      CmdPtr p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->SetGraphicsRootSignature(static_cast<ID3D12RootSignature*>(p.ptr));
+      return;
+    }
+    case CmdOp::kSetPipelineState: {
+      if (!worker_frame_open_) return;
+      CmdPtr p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->SetPipelineState(static_cast<ID3D12PipelineState*>(p.ptr));
+      return;
+    }
+    case CmdOp::kIASetPrimitiveTopology: {
+      if (!worker_frame_open_) return;
+      CmdUint p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->IASetPrimitiveTopology(static_cast<D3D12_PRIMITIVE_TOPOLOGY>(p.value));
+      return;
+    }
+    case CmdOp::kOMSetStencilRef: {
+      if (!worker_frame_open_) return;
+      CmdUint p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->OMSetStencilRef(p.value);
+      return;
+    }
+    case CmdOp::kOMSetBlendFactor: {
+      if (!worker_frame_open_) return;
+      CmdBlendFactor p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->OMSetBlendFactor(p.rgba);
+      return;
+    }
+    case CmdOp::kOMSetRenderTargets: {
+      if (!worker_frame_open_) return;
+      CmdOMSetRenderTargets p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->OMSetRenderTargets(p.num_rtvs, p.num_rtvs ? p.rtvs : nullptr, FALSE,
+                                    p.has_dsv ? &p.dsv : nullptr);
+      return;
+    }
+    case CmdOp::kRSSetViewports: {
+      if (!worker_frame_open_) return;
+      uint32_t count = 0;
+      std::memcpy(&count, payload, sizeof(count));
+      D3D12_VIEWPORT vps[8]{};
+      std::memcpy(vps, payload + sizeof(count),
+                  static_cast<size_t>(count) * sizeof(D3D12_VIEWPORT));
+      cmd_list_->RSSetViewports(count, vps);
+      return;
+    }
+    case CmdOp::kRSSetScissorRects: {
+      if (!worker_frame_open_) return;
+      uint32_t count = 0;
+      std::memcpy(&count, payload, sizeof(count));
+      D3D12_RECT rects[8]{};
+      std::memcpy(rects, payload + sizeof(count), static_cast<size_t>(count) * sizeof(D3D12_RECT));
+      cmd_list_->RSSetScissorRects(count, rects);
+      return;
+    }
+    case CmdOp::kSetGraphicsRootConstantBufferView: {
+      if (!worker_frame_open_) return;
+      CmdRootGpuAddr p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->SetGraphicsRootConstantBufferView(p.slot, p.addr);
+      return;
+    }
+    case CmdOp::kSetGraphicsRootShaderResourceView: {
+      if (!worker_frame_open_) return;
+      CmdRootGpuAddr p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->SetGraphicsRootShaderResourceView(p.slot, p.addr);
+      return;
+    }
+    case CmdOp::kSetGraphicsRootDescriptorTable: {
+      if (!worker_frame_open_) return;
+      CmdRootTable p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->SetGraphicsRootDescriptorTable(p.slot, p.handle);
+      return;
+    }
+    case CmdOp::kSetGraphicsRoot32BitConstants: {
+      if (!worker_frame_open_) return;
+      CmdRoot32BitConstantsHdr h{};
+      std::memcpy(&h, payload, sizeof(h));
+      uint32_t vals[32]{};
+      std::memcpy(vals, payload + sizeof(h), static_cast<size_t>(h.num_vals) * sizeof(uint32_t));
+      cmd_list_->SetGraphicsRoot32BitConstants(h.slot, h.num_vals, vals, h.dest_offset);
+      return;
+    }
+    case CmdOp::kIASetVertexBuffers: {
+      if (!worker_frame_open_) return;
+      CmdIASetVertexBuffersHdr h{};
+      std::memcpy(&h, payload, sizeof(h));
+      D3D12_VERTEX_BUFFER_VIEW views[8]{};
+      std::memcpy(views, payload + sizeof(h),
+                  static_cast<size_t>(h.num_views) * sizeof(D3D12_VERTEX_BUFFER_VIEW));
+      cmd_list_->IASetVertexBuffers(h.start_slot, h.num_views, views);
+      return;
+    }
+    case CmdOp::kIASetIndexBuffer: {
+      if (!worker_frame_open_) return;
+      CmdIASetIndexBuffer p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->IASetIndexBuffer(&p.view);
+      return;
+    }
+    case CmdOp::kDrawInstanced: {
+      if (!worker_frame_open_) return;
+      CmdDrawInstanced p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->DrawInstanced(p.vertex_count, p.instance_count, p.start_vertex, p.start_instance);
+      return;
+    }
+    case CmdOp::kDrawIndexedInstanced: {
+      if (!worker_frame_open_) return;
+      CmdDrawIndexedInstanced p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->DrawIndexedInstanced(p.index_count, p.instance_count, p.start_index, p.base_vertex,
+                                      p.start_instance);
+      return;
+    }
+    case CmdOp::kClearRenderTargetView: {
+      if (!worker_frame_open_) return;
+      CmdClearRtv p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->ClearRenderTargetView(p.rtv, p.rgba, 0, nullptr);
+      return;
+    }
+    case CmdOp::kClearBackbufferRtv: {
+      if (!worker_frame_open_) return;
+      struct CmdClearBackbufferRtv p{};
+      std::memcpy(&p, payload, sizeof(p));
+      D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_cpu_start_;
+      rtv.ptr += static_cast<SIZE_T>(worker_backbuffer_index_) * rtv_stride_;
+      cmd_list_->ClearRenderTargetView(rtv, p.rgba, 0, nullptr);
+      return;
+    }
+    case CmdOp::kClearDepthStencilView: {
+      if (!worker_frame_open_) return;
+      CmdClearDsv p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->ClearDepthStencilView(p.dsv, p.flags, p.depth, p.stencil, 0, nullptr);
+      return;
+    }
+    case CmdOp::kResourceBarrier: {
+      if (!worker_frame_open_) return;
+      uint32_t count = 0;
+      std::memcpy(&count, payload, sizeof(count));
+      D3D12_RESOURCE_BARRIER barriers[8]{};
+      std::memcpy(barriers, payload + sizeof(count),
+                  static_cast<size_t>(count) * sizeof(D3D12_RESOURCE_BARRIER));
+      cmd_list_->ResourceBarrier(count, barriers);
+      return;
+    }
+    case CmdOp::kCopyTextureRegion: {
+      if (!worker_frame_open_) return;
+      CmdCopyTextureRegion p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->CopyTextureRegion(&p.dst, p.dst_x, p.dst_y, p.dst_z, &p.src,
+                                   p.has_box ? &p.box : nullptr);
+      return;
+    }
+    case CmdOp::kCopyResource: {
+      if (!worker_frame_open_) return;
+      CmdCopyResource p{};
+      std::memcpy(&p, payload, sizeof(p));
+      cmd_list_->CopyResource(p.dst, p.src);
+      return;
+    }
+    case CmdOp::kBeginQuery: {
+      if (!worker_frame_open_) return;
+      CmdQuery p{};
+      std::memcpy(&p, payload, sizeof(p));
+      if (p.frame_slot < kFrameCount && frames_[p.frame_slot].occ_query_heap) {
+        cmd_list_->BeginQuery(frames_[p.frame_slot].occ_query_heap.Get(),
+                              D3D12_QUERY_TYPE_OCCLUSION, p.query_idx);
+      }
+      return;
+    }
+    case CmdOp::kEndQuery: {
+      if (!worker_frame_open_) return;
+      CmdQuery p{};
+      std::memcpy(&p, payload, sizeof(p));
+      if (p.frame_slot < kFrameCount && frames_[p.frame_slot].occ_query_heap) {
+        cmd_list_->EndQuery(frames_[p.frame_slot].occ_query_heap.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                            p.query_idx);
+      }
+      return;
+    }
+    case CmdOp::kResolveQueryData: {
+      if (!worker_frame_open_) return;
+      CmdQuery p{};
+      std::memcpy(&p, payload, sizeof(p));
+      if (p.frame_slot < kFrameCount && frames_[p.frame_slot].occ_query_heap &&
+          frames_[p.frame_slot].occ_readback) {
+        cmd_list_->ResolveQueryData(
+            frames_[p.frame_slot].occ_query_heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, p.query_idx, 1,
+            frames_[p.frame_slot].occ_readback.Get(),
+            static_cast<UINT64>(p.query_idx) * sizeof(uint64_t));
+      }
+      return;
+    }
+    case CmdOp::kRecordArenaUpload: {
+      if (!worker_frame_open_) return;
+      CmdRecordArenaUpload p{};
+      std::memcpy(&p, payload, sizeof(p));
+      WorkerRecordArenaUpload(p.frame_slot, p.dst, p.dst_off, p.src, p.src_off, p.bytes,
+                              p.is_new != 0u);
+      return;
+    }
+    case CmdOp::kRecordTextureUpload: {
+      if (!worker_frame_open_) return;
+      CmdRecordTextureUpload p{};
+      std::memcpy(&p, payload, sizeof(p));
+      WorkerRecordTextureUpload(p.frame_slot, p.dst, p.subresource, p.src, p.src_off, p.format,
+                                p.width, p.height, p.row_pitch);
+      return;
+    }
+    case CmdOp::kFinalizeNewTextureUpload: {
+      if (!worker_frame_open_) return;
+      CmdPtr p{};
+      std::memcpy(&p, payload, sizeof(p));
+      WorkerFinalizeNewTextureUpload(static_cast<ID3D12Resource*>(p.ptr));
+      return;
+    }
+    case CmdOp::kRunCallback: {
+      std::function<void(ID3D12GraphicsCommandList*)> fn;
+      {
+        std::lock_guard<std::mutex> cblock(cb_mutex_);
+        if (!cb_queue_.empty()) {
+          fn = std::move(cb_queue_.front());
+          cb_queue_.pop_front();
+        }
+      }
+      if (fn && worker_frame_open_) fn(cmd_list_.Get());
+      return;
+    }
+    case CmdOp::kFenceSync: {
+      CmdFenceSync p{};
+      std::memcpy(&p, payload, sizeof(p));
+      worker_done_sync_seq_.store(p.sync_id, std::memory_order_release);
+      NotifySyncWaiter();
+      return;
+    }
+    default:
+      return;
+  }
+}
+
 void D3D12Backend::WaitForGpuIdle() {
+  DrainRenderThread();
   if (!queue_ || !fence_ || !fence_event_) return;
   const uint64_t val = next_fence_value_++;
   queue_->Signal(fence_.Get(), val);
@@ -899,16 +1340,73 @@ void D3D12Backend::WaitForGpuIdle() {
   }
 }
 
+void D3D12Backend::WorkerBeginFrame(uint32_t slot) {
+  auto& f = frames_[slot];
+  upload_cmd_open_ = false;
+  upload_dirty_arenas_.clear();
+  upload_dirty_textures_.clear();
+  f.allocator->Reset();
+  cmd_list_->Reset(f.allocator.Get(), nullptr);
+
+  bound_heaps_valid_ = false;
+  WorkerSetDescriptorHeapsIfChanged();
+
+  worker_frame_slot_ = slot;
+  worker_backbuffer_index_ = swapchain_->GetCurrentBackBufferIndex();
+  if (!render_thread_enabled_) backbuffer_index_ = worker_backbuffer_index_;
+  if (!backbuffers_[worker_backbuffer_index_]) {
+    cmd_list_->Close();
+    worker_frame_open_ = false;
+    return;
+  }
+  TransitionResource(backbuffers_[worker_backbuffer_index_].Get(), D3D12_RESOURCE_STATE_PRESENT,
+                     D3D12_RESOURCE_STATE_RENDER_TARGET);
+  worker_frame_open_ = true;
+}
+
+void D3D12Backend::WorkerBindBackbufferTarget(uint32_t width, uint32_t height) {
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_cpu_start_;
+  rtv.ptr += static_cast<SIZE_T>(worker_backbuffer_index_) * rtv_stride_;
+  cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+  D3D12_RECT sc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+  cmd_list_->RSSetViewports(1, &vp);
+  cmd_list_->RSSetScissorRects(1, &sc);
+}
+
 bool D3D12Backend::BeginFrame() {
   if (!EnsureInitialized()) return false;
   if (frame_open_) return true;
 
-  ApplyPendingDisplayMode();
-  ApplyPendingResize();
-  WaitForFrame(frame_index_);
+  if (render_thread_enabled_) {
+    if (HasPendingDisplayOrResize()) {
+      DrainRenderThread();
+      ApplyPendingDisplayMode();
+      ApplyPendingResize();
+    }
+    WaitForWorkerFrameSeq(slot_last_guest_seq_[frame_index_]);
+    WaitForFrame(frame_index_);
+  } else {
+    ApplyPendingDisplayMode();
+    ApplyPendingResize();
+    WaitForFrame(frame_index_);
+  }
 
   auto& f = frames_[frame_index_];
   f.transient_resources.clear();
+  if (!pending_transient_resources_.empty()) {
+    f.transient_resources.swap(pending_transient_resources_);
+  }
+  if (!f.deferred_free_srvs.empty()) {
+    free_srv_indices_.insert(free_srv_indices_.end(), f.deferred_free_srvs.begin(),
+                             f.deferred_free_srvs.end());
+    f.deferred_free_srvs.clear();
+  }
+  if (!pending_free_srvs_.empty()) {
+    free_srv_indices_.insert(free_srv_indices_.end(), pending_free_srvs_.begin(),
+                             pending_free_srvs_.end());
+    pending_free_srvs_.clear();
+  }
   f.upload_offset = 0;
   f.overflow_buffer = nullptr;
   f.overflow_cpu_ptr = nullptr;
@@ -918,43 +1416,131 @@ bool D3D12Backend::BeginFrame() {
   f.occ_cursor = 0;
   f.upload_bytes.fill(0);
   f.upload_calls.fill(0);
-  upload_cmd_open_ = false;
-  upload_dirty_arenas_.clear();
-  upload_dirty_textures_.clear();
-  f.allocator->Reset();
-  cmd_list_->Reset(f.allocator.Get(), nullptr);
 
-  bound_heaps_valid_ = false;
-  SetDescriptorHeapsIfChanged();
-
-  backbuffer_index_ = swapchain_->GetCurrentBackBufferIndex();
-  if (!backbuffers_[backbuffer_index_]) {
-    cmd_list_->Close();
-    return false;
+  if (render_thread_enabled_) {
+    const uint64_t seq = ++guest_frame_seq_;
+    slot_last_guest_seq_[frame_index_] = seq;
+    cmd_ring_.Push(CmdOp::kBeginFrame, CmdBeginFrame{frame_index_, seq}, true);
+    frame_open_ = true;
+    return true;
   }
-  TransitionResource(backbuffers_[backbuffer_index_].Get(), D3D12_RESOURCE_STATE_PRESENT,
-                     D3D12_RESOURCE_STATE_RENDER_TARGET);
 
+  WorkerBeginFrame(frame_index_);
+  if (!worker_frame_open_) return false;
   frame_open_ = true;
   return true;
 }
 
-void D3D12Backend::SetDescriptorHeapsIfChanged() {
+void D3D12Backend::WorkerSetDescriptorHeapsIfChanged() {
   if (bound_heaps_valid_ || !cmd_list_ || !srv_heap_ || !sampler_heap_) return;
   ID3D12DescriptorHeap* heaps[2] = {srv_heap_.Get(), sampler_heap_.Get()};
   cmd_list_->SetDescriptorHeaps(2, heaps);
   bound_heaps_valid_ = true;
 }
 
-void D3D12Backend::RecordArenaUpload(ID3D12Resource* dst_arena, uint64_t dst_off,
-                                     ID3D12Resource* src_upload, uint64_t src_off, uint64_t bytes,
-                                     bool is_new_copy_dest) {
-  if (!initialized_.load(std::memory_order_acquire) || !frame_open_ || !dst_arena || !src_upload ||
-      bytes == 0 || !upload_cmd_list_) {
+void D3D12Backend::SetDescriptorHeapsIfChanged() {
+  if (render_thread_enabled_) {
+    cmd_ring_.PushEmpty(CmdOp::kSetDescriptorHeapsIfChanged);
     return;
   }
+  WorkerSetDescriptorHeapsIfChanged();
+}
+
+void D3D12Backend::InvalidateDescriptorHeaps() {
+  if (render_thread_enabled_) {
+    if (std::this_thread::get_id() == worker_thread_.get_id()) {
+      bound_heaps_valid_ = false;
+    } else {
+      cmd_ring_.PushEmpty(CmdOp::kInvalidateDescriptorHeaps);
+    }
+    return;
+  }
+  bound_heaps_valid_ = false;
+}
+
+void D3D12Backend::CmdBindBackbufferTarget(uint32_t width, uint32_t height) {
+  if (render_thread_enabled_) {
+    struct CmdBindBackbufferTarget p{width, height};
+    cmd_ring_.Push(CmdOp::kBindBackbufferTarget, p);
+    return;
+  }
+  WorkerBindBackbufferTarget(width, height);
+}
+
+void D3D12Backend::CmdOMSetBackbufferTarget() {
+  if (render_thread_enabled_) {
+    cmd_ring_.PushEmpty(CmdOp::kOMSetBackbufferTarget);
+    return;
+  }
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = current_backbuffer_rtv();
+  cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+}
+
+void D3D12Backend::CmdClearBackbufferRtv(const float rgba[4]) {
+  if (render_thread_enabled_) {
+    struct CmdClearBackbufferRtv p{};
+    std::memcpy(p.rgba, rgba, sizeof(p.rgba));
+    cmd_ring_.Push(CmdOp::kClearBackbufferRtv, p);
+    return;
+  }
+  cmd_list_->ClearRenderTargetView(current_backbuffer_rtv(), rgba, 0, nullptr);
+}
+
+void D3D12Backend::CmdBeginOcclusionQuery(uint32_t frame_slot, uint32_t query_idx) {
+  if (render_thread_enabled_) {
+    cmd_ring_.Push(CmdOp::kBeginQuery, CmdQuery{frame_slot, query_idx});
+    return;
+  }
+  if (frame_slot < kFrameCount && frames_[frame_slot].occ_query_heap) {
+    cmd_list_->BeginQuery(frames_[frame_slot].occ_query_heap.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                          query_idx);
+  }
+}
+
+void D3D12Backend::CmdEndOcclusionQuery(uint32_t frame_slot, uint32_t query_idx) {
+  if (render_thread_enabled_) {
+    cmd_ring_.Push(CmdOp::kEndQuery, CmdQuery{frame_slot, query_idx});
+    return;
+  }
+  if (frame_slot < kFrameCount && frames_[frame_slot].occ_query_heap) {
+    cmd_list_->EndQuery(frames_[frame_slot].occ_query_heap.Get(), D3D12_QUERY_TYPE_OCCLUSION,
+                        query_idx);
+  }
+}
+
+void D3D12Backend::CmdResolveOcclusionQuery(uint32_t frame_slot, uint32_t query_idx) {
+  if (render_thread_enabled_) {
+    cmd_ring_.Push(CmdOp::kResolveQueryData, CmdQuery{frame_slot, query_idx});
+    return;
+  }
+  if (frame_slot < kFrameCount && frames_[frame_slot].occ_query_heap &&
+      frames_[frame_slot].occ_readback) {
+    cmd_list_->ResolveQueryData(
+        frames_[frame_slot].occ_query_heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, query_idx, 1,
+        frames_[frame_slot].occ_readback.Get(), static_cast<UINT64>(query_idx) * sizeof(uint64_t));
+  }
+}
+
+void D3D12Backend::SubmitCallback(std::function<void(ID3D12GraphicsCommandList*)> fn) {
+  if (!fn) return;
+  if (render_thread_enabled_) {
+    {
+      std::lock_guard<std::mutex> cblock(cb_mutex_);
+      cb_queue_.push_back(std::move(fn));
+    }
+    cmd_ring_.PushEmpty(CmdOp::kRunCallback);
+    return;
+  }
+  fn(cmd_list_.Get());
+}
+
+void D3D12Backend::WorkerRecordArenaUpload(uint32_t slot, ID3D12Resource* dst_arena,
+                                           uint64_t dst_off, ID3D12Resource* src_upload,
+                                           uint64_t src_off, uint64_t bytes,
+                                           bool is_new_copy_dest) {
+  if (!dst_arena || !src_upload || bytes == 0 || !upload_cmd_list_) return;
   if (!upload_cmd_open_) {
-    auto& f = frames_[frame_index_];
+    auto& f = frames_[slot];
     if (FAILED(f.upload_allocator->Reset())) return;
     if (FAILED(upload_cmd_list_->Reset(f.upload_allocator.Get(), nullptr))) return;
     upload_cmd_open_ = true;
@@ -981,18 +1567,32 @@ void D3D12Backend::RecordArenaUpload(ID3D12Resource* dst_arena, uint64_t dst_off
   upload_cmd_list_->CopyBufferRegion(dst_arena, dst_off, src_upload, src_off, bytes);
 }
 
-bool D3D12Backend::RecordTextureUpload(ID3D12Resource* dst_tex, uint32_t subresource,
-                                       ID3D12Resource* src_upload, uint64_t src_off,
-                                       DXGI_FORMAT format, uint32_t width, uint32_t height,
-                                       uint32_t row_pitch) {
-  if (!initialized_.load(std::memory_order_acquire) || !frame_open_ || !dst_tex || !src_upload ||
-      !upload_cmd_list_) {
-    return false;
+void D3D12Backend::RecordArenaUpload(ID3D12Resource* dst_arena, uint64_t dst_off,
+                                     ID3D12Resource* src_upload, uint64_t src_off, uint64_t bytes,
+                                     bool is_new_copy_dest) {
+  if (!initialized_.load(std::memory_order_acquire) || !frame_open_ || !dst_arena || !src_upload ||
+      bytes == 0 || !upload_cmd_list_) {
+    return;
   }
+  if (render_thread_enabled_) {
+    cmd_ring_.Push(CmdOp::kRecordArenaUpload,
+                   CmdRecordArenaUpload{frame_index_, dst_arena, dst_off, src_upload, src_off,
+                                        bytes, static_cast<uint8_t>(is_new_copy_dest ? 1 : 0)});
+    return;
+  }
+  WorkerRecordArenaUpload(frame_index_, dst_arena, dst_off, src_upload, src_off, bytes,
+                          is_new_copy_dest);
+}
+
+void D3D12Backend::WorkerRecordTextureUpload(uint32_t slot, ID3D12Resource* dst_tex,
+                                             uint32_t subresource, ID3D12Resource* src_upload,
+                                             uint64_t src_off, DXGI_FORMAT format, uint32_t width,
+                                             uint32_t height, uint32_t row_pitch) {
+  if (!dst_tex || !src_upload || !upload_cmd_list_) return;
   if (!upload_cmd_open_) {
-    auto& f = frames_[frame_index_];
-    if (FAILED(f.upload_allocator->Reset())) return false;
-    if (FAILED(upload_cmd_list_->Reset(f.upload_allocator.Get(), nullptr))) return false;
+    auto& f = frames_[slot];
+    if (FAILED(f.upload_allocator->Reset())) return;
+    if (FAILED(upload_cmd_list_->Reset(f.upload_allocator.Get(), nullptr))) return;
     upload_cmd_open_ = true;
   }
   D3D12_TEXTURE_COPY_LOCATION dloc{}, sloc{};
@@ -1008,46 +1608,55 @@ bool D3D12Backend::RecordTextureUpload(ID3D12Resource* dst_tex, uint32_t subreso
   sloc.PlacedFootprint.Footprint.Depth = 1;
   sloc.PlacedFootprint.Footprint.RowPitch = row_pitch;
   upload_cmd_list_->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
-  return true;
 }
 
-void D3D12Backend::FinalizeNewTextureUpload(ID3D12Resource* dst_tex) {
+bool D3D12Backend::RecordTextureUpload(ID3D12Resource* dst_tex, uint32_t subresource,
+                                       ID3D12Resource* src_upload, uint64_t src_off,
+                                       DXGI_FORMAT format, uint32_t width, uint32_t height,
+                                       uint32_t row_pitch) {
+  if (!initialized_.load(std::memory_order_acquire) || !frame_open_ || !dst_tex || !src_upload ||
+      !upload_cmd_list_) {
+    return false;
+  }
+  if (render_thread_enabled_) {
+    cmd_ring_.Push(CmdOp::kRecordTextureUpload,
+                   CmdRecordTextureUpload{frame_index_, dst_tex, subresource, src_upload, src_off,
+                                          format, width, height, row_pitch});
+    return true;
+  }
+  WorkerRecordTextureUpload(frame_index_, dst_tex, subresource, src_upload, src_off, format, width,
+                            height, row_pitch);
+  return upload_cmd_open_;
+}
+
+void D3D12Backend::WorkerFinalizeNewTextureUpload(ID3D12Resource* dst_tex) {
   if (!dst_tex || !upload_cmd_open_) return;
   upload_dirty_textures_.push_back(dst_tex);
 }
 
-void D3D12Backend::EndFrameAndPresent(bool vsync) {
-  if (!initialized_.load(std::memory_order_acquire)) return;
-  if (!frame_open_) {
-    if (!BeginFrame()) return;
+void D3D12Backend::FinalizeNewTextureUpload(ID3D12Resource* dst_tex) {
+  if (!dst_tex) return;
+  if (render_thread_enabled_) {
+    if (!frame_open_) return;
+    cmd_ring_.Push(CmdOp::kFinalizeNewTextureUpload, CmdPtr{dst_tex});
+    return;
+  }
+  WorkerFinalizeNewTextureUpload(dst_tex);
+}
+
+void D3D12Backend::WorkerEndFrameAndPresent(uint32_t /*slot*/, uint64_t guest_seq,
+                                            uint64_t fence_val, bool vsync) {
+  if (!worker_frame_open_) {
+    queue_->Signal(fence_.Get(), fence_val);
+    if (guest_seq != 0) {
+      worker_done_frame_seq_.store(guest_seq, std::memory_order_release);
+      NotifySyncWaiter();
+    }
+    return;
   }
 
-  // Render ImGui overlays and custom Crackdown 2 menu cursor on top of the backbuffer.
-  if (!window_closing_.load(std::memory_order_acquire) &&
-      ((ui_system_ && overlay_renderer_) || cursor_drawer_)) {
-    auto rtv = current_backbuffer_rtv();
-    cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
-    D3D12_RECT sc{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
-    cmd_list_->RSSetViewports(1, &vp);
-    cmd_list_->RSSetScissorRects(1, &sc);
-    if (ui_system_ && overlay_renderer_) {
-      ui_system_->DrawOverlays(*overlay_renderer_);
-    }
-    if (cursor_drawer_) {
-      cmd_list_->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-      cmd_list_->RSSetViewports(1, &vp);
-      cmd_list_->RSSetScissorRects(1, &sc);
-      const bool ui_bound = cursor_drawer_->RenderPromptGlyphs();
-      cursor_drawer_->RenderCustomCursor(ui_bound);
-    }
-  }
-  if (graphics_system_) {
-    graphics_system_->ReportFrame();
-  }
-
-  TransitionResource(backbuffers_[backbuffer_index_].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-                     D3D12_RESOURCE_STATE_PRESENT);
+  TransitionResource(backbuffers_[worker_backbuffer_index_].Get(),
+                     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 
   HRESULT close_hr = cmd_list_->Close();
   if (FAILED(close_hr)) {
@@ -1181,9 +1790,48 @@ void D3D12Backend::EndFrameAndPresent(bool vsync) {
     }
   }
 
-  const uint64_t val = next_fence_value_++;
-  queue_->Signal(fence_.Get(), val);
-  frames_[frame_index_].fence_value = val;
+  queue_->Signal(fence_.Get(), fence_val);
+  worker_frame_open_ = false;
+  if (guest_seq != 0) {
+    worker_done_frame_seq_.store(guest_seq, std::memory_order_release);
+    NotifySyncWaiter();
+  }
+}
+
+void D3D12Backend::EndFrameAndPresent(bool vsync) {
+  if (!initialized_.load(std::memory_order_acquire)) return;
+  if (!frame_open_) {
+    if (!BeginFrame()) return;
+  }
+
+  // Render ImGui overlays and custom Crackdown 2 menu cursor on top of the backbuffer.
+  // Draw calls go through cmd() so they serialize cleanly ahead of Present on the replay worker.
+  if (!window_closing_.load(std::memory_order_acquire) &&
+      ((ui_system_ && overlay_renderer_) || cursor_drawer_)) {
+    CmdBindBackbufferTarget(width_, height_);
+    if (ui_system_ && overlay_renderer_) {
+      ui_system_->DrawOverlays(*overlay_renderer_);
+    }
+    if (cursor_drawer_) {
+      CmdBindBackbufferTarget(width_, height_);
+      const bool ui_bound = cursor_drawer_->RenderPromptGlyphs();
+      cursor_drawer_->RenderCustomCursor(ui_bound);
+    }
+  }
+  if (graphics_system_) {
+    graphics_system_->ReportFrame();
+  }
+
+  const uint64_t fval = next_fence_value_++;
+  frames_[frame_index_].fence_value = fval;
+  if (render_thread_enabled_) {
+    cmd_ring_.Push(CmdOp::kEndFrameAndPresent,
+                   CmdEndFrameAndPresent{frame_index_, guest_frame_seq_, fval,
+                                         static_cast<uint8_t>(vsync ? 1 : 0)},
+                   true);
+  } else {
+    WorkerEndFrameAndPresent(frame_index_, 0u, fval, vsync);
+  }
   frame_index_ = (frame_index_ + 1) % kFrameCount;
   frame_open_ = false;
 }
@@ -1308,7 +1956,16 @@ DescriptorHandle D3D12Backend::AllocateSrv() {
 }
 
 void D3D12Backend::FreeSrv(uint32_t index) {
-  if (index < kSrvHeapCapacity) free_srv_indices_.push_back(index);
+  if (index >= kSrvHeapCapacity) return;
+  if (render_thread_enabled_ && initialized_.load(std::memory_order_acquire)) {
+    if (frame_open_) {
+      frames_[frame_index_].deferred_free_srvs.push_back(index);
+    } else {
+      pending_free_srvs_.push_back(index);
+    }
+    return;
+  }
+  free_srv_indices_.push_back(index);
 }
 
 DescriptorHandle D3D12Backend::AllocateSampler() {
@@ -1358,13 +2015,23 @@ void D3D12Backend::TransitionResource(ID3D12Resource* res, D3D12_RESOURCE_STATES
   b.Transition.StateBefore = before;
   b.Transition.StateAfter = after;
   b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  if (render_thread_enabled_ && std::this_thread::get_id() != worker_thread_.get_id()) {
+    cmd_recorder_.ResourceBarrier(1, &b);
+    return;
+  }
   cmd_list_->ResourceBarrier(1, &b);
 }
 
 void D3D12Backend::TrackFrameResource(ComPtr<ID3D12Resource> res) {
   if (!res) return;
-  const uint32_t slot = frame_open_ ? frame_index_ : ((frame_index_ + kFrameCount - 1u) % kFrameCount);
-  frames_[slot].transient_resources.push_back(std::move(res));
+  if (frame_open_) {
+    frames_[frame_index_].transient_resources.push_back(std::move(res));
+  } else if (render_thread_enabled_) {
+    pending_transient_resources_.push_back(std::move(res));
+  } else {
+    const uint32_t slot = (frame_index_ + kFrameCount - 1u) % kFrameCount;
+    frames_[slot].transient_resources.push_back(std::move(res));
+  }
 }
 
 }  // namespace crackdown2::renderer

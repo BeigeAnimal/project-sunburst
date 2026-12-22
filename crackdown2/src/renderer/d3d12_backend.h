@@ -3,8 +3,10 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +19,8 @@
 #include <dxgi1_4.h>
 #include <windows.h>
 #include <wrl/client.h>
+
+#include "renderer/d3d12_cmd_ring.h"
 
 namespace rex {
 class IOverlayRenderer;
@@ -127,6 +131,8 @@ class D3D12Backend {
   bool BeginFrame();
   void EndFrameAndPresent(bool vsync);
   void WaitForGpuIdle();
+  void DrainRenderThread();
+  bool render_thread_enabled() const { return render_thread_enabled_; }
 
   // Upload ring allocation (256-byte aligned by default)
   UploadAllocation AllocateUpload(uint32_t size, uint32_t alignment = 256,
@@ -158,13 +164,21 @@ class D3D12Backend {
   ID3D12Device* device() const { return device_.Get(); }
   ID3D12CommandQueue* queue() const { return queue_.Get(); }
   ID3D12GraphicsCommandList* cmd_list() const { return cmd_list_.Get(); }
+  ReplayCmdList* cmd() { return &cmd_recorder_; }
   ID3D12RootSignature* xenos_root_signature() const { return xenos_root_sig_.Get(); }
   ID3D12DescriptorHeap* srv_heap() const { return srv_heap_.Get(); }
   ID3D12DescriptorHeap* sampler_heap() const { return sampler_heap_.Get(); }
   D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu_start() const { return srv_gpu_start_; }
   D3D12_GPU_DESCRIPTOR_HANDLE sampler_gpu_start() const { return sampler_gpu_start_; }
   void SetDescriptorHeapsIfChanged();
-  void InvalidateDescriptorHeaps() { bound_heaps_valid_ = false; }
+  void InvalidateDescriptorHeaps();
+  void CmdBindBackbufferTarget(uint32_t width, uint32_t height);
+  void CmdOMSetBackbufferTarget();
+  void CmdClearBackbufferRtv(const float rgba[4]);
+  void CmdBeginOcclusionQuery(uint32_t frame_slot, uint32_t query_idx);
+  void CmdEndOcclusionQuery(uint32_t frame_slot, uint32_t query_idx);
+  void CmdResolveOcclusionQuery(uint32_t frame_slot, uint32_t query_idx);
+  void SubmitCallback(std::function<void(ID3D12GraphicsCommandList*)> fn);
   void RecordArenaUpload(ID3D12Resource* dst_arena, uint64_t dst_off,
                          ID3D12Resource* src_upload, uint64_t src_off, uint64_t bytes,
                          bool is_new_copy_dest);
@@ -199,6 +213,24 @@ class D3D12Backend {
   void ApplyPendingDisplayMode();
   void ApplyPendingResize();
   void WaitForFrame(uint32_t frame_idx);
+  void StartRenderThread();
+  void StopRenderThread();
+  void RenderThreadMain();
+  void ExecutePacket(const CmdPacketHeader& hdr, const uint8_t* payload);
+  void WorkerBeginFrame(uint32_t slot);
+  void WorkerEndFrameAndPresent(uint32_t slot, uint64_t guest_seq, uint64_t fence_val, bool vsync);
+  void WorkerBindBackbufferTarget(uint32_t width, uint32_t height);
+  void WorkerSetDescriptorHeapsIfChanged();
+  void WorkerRecordArenaUpload(uint32_t slot, ID3D12Resource* dst_arena, uint64_t dst_off,
+                               ID3D12Resource* src_upload, uint64_t src_off, uint64_t bytes,
+                               bool is_new_copy_dest);
+  void WorkerRecordTextureUpload(uint32_t slot, ID3D12Resource* dst_tex, uint32_t subresource,
+                                 ID3D12Resource* src_upload, uint64_t src_off, DXGI_FORMAT format,
+                                 uint32_t width, uint32_t height, uint32_t row_pitch);
+  void WorkerFinalizeNewTextureUpload(ID3D12Resource* dst_tex);
+  void WaitForWorkerFrameSeq(uint64_t needed_seq);
+  void NotifySyncWaiter();
+  bool HasPendingDisplayOrResize() const;
 
   struct FrameContext {
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -218,6 +250,7 @@ class D3D12Backend {
     const uint64_t* occ_cpu_ptr = nullptr;
     uint32_t occ_cursor = 0;
     std::vector<ComPtr<ID3D12Resource>> transient_resources;
+    std::vector<uint32_t> deferred_free_srvs;
     std::array<uint64_t, static_cast<size_t>(UploadTag::kCount)> upload_bytes{};
     std::array<uint32_t, static_cast<size_t>(UploadTag::kCount)> upload_calls{};
   };
@@ -278,6 +311,28 @@ class D3D12Backend {
   uint32_t backbuffer_index_ = 0;
   bool frame_open_ = false;
   bool bound_heaps_valid_ = false;
+  bool worker_frame_open_ = false;
+  uint32_t worker_frame_slot_ = 0;
+  uint32_t worker_backbuffer_index_ = 0;
+
+  // Decoupled D3D12 command replay worker (Tier 3 Phase A; toggle via CD2_NO_RENDER_THREAD=1).
+  bool render_thread_enabled_ = false;
+  std::atomic<bool> worker_running_{false};
+  std::atomic<bool> worker_stop_{false};
+  std::thread worker_thread_;
+  SpscCmdRing cmd_ring_;
+  ReplayCmdList cmd_recorder_;
+  HANDLE sync_event_ = nullptr;
+  std::atomic<uint32_t> sync_waiting_{0};
+  uint64_t guest_frame_seq_ = 0;
+  std::array<uint64_t, kFrameCount> slot_last_guest_seq_{};
+  std::atomic<uint64_t> worker_done_frame_seq_{0};
+  uint64_t guest_sync_seq_ = 0;
+  std::atomic<uint64_t> worker_done_sync_seq_{0};
+  std::vector<ComPtr<ID3D12Resource>> pending_transient_resources_;
+  std::vector<uint32_t> pending_free_srvs_;
+  std::mutex cb_mutex_;
+  std::deque<std::function<void(ID3D12GraphicsCommandList*)>> cb_queue_;
 
   // Descriptor heaps
   ComPtr<ID3D12DescriptorHeap> srv_heap_;

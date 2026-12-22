@@ -196,7 +196,7 @@ bool D3D12ImmediateDrawer::EnsurePipeline() {
       src.PlacedFootprint.Footprint.Height = 1;
       src.PlacedFootprint.Footprint.Depth = 1;
       src.PlacedFootprint.Footprint.RowPitch = 256;
-      backend.cmd_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      backend.cmd()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
       backend.TransitionResource(default_white_tex_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
@@ -299,7 +299,7 @@ void D3D12ImmediateDrawer::UploadTextureOnRenderThread(OverlayTexture& tex) {
   src.PlacedFootprint.Footprint.Depth = 1;
   src.PlacedFootprint.Footprint.RowPitch = row_pitch;
 
-  backend.cmd_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  backend.cmd()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   backend.TransitionResource(tex.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
@@ -432,7 +432,7 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
   const float fb_h = draw_data.DisplaySize.y * draw_data.FramebufferScale.y;
   if (fb_w <= 0.0f || fb_h <= 0.0f || draw_data.CmdListsCount <= 0) return;
 
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(pso_triangles_.Get());
@@ -667,7 +667,7 @@ bool D3D12ImmediateDrawer::RenderPromptGroupInScene(uint32_t group_id,
   }
   if (!all_ready) return false;
 
-  backend.cmd_list()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  backend.cmd()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
   return DrawPromptQuadList(rt_w, rt_h);
 }
 
@@ -790,7 +790,7 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
 
 bool D3D12ImmediateDrawer::DrawPromptQuadList(uint32_t rt_w, uint32_t rt_h) {
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(pso_triangles_.Get());
@@ -1090,7 +1090,7 @@ void D3D12ImmediateDrawer::RenderCustomCursor(bool state_already_bound) {
   std::memcpy(vb.cpu_ptr, mesh.verts.data(), vb_bytes);
   std::memcpy(ib.cpu_ptr, mesh.indices.data(), ib_bytes);
 
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   if (!state_already_bound) {
     backend.SetDescriptorHeapsIfChanged();
     cmd->SetGraphicsRootSignature(root_sig_.Get());

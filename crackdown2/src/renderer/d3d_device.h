@@ -440,12 +440,12 @@ class NativeD3DDevice {
   void SaveGraphicsSettings() const;
   void BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[4], GuestSurface* ds_surf,
                                     bool viewport_disabled, const uint8_t* dev_ptr = nullptr);
-  bool AllocateStaticBuffer(ID3D12GraphicsCommandList* cmd, uint32_t alloc_bytes,
+  bool AllocateStaticBuffer(ReplayCmdList* cmd, uint32_t alloc_bytes,
                             ID3D12Resource* src_upload_buf, uint64_t src_upload_off,
                             uint32_t copy_bytes, ComPtr<ID3D12Resource>& out_owned,
                             D3D12_GPU_VIRTUAL_ADDRESS& out_gpu_addr);
   void EnsureDefaultSamplers();
-  void BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd, const CompiledShader& vs,
+  void BindProgrammableVFetch(ReplayCmdList* cmd, const CompiledShader& vs,
                               const GuestVertexDecl* decl, uint32_t min_vtx_span,
                               D3D12_GPU_VIRTUAL_ADDRESS override_s0_gpu = 0,
                               uint32_t override_s0_bytes = 0, uint32_t override_s0_stride = 0);
@@ -455,7 +455,7 @@ class NativeD3DDevice {
                        uint32_t dst_w, uint32_t dst_h, DXGI_FORMAT dst_format,
                        uint32_t dst_x = 0, uint32_t dst_y = 0,
                        float u0 = 0.0f, float v0 = 0.0f, float du = 1.0f, float dv = 1.0f,
-                       bool use_point = false);
+                       bool use_point = false, bool dst_is_backbuffer = false);
   void BlitSrvToBackbuffer(DescriptorHandle src_srv);
 
   struct StreamBinding {
@@ -1058,7 +1058,7 @@ class NativeD3DDevice {
   std::array<D3D12_GPU_VIRTUAL_ADDRESS, 4> last_vf_srv_{};
   D3D12_INDEX_BUFFER_VIEW last_ibv_{};
   std::array<D3D12_VERTEX_BUFFER_VIEW, 4> last_vbv_{};
-  inline void BindVbvIfChanged(ID3D12GraphicsCommandList* cmd, uint32_t slot,
+  inline void BindVbvIfChanged(ReplayCmdList* cmd, uint32_t slot,
                                const D3D12_VERTEX_BUFFER_VIEW& vbv) {
     if (slot < 4u) {
       auto& cur = last_vbv_[slot];
@@ -1070,7 +1070,7 @@ class NativeD3DDevice {
     }
     cmd->IASetVertexBuffers(slot, 1, &vbv);
   }
-  inline void BindIbvIfChanged(ID3D12GraphicsCommandList* cmd,
+  inline void BindIbvIfChanged(ReplayCmdList* cmd,
                                const D3D12_INDEX_BUFFER_VIEW& ibv) {
     if (last_ibv_.BufferLocation == ibv.BufferLocation &&
         last_ibv_.SizeInBytes == ibv.SizeInBytes && last_ibv_.Format == ibv.Format) {

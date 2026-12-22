@@ -2663,7 +2663,7 @@ void NativeD3DDevice::EnsureTextureUploaded(GuestTexture& tex) {
         sloc.PlacedFootprint.Footprint.Height = fh;
         sloc.PlacedFootprint.Footprint.Depth = 1;
         sloc.PlacedFootprint.Footprint.RowPitch = row_pitch;
-        backend.cmd_list()->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+        backend.cmd()->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
       }
     }
   } else {
@@ -2778,7 +2778,7 @@ void NativeD3DDevice::EnsureTextureUploaded(GuestTexture& tex) {
       sloc.PlacedFootprint.Footprint.Height = fp_h;
       sloc.PlacedFootprint.Footprint.Depth = 1;
       sloc.PlacedFootprint.Footprint.RowPitch = m_row_pitch;
-      backend.cmd_list()->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+      backend.cmd()->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
     }
 
     if (mip >= 1 && !is_packed) {
@@ -3194,7 +3194,7 @@ void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[
     }
     if (states_ok) return;
   }
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
 
   D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4]{};
   uint32_t num_rts = 0;
@@ -3261,7 +3261,7 @@ void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[
 
   bool drawing_to_swapchain = false;
   if (num_rts == 0 && !p_dsv) {
-    rtvs[0] = backend.current_backbuffer_rtv();
+    rtvs[0].ptr = static_cast<SIZE_T>(-1);
     num_rts = 1;
     active_rt_w = backend.width();
     active_rt_h = backend.height();
@@ -3285,7 +3285,11 @@ void NativeD3DDevice::BindRenderTargetsAndViewport(GuestSurface* const rt_surfs[
     }
   }
   if (rts_changed) {
-    cmd->OMSetRenderTargets(num_rts, num_rts ? rtvs : nullptr, FALSE, p_dsv);
+    if (drawing_to_swapchain) {
+      backend.CmdOMSetBackbufferTarget();
+    } else {
+      cmd->OMSetRenderTargets(num_rts, num_rts ? rtvs : nullptr, FALSE, p_dsv);
+    }
     last_num_rts_ = num_rts;
     for (uint32_t i = 0; i < 4; ++i) last_rtvs_[i] = (i < num_rts) ? rtvs[i].ptr : 0u;
     last_dsv_ = cur_dsv;
@@ -4330,9 +4334,9 @@ GuestTexture* NativeD3DDevice::ResolveTextureAlias(GuestTexture* tex) {
           dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
           src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
           src_loc.pResource = top.resource.Get();
-          backend.cmd_list()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+          backend.cmd()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
           src_loc.pResource = bot.resource.Get();
-          backend.cmd_list()->CopyTextureRegion(&dst_loc, 0, static_cast<UINT>(th), 0,
+          backend.cmd()->CopyTextureRegion(&dst_loc, 0, static_cast<UINT>(th), 0,
                                                 &src_loc, nullptr);
           backend.TransitionResource(top.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                                      D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
@@ -4990,7 +4994,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   }
 
   BindRenderTargetsAndViewport(rt_surfs, ds_surf, viewport_disabled, dev_ptr);
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   const bool new_frame_state = (xenos_state_frame_ != stat_swaps_);
   if (!xenos_root_bound_ || new_frame_state) {
     xenos_root_bound_ = true;
@@ -5091,7 +5095,7 @@ void NativeD3DDevice::ClearLocked(uint32_t device_addr, uint32_t /*count*/, uint
       static_cast<float>((color >> 24) & 0xFFu) / 255.0f,
   };
 
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   constexpr uint32_t kClearTargetFlags[4] = {
       D3DCLEAR_TARGET0, D3DCLEAR_TARGET1, D3DCLEAR_TARGET2, D3DCLEAR_TARGET3};
   for (uint32_t ti = 0; ti < 4; ++ti) {
@@ -5106,7 +5110,7 @@ void NativeD3DDevice::ClearLocked(uint32_t device_addr, uint32_t /*count*/, uint
         cmd->ClearRenderTargetView(s->rtv.cpu, rgba, 0, nullptr);
       }
     } else if (ti == 0 && !depth_stencil_) {
-      cmd->ClearRenderTargetView(backend.current_backbuffer_rtv(), rgba, 0, nullptr);
+      backend.CmdClearBackbufferRtv(rgba);
     }
   }
   if ((flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) && depth_stencil_) {
@@ -5210,7 +5214,7 @@ static uint64_t SafePhysSliceHash(uint32_t phys_addr, const uint8_t* ptr, uint32
   return h ^ (static_cast<uint64_t>(safe_len) * 0xBF58476D1CE4E5B9ull);
 }
 
-bool NativeD3DDevice::AllocateStaticBuffer(ID3D12GraphicsCommandList* cmd, uint32_t alloc_bytes,
+bool NativeD3DDevice::AllocateStaticBuffer(ReplayCmdList* cmd, uint32_t alloc_bytes,
                                            ID3D12Resource* src_upload_buf, uint64_t src_upload_off,
                                            uint32_t copy_bytes, ComPtr<ID3D12Resource>& out_owned,
                                            D3D12_GPU_VIRTUAL_ADDRESS& out_gpu_addr) {
@@ -5288,7 +5292,7 @@ bool NativeD3DDevice::AllocateStaticBuffer(ID3D12GraphicsCommandList* cmd, uint3
   return true;
 }
 
-void NativeD3DDevice::BindProgrammableVFetch(ID3D12GraphicsCommandList* cmd,
+void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                                              const CompiledShader& vs,
                                              const GuestVertexDecl* decl,
                                              uint32_t min_vtx_span,
@@ -5911,7 +5915,7 @@ void NativeD3DDevice::DrawVerticesLocked(uint32_t device_addr, uint32_t prim_typ
   if (!PrepareDrawPipeline(device_addr, prim_type)) return;
 
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
 
   // Reuse decl & VS already resolved by PrepareDrawPipeline
   const GuestVertexDecl* decl = last_prepared_decl_;
@@ -6025,7 +6029,7 @@ void NativeD3DDevice::DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t p
   if (!PrepareDrawPipeline(device_addr, prim_type)) return;
 
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
 
   uint32_t ib_data = 0;
   bool is_32 = false;
@@ -6857,13 +6861,13 @@ void NativeD3DDevice::DrawVerticesUP(uint32_t device_addr, uint32_t prim_type,
     const GuestVertexDecl* rdecl = last_prepared_decl_;
     const GuestShader* rvs = last_prepared_vs_;
     if (rvs && rvs->compiled && rvs->compiled->uses_programmable_vfetch) {
-      BindProgrammableVFetch(backend.cmd_list(), *rvs->compiled, rdecl, out_verts, up.gpu_addr,
+      BindProgrammableVFetch(backend.cmd(), *rvs->compiled, rdecl, out_verts, up.gpu_addr,
                              out_bytes, stride);
     } else {
       D3D12_VERTEX_BUFFER_VIEW vbv{up.gpu_addr, out_bytes, stride};
-      BindVbvIfChanged(backend.cmd_list(), 0, vbv);
+      BindVbvIfChanged(backend.cmd(), 0, vbv);
     }
-    backend.cmd_list()->DrawInstanced(out_verts, 1, 0, 0);
+    backend.cmd()->DrawInstanced(out_verts, 1, 0, 0);
     return;
   }
 
@@ -6875,7 +6879,7 @@ void NativeD3DDevice::DrawVerticesUP(uint32_t device_addr, uint32_t prim_type,
     auto up = backend.AllocateUpload(bytes, 16);
     if (!up.cpu_ptr) return;
     CopySwap32(up.cpu_ptr, GuestVirtPtr(guest_base_, data_addr), bytes);
-    BindProgrammableVFetch(backend.cmd_list(), *vs_sh_vf->compiled, decl, vertex_count, up.gpu_addr,
+    BindProgrammableVFetch(backend.cmd(), *vs_sh_vf->compiled, decl, vertex_count, up.gpu_addr,
                            bytes, stride);
   } else if (decl && decl->has_int_elements) {
     const uint32_t bytes = vertex_count * decl->expanded_stride;
@@ -6886,17 +6890,17 @@ void NativeD3DDevice::DrawVerticesUP(uint32_t device_addr, uint32_t prim_type,
                           vertex_count, stride, *decl);
     std::memcpy(up.cpu_ptr, vb_expand_scratch_.data(), bytes);
     D3D12_VERTEX_BUFFER_VIEW vbv{up.gpu_addr, bytes, decl->expanded_stride};
-    BindVbvIfChanged(backend.cmd_list(), 0, vbv);
+    BindVbvIfChanged(backend.cmd(), 0, vbv);
   } else {
     const uint32_t bytes = vertex_count * stride;
     auto up = backend.AllocateUpload(bytes, 16);
     if (!up.cpu_ptr) return;
     CopySwap32(up.cpu_ptr, GuestVirtPtr(guest_base_, data_addr), bytes);
     D3D12_VERTEX_BUFFER_VIEW vbv{up.gpu_addr, bytes, stride};
-    BindVbvIfChanged(backend.cmd_list(), 0, vbv);
+    BindVbvIfChanged(backend.cmd(), 0, vbv);
   }
 
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   if (prim_type == D3DPT_TRIANGLEFAN && vertex_count >= 3) {
     const uint32_t out_idx = (vertex_count - 2) * 3;
     auto ib_up = backend.AllocateUpload(out_idx * 4, 16);
@@ -6948,7 +6952,7 @@ void NativeD3DDevice::DrawIndexedVerticesUP(uint32_t device_addr, uint32_t prim_
   if (!PrepareDrawPipeline(device_addr, prim_type)) return;
 
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
 
   // Reuse decl & VS already resolved by PrepareDrawPipeline
   const GuestVertexDecl* decl = last_prepared_decl_;
@@ -7359,7 +7363,7 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
             dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst_loc.SubresourceIndex = 0;
             D3D12_BOX box{sx0, sy0, 0, sx0 + cw, sy0 + ch, 1};
-            backend.cmd_list()->CopyTextureRegion(&dst_loc, dx0, dy0, 0, &src_loc, &box);
+            backend.cmd()->CopyTextureRegion(&dst_loc, dx0, dy0, 0, &src_loc, &box);
             if (single_tile >= 0 && target_res != dst_tex->resource.Get()) {
               // Stitch this tile at its screen-space origin (sx0, sy0) in the full-screen base
               // resource so unpredicated world passes sample the exact pixel across all 720 rows.
@@ -7373,7 +7377,7 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
                 dst_tex->state = D3D12_RESOURCE_STATE_COPY_DEST;
                 dst_loc.pResource = dst_tex->resource.Get();
                 D3D12_BOX fbox{sx0, sy0, 0, sx0 + fcw, sy0 + fch, 1};
-                backend.cmd_list()->CopyTextureRegion(&dst_loc, sx0, sy0, 0, &src_loc, &fbox);
+                backend.cmd()->CopyTextureRegion(&dst_loc, sx0, sy0, 0, &src_loc, &fbox);
                 backend.TransitionResource(dst_tex->resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
                 dst_tex->state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -7390,7 +7394,7 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
             dst_loc.pResource = target_res;
             dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             dst_loc.SubresourceIndex = 0;
-            backend.cmd_list()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+            backend.cmd()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
           }
         }
         // For upgraded half-res tiled targets (640x242 / 640x120 -> 640x360), also snapshot the
@@ -7461,7 +7465,7 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
                 dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 dst_loc.SubresourceIndex = 0;
                 D3D12_BOX box{0u, tv_y0, 0u, sw, tv_y0 + tv_h, 1u};
-                backend.cmd_list()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
+                backend.cmd()->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &box);
                 backend.TransitionResource(tv.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
                 tv.state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -7758,7 +7762,7 @@ void NativeD3DDevice::Resolve(uint32_t /*device_addr*/, uint32_t flags, uint32_t
                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
         backend.TransitionResource(dst_tex->resource.Get(), dst_tex->state,
                                    D3D12_RESOURCE_STATE_COPY_DEST);
-        backend.cmd_list()->CopyResource(dst_tex->resource.Get(), final_post_out);
+        backend.cmd()->CopyResource(dst_tex->resource.Get(), final_post_out);
         backend.TransitionResource(dst_tex->resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
         dst_tex->state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -7899,7 +7903,7 @@ void NativeD3DDevice::BlitSrvToTarget(DescriptorHandle src_srv,
                                       uint32_t dst_h, DXGI_FORMAT dst_format,
                                       uint32_t dst_x, uint32_t dst_y,
                                       float u0, float v0, float du, float dv,
-                                      bool use_point) {
+                                      bool use_point, bool dst_is_backbuffer) {
   if (!src_srv.valid()) return;
   ID3D12PipelineState* pso = GetBlitPso(dst_format);
   if (!pso) return;
@@ -7909,8 +7913,12 @@ void NativeD3DDevice::BlitSrvToTarget(DescriptorHandle src_srv,
   last_pso_ = nullptr;
   last_topo_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
-  cmd->OMSetRenderTargets(1, &dst_rtv, FALSE, nullptr);
+  ReplayCmdList* cmd = backend.cmd();
+  if (dst_is_backbuffer) {
+    backend.CmdOMSetBackbufferTarget();
+  } else {
+    cmd->OMSetRenderTargets(1, &dst_rtv, FALSE, nullptr);
+  }
   D3D12_VIEWPORT vp{static_cast<float>(dst_x), static_cast<float>(dst_y),
                     static_cast<float>(dst_w), static_cast<float>(dst_h), 0.0f, 1.0f};
   D3D12_RECT sc{static_cast<LONG>(dst_x), static_cast<LONG>(dst_y),
@@ -7991,8 +7999,7 @@ void NativeD3DDevice::BlitSrvToBackbuffer(DescriptorHandle src_srv) {
   uint32_t dst_x = 0, dst_y = 0, dst_w = bw, dst_h = bh;
   if (std::fabs(win_aspect - target_aspect) > 0.005f) {
     const float clear_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    backend.cmd_list()->ClearRenderTargetView(backend.current_backbuffer_rtv(), clear_black, 0,
-                                              nullptr);
+    backend.CmdClearBackbufferRtv(clear_black);
     if (win_aspect > target_aspect) {
       dst_w = std::clamp<uint32_t>(
           static_cast<uint32_t>(std::lround(static_cast<double>(bh) * target_aspect)), 1u, bw);
@@ -8003,8 +8010,8 @@ void NativeD3DDevice::BlitSrvToBackbuffer(DescriptorHandle src_srv) {
       dst_y = (bh - dst_h) / 2u;
     }
   }
-  BlitSrvToTarget(src_srv, backend.current_backbuffer_rtv(), dst_w, dst_h,
-                  DXGI_FORMAT_R8G8B8A8_UNORM, dst_x, dst_y);
+  BlitSrvToTarget(src_srv, D3D12_CPU_DESCRIPTOR_HANDLE{}, dst_w, dst_h,
+                  DXGI_FORMAT_R8G8B8A8_UNORM, dst_x, dst_y, 0.0f, 0.0f, 1.0f, 1.0f, false, true);
 }
 
 void NativeD3DDevice::LogStats(const char* reason) {
@@ -8309,12 +8316,8 @@ void NativeD3DDevice::Swap(uint32_t /*device_addr*/, uint32_t front_buffer_addr,
     for (auto& kv : queries_) {
       auto& q = kv.second;
       if (q.active && q.active_slot != UINT32_MAX) {
-        backend.cmd_list()->EndQuery(backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION,
-                                     q.active_slot);
-        backend.cmd_list()->ResolveQueryData(
-            backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION, q.active_slot, 1,
-            backend.current_occ_readback(),
-            static_cast<UINT64>(q.active_slot) * sizeof(uint64_t));
+        backend.CmdEndOcclusionQuery(backend.frame_index(), q.active_slot);
+        backend.CmdResolveOcclusionQuery(backend.frame_index(), q.active_slot);
         q.pending_slot = q.active_slot;
         q.pending_frame_idx = q.active_frame_idx;
         q.pending_fence = q.active_fence;
@@ -8385,8 +8388,7 @@ uint32_t NativeD3DDevice::QueryRelease(uint32_t query_addr) {
     auto& backend = D3D12Backend::Instance();
     if (q.active && q.active_slot != UINT32_MAX && backend.frame_open() &&
         backend.current_occ_query_heap()) {
-      backend.cmd_list()->EndQuery(backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION,
-                                   q.active_slot);
+      backend.CmdEndOcclusionQuery(backend.frame_index(), q.active_slot);
     }
     queries_.erase(it);
   }
@@ -8404,16 +8406,14 @@ void NativeD3DDevice::QueryIssue(uint32_t query_addr, uint32_t flags) {
   if (flags & 2u) {
     if (backend.BeginFrame()) {
       if (q.active && q.active_slot != UINT32_MAX && backend.current_occ_query_heap()) {
-        backend.cmd_list()->EndQuery(backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION,
-                                     q.active_slot);
+        backend.CmdEndOcclusionQuery(backend.frame_index(), q.active_slot);
         q.active = false;
       }
       uint32_t fidx = 0;
       uint64_t fence = 0;
       uint32_t slot = backend.AllocateOcclusionQuery(fidx, fence);
       if (slot != UINT32_MAX && backend.current_occ_query_heap()) {
-        backend.cmd_list()->BeginQuery(backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION,
-                                       slot);
+        backend.CmdBeginOcclusionQuery(fidx, slot);
         q.active = true;
         q.ever_began = true;
         q.active_slot = slot;
@@ -8426,12 +8426,8 @@ void NativeD3DDevice::QueryIssue(uint32_t query_addr, uint32_t flags) {
     q.issued = true;
     if (q.active && q.active_slot != UINT32_MAX && backend.frame_open() &&
         backend.current_occ_query_heap() && backend.current_occ_readback()) {
-      backend.cmd_list()->EndQuery(backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION,
-                                   q.active_slot);
-      backend.cmd_list()->ResolveQueryData(
-          backend.current_occ_query_heap(), D3D12_QUERY_TYPE_OCCLUSION, q.active_slot, 1,
-          backend.current_occ_readback(),
-          static_cast<UINT64>(q.active_slot) * sizeof(uint64_t));
+      backend.CmdEndOcclusionQuery(backend.frame_index(), q.active_slot);
+      backend.CmdResolveOcclusionQuery(backend.frame_index(), q.active_slot);
       q.pending_slot = q.active_slot;
       q.pending_frame_idx = q.active_frame_idx;
       q.pending_fence = q.active_fence;
