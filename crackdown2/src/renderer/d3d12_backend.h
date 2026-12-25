@@ -258,7 +258,12 @@ class D3D12Backend {
     D3D12_GPU_VIRTUAL_ADDRESS upload_gpu_base = 0;
     uint32_t upload_offset = 0;
     uint32_t ui_upload_offset = 0;
-    ID3D12Resource* overflow_buffer = nullptr;  // owned by transient_resources
+    ComPtr<ID3D12Resource> pooled_overflow_buffer;
+    uint8_t* pooled_overflow_cpu_ptr = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS pooled_overflow_gpu_base = 0;
+    uint32_t pooled_overflow_capacity = 0;
+    uint32_t pooled_overflow_idle_frames = 0;
+    ID3D12Resource* overflow_buffer = nullptr;  // owned by pooled_overflow_buffer or transient_resources
     uint8_t* overflow_cpu_ptr = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS overflow_gpu_base = 0;
     uint32_t overflow_offset = 0;

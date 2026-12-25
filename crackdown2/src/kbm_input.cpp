@@ -102,11 +102,11 @@ constexpr ActionMeta kActionMeta[KbmInput::kActionCount] = {
      KbmBinding::Key(rex::VirtualKey::kA)},
     {"bind_move_right", "MOVE RIGHT", "STRAFE RIGHT / STEER VEHICLE RIGHT",
      KbmBinding::Key(rex::VirtualKey::kD)},
-    {"bind_fire", "FIRE WEAPON", "FIRE WEAPON / THROW OBJECT / VEHICLE WEAPON",
+    {"bind_fire", "FIRE WEAPON", "FIRE WEAPON / THROW OBJECT / VEHICLE WEAPONS",
      KbmBinding::Mouse(rex::MouseButton::kLeft)},
-    {"bind_aim", "AIM / LOCK-ON", "LOCK ON TARGET / SCOPE / VEHICLE HORN OR JUMP",
+    {"bind_aim", "AIM / LOCK-ON", "LOCK ON / SCOPE / HELI ROCKETS / VEHICLE SPECIAL",
      KbmBinding::Mouse(rex::MouseButton::kRight)},
-    {"bind_jump", "JUMP / HANDBRAKE", "JUMP / VEHICLE HANDBRAKE / HELI ASCEND",
+    {"bind_jump", "JUMP / HANDBRAKE", "JUMP / HANDBRAKE / ATV FIRE / HELI ASCEND",
      KbmBinding::Key(rex::VirtualKey::kSpace)},
     {"bind_melee", "MELEE / PICK UP", "MELEE / GROUND STRIKE / PICK UP OR DROP OBJECT",
      KbmBinding::Key(rex::VirtualKey::kE)},
@@ -116,7 +116,7 @@ constexpr ActionMeta kActionMeta[KbmInput::kActionCount] = {
      KbmBinding::Key(rex::VirtualKey::kR)},
     {"bind_interact", "USE / VEHICLE", "ENTER OR EXIT VEHICLE / WINGSUIT / TURRET",
      KbmBinding::Key(rex::VirtualKey::kF)},
-    {"bind_swap", "SWAP WEAPON", "SWAP WEAPON / HOLD TO PICK UP WEAPON",
+    {"bind_swap", "SWAP WEAPON", "SWAP WEAPON / HOLD PICK UP / DEPLOY VEHICLE MINE",
      KbmBinding::Key(rex::VirtualKey::kX)},
     {"bind_crouch", "CROUCH / DESCEND", "CROUCH / HELICOPTER DESCEND",
      KbmBinding::Key(rex::VirtualKey::kControl)},
@@ -514,6 +514,10 @@ bool KbmInput::IsInMenuNow() const {
   if (menu != 0 && (now - menu) < 60) return true;
   if (gp == 0 || (now - gp) > 160) return true;
   return false;
+}
+
+bool KbmInput::IsHostSpaceDown() const {
+  return input_ && !rexglue_guide::IsOpen() && input_->IsKeyDown(rex::VirtualKey::kSpace);
 }
 
 void KbmInput::SetEnabled(bool enabled) {
@@ -1219,9 +1223,10 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
         crouch_toggle_.load(std::memory_order_relaxed) ? crouch_toggled_on_ : crouch_raw;
 
     if (gctx == GameplayContext::kGroundVehicle) {
-      // Ground Vehicle (Crackdown 3 PC driving controls):
-      // W=Accelerate (RT), S=Brake/Reverse (LT), A/D=Steer (LS X), Space=Handbrake (A),
-      // F=Exit (Y), LMB=Fire Vehicle Weapon (LB), RMB=Horn/SUV Jump (B), Q=Next Track (RB).
+      // Ground Vehicle (Cars, Trucks, SUV, Agency Supercar, Tank, Buggy, DLC1 ATV):
+      // W=Accelerate (RT), S=Brake/Reverse (LT), A/D=Steer (LS X), Space=Handbrake / Alt Fire (A),
+      // F=Exit (Y), LMB=Fire Vehicle Weapon (LB), RMB=ATV/Buggy Stick-Jump / SUV Jump / Horn (B),
+      // X=Deploy Mine (X), Q=Next Track (RB), V/Shift=Rear View (RS).
       int32_t ix = (right ? 1 : 0) - (left ? 1 : 0);
       lx = static_cast<int16_t>(ix * 32767);
       if (fwd) rt = 255;
@@ -1230,14 +1235,16 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
       if (interact) buttons |= kBtnY;
       if (fire) buttons |= kBtnLB;
       if (aim_raw) buttons |= kBtnB;
+      if (swap) buttons |= kBtnX;
       if (grenade) buttons |= kBtnRB;
       if (input_->IsKeyDown(rex::VirtualKey::kV) || zoom_boost) buttons |= kBtnRS;
       if (input_->IsKeyDown(rex::VirtualKey::kOem4)) buttons |= kBtnDPadLeft;
       if (input_->IsKeyDown(rex::VirtualKey::kOem6)) buttons |= kBtnDPadRight;
-    } else if (gctx == GameplayContext::kHelicopterOrTurret) {
-      // Helicopter / Vehicle Turret:
+    } else if (gctx == GameplayContext::kHelicopter) {
+      // Air Vehicles — Pilot (Agency Helicopter & DLC1 Weaponised / Squad Chopper):
       // WASD=Fly/Pitch/Strafe (LS), Space=Ascend (RB), Ctrl/C=Descend (LB),
-      // Shift=Heli Speed Boost (LS), LMB=Right Turret (RT), RMB=Left Turret (LT), F=Exit (Y).
+      // Shift=Heli Speed Boost (LS), LMB=Right Minigun/MG (RT), RMB=Left Rockets (LT),
+      // X=Deploy Proximity Mines (X), F=Exit (Y).
       int32_t ix = (right ? 1 : 0) - (left ? 1 : 0);
       int32_t iy = (fwd ? 1 : 0) - (back ? 1 : 0);
       if (ix != 0 && iy != 0) {
@@ -1252,6 +1259,18 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
       if (jump) buttons |= kBtnRB;
       if (crouch_raw) buttons |= kBtnLB;
       if (zoom_boost) buttons |= kBtnLS;
+      if (swap) buttons |= kBtnX;
+      if (interact) buttons |= kBtnY;
+    } else if (gctx == GameplayContext::kTurret) {
+      // Static Turrets & Squad Chopper Gunner Seats:
+      // Mouse=Aim Turret (RS / Direct), LMB=Fire Turret (RT + LB),
+      // RMB=Zoom/Secondary (LT), X=Detach/Equipment (X), F=Exit (Y).
+      if (fire) {
+        rt = 255;
+        buttons |= kBtnLB;
+      }
+      if (aim_raw) lt = 255;
+      if (swap) buttons |= kBtnX;
       if (interact) buttons |= kBtnY;
     } else {
       // On-Foot (Crackdown 3 PC reference layout):

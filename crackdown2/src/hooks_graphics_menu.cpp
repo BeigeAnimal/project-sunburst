@@ -14,12 +14,14 @@
 //            -> KEY BINDINGS (18 live-rebindable actions + RESET DEFAULTS)
 
 #include "generated/default/crackdown2_init.h"
+#include "host_tuning.h"
 #include "kbm_input.h"
 #include "mouse_menu.h"
 #include "renderer/d3d_device.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +32,7 @@
 #include <string_view>
 
 #include "cd2_log.h"
+#include <rex/app/app.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/memory/endian.h>
@@ -282,6 +285,13 @@ struct GuestUiStrings {
   uint32_t kbm_capture_desc = 0;
   uint32_t kbm_reset_label = 0;
   uint32_t kbm_reset_desc = 0;
+
+  // Pause Menu Save & Close strings
+  uint32_t save_close_label = 0;
+  uint32_t save_close_desc = 0;
+  uint32_t save_close_prompt = 0;
+  uint32_t save_close_yes = 0;
+  uint32_t save_close_no = 0;
 };
 
 GuestUiStrings& GetGuestUiStrings() {
@@ -293,7 +303,7 @@ GuestUiStrings& GetGuestUiStrings() {
   auto* rt = REX_RUNTIME();
   if (!rt) return s_strs;
 
-  constexpr uint32_t kBufBytes = 32768u;
+  constexpr uint32_t kBufBytes = 40960u;
   const uint32_t base_guest = rt->GetGuestHeap().SystemHeapAlloc(kBufBytes);
   if (!base_guest) return s_strs;
 
@@ -517,6 +527,12 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.kbm_capture_desc = AllocUtf16BE("PRESS ANY KEY OR MOUSE BUTTON (ESC TO CANCEL)");
   s_strs.kbm_reset_label = AllocUtf16BE("RESET DEFAULTS");
   s_strs.kbm_reset_desc = AllocUtf16BE("RESTORE DEFAULT KEY BINDINGS");
+
+  s_strs.save_close_label = AllocUtf16BE("SAVE AND CLOSE");
+  s_strs.save_close_desc = AllocUtf16BE("SAVE GAME PROGRESS AND CLOSE APPLICATION CLEANLY");
+  s_strs.save_close_prompt = AllocUtf16BE("SAVE PROGRESS AND CLOSE THE GAME?");
+  s_strs.save_close_yes = AllocUtf16BE("YES");
+  s_strs.save_close_no = AllocUtf16BE("NO");
 
   s_strs.ready = true;
   return s_strs;
@@ -2280,4 +2296,194 @@ REX_HOOK_RAW(sub_8224B5D8) {
     }
   }
   __imp__sub_8224B5D8(ctx, base);
+}
+
+namespace {
+
+constexpr uint32_t kSaveAndCloseMagic = 0x53415643u;  // 'SAVC'
+constexpr uint32_t kInvalidPopupHandle = 0xFFFFFFFFu;
+constexpr uint32_t kSaveDirtyMaskAddr = 0x83800FBAu;
+
+std::atomic<uint32_t> g_save_close_popup_handle{kInvalidPopupHandle};
+std::atomic<bool> g_pending_clean_exit{false};
+std::atomic<int64_t> g_clean_exit_start_ms{0};
+std::atomic<int64_t> g_clean_exit_idle_since_ms{0};
+std::atomic<bool> g_clean_exit_saw_busy{false};
+std::atomic<bool> g_clean_exit_dispatched{false};
+
+int64_t SteadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void BeginSaveAndClose(PPCContext& ctx, uint8_t* base) {
+  if (g_pending_clean_exit.load(std::memory_order_acquire)) return;
+
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  ctx.r3.u64 = 0u;
+  sub_827677B0(ctx, base);
+  const bool can_save0 = (ctx.r3.u32 & 0xFFu) != 0u;
+  if (can_save0) {
+    ctx.r3.u64 = 0u;
+    ctx.r4.u64 = 1u;
+    sub_82767CA0(ctx, base);
+  }
+  const uint8_t dirty = Load8(kSaveDirtyMaskAddr);
+  if (dirty & 0x2u) {
+    ctx.r3.u64 = 1u;
+    ctx.r4.u64 = 1u;
+    sub_82767CA0(ctx, base);
+  }
+  if (dirty & 0x4u) {
+    ctx.r3.u64 = 2u;
+    ctx.r4.u64 = 1u;
+    sub_82767CA0(ctx, base);
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.lr = saved_lr;
+
+  g_clean_exit_start_ms.store(SteadyNowMs(), std::memory_order_release);
+  g_clean_exit_idle_since_ms.store(0, std::memory_order_release);
+  g_clean_exit_saw_busy.store(false, std::memory_order_release);
+  g_clean_exit_dispatched.store(false, std::memory_order_release);
+  g_pending_clean_exit.store(true, std::memory_order_release);
+  REXLOG_INFO("SaveAndClose: save requested (can_save0={}, dirty=0x{:02X})",
+              can_save0 ? 1 : 0, dirty);
+}
+
+}  // namespace
+
+namespace crackdown2 {
+void TickPendingCleanShutdown(PPCContext& ctx, uint8_t* base) {
+  if (!g_pending_clean_exit.load(std::memory_order_acquire) ||
+      g_clean_exit_dispatched.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_lr = ctx.lr;
+  bool any_busy = false;
+  for (uint32_t slot = 0u; slot < 3u; ++slot) {
+    ctx.r3.u64 = slot;
+    sub_828FF278(ctx, base);
+    if ((ctx.r3.u32 & 0xFFu) != 0u) {
+      any_busy = true;
+      break;
+    }
+  }
+  ctx.r3.u64 = saved_r3;
+  ctx.lr = saved_lr;
+
+  const uint8_t dirty = Load8(kSaveDirtyMaskAddr);
+  if (dirty & 0x7u) any_busy = true;
+
+  const int64_t now = SteadyNowMs();
+  const int64_t start = g_clean_exit_start_ms.load(std::memory_order_acquire);
+  if (any_busy) {
+    g_clean_exit_saw_busy.store(true, std::memory_order_release);
+    g_clean_exit_idle_since_ms.store(0, std::memory_order_release);
+  } else if (g_clean_exit_idle_since_ms.load(std::memory_order_acquire) == 0) {
+    g_clean_exit_idle_since_ms.store(now, std::memory_order_release);
+  }
+
+  const bool saw_busy = g_clean_exit_saw_busy.load(std::memory_order_acquire);
+  const int64_t idle_since = g_clean_exit_idle_since_ms.load(std::memory_order_acquire);
+  const bool settled =
+      !any_busy && ((saw_busy && idle_since > 0 && (now - idle_since) >= 150) ||
+                    (!saw_busy && (now - start) >= 350));
+  const bool timed_out = (now - start) >= 5000;
+  if (settled || timed_out) {
+    g_clean_exit_dispatched.store(true, std::memory_order_release);
+    REXLOG_INFO("SaveAndClose: requesting clean shutdown (settled={}, timed_out={}, elapsed={}ms)",
+                settled ? 1 : 0, timed_out ? 1 : 0, now - start);
+    rex::app::RequestShutdown(0);
+  }
+}
+}  // namespace crackdown2
+
+// sub_828C5358(pause_screen, tab_idx): Pause Menu tab item builder.
+// Append a 5th "SAVE AND CLOSE" action on Tab 4 (QUIT / SETTINGS tab, 6 visible slots).
+REX_HOOK_RAW(sub_828C5358) {
+  const uint32_t pause_screen = ctx.r3.u32;
+  const uint32_t tab_idx = ctx.r4.u32;
+  __imp__sub_828C5358(ctx, base);
+
+  if (!pause_screen || tab_idx != 4u) return;
+  const uint32_t panels_begin = Load32(pause_screen + 48u);
+  const uint32_t panels_end = Load32(pause_screen + 52u);
+  const uint32_t panel = (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+  if (!panel) return;
+
+  const auto& s = GetGuestUiStrings();
+  if (!s.ready || !s.save_close_label) return;
+
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_r5 = ctx.r5.u64;
+  const uint64_t saved_r6 = ctx.r6.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  CreateActionItem(ctx, base, panel, s.save_close_label, s.save_close_desc, 3u, kSaveAndCloseMagic);
+  if (Load32(pause_screen + 64u) != 0u) {
+    ctx.r3.u64 = pause_screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.r5.u64 = saved_r5;
+  ctx.r6.u64 = saved_r6;
+  ctx.lr = saved_lr;
+}
+
+// sub_828C6550(pause_screen, action_id, param, item_idx): Pause Menu item activation dispatcher.
+// When activating item 4 ("SAVE AND CLOSE") on Tab 4, open a native YES/NO confirmation popup.
+REX_HOOK_RAW(sub_828C6550) {
+  const uint32_t screen = ctx.r3.u32;
+  const uint32_t action_id = ctx.r4.u32;
+  const uint32_t item_idx = ctx.r6.u32;
+
+  if (screen && action_id == 0u && Load32(screen + 344u) == 4u && item_idx == 4u) {
+    if (g_pending_clean_exit.load(std::memory_order_acquire)) return;
+    const auto& s = GetGuestUiStrings();
+    if (s.ready && s.save_close_prompt && s.save_close_yes && s.save_close_no) {
+      const uint64_t saved_r3 = ctx.r3.u64;
+      const uint64_t saved_lr = ctx.lr;
+      ctx.r3.u64 = s.save_close_prompt;
+      sub_828B2308(ctx, base);
+      const uint32_t handle = ctx.r3.u32;
+      g_save_close_popup_handle.store(handle, std::memory_order_release);
+      ctx.r3.u64 = s.save_close_yes;
+      sub_82896C18(ctx, base);
+      ctx.r3.u64 = s.save_close_no;
+      sub_82896C18(ctx, base);
+      ctx.r3.u64 = saved_r3;
+      ctx.lr = saved_lr;
+      return;
+    }
+  }
+  __imp__sub_828C6550(ctx, base);
+}
+
+// sub_828C8A30(pause_screen, screen_id, popup_handle, btn_idx): Pause Menu popup result handler.
+REX_HOOK_RAW(sub_828C8A30) {
+  const uint32_t screen_id = ctx.r4.u32;
+  const uint32_t handle = ctx.r5.u32;
+  const uint32_t btn_idx = ctx.r6.u32 & 0xFFu;
+  const uint32_t expected = g_save_close_popup_handle.load(std::memory_order_acquire);
+  if (screen_id == 24u && expected != kInvalidPopupHandle && handle == expected) {
+    g_save_close_popup_handle.store(kInvalidPopupHandle, std::memory_order_release);
+    if (btn_idx == 0u) {
+      BeginSaveAndClose(ctx, base);
+    }
+    return;
+  }
+  __imp__sub_828C8A30(ctx, base);
 }

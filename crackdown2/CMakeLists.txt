@@ -22,6 +22,7 @@ set(CRACKDOWN2_SOURCES
     src/hooks_intro.cpp
     src/hooks_frametime.cpp
     src/hooks_framerate.cpp
+    src/hooks_cpu_perf.cpp
     src/hooks_live.cpp
     src/hooks_graphics_menu.cpp
     src/renderer/d3d12_backend.cpp

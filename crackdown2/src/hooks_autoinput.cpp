@@ -13,6 +13,7 @@
 #include "generated/default/crackdown2_init.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <charconv>
@@ -29,11 +30,14 @@
 
 #include "cd2_log.h"
 #include "cd2_settings.h"
+#include "host_tuning.h"
 #include "kbm_input.h"
 #include "mouse_menu.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
+
+std::array<std::atomic<uint16_t>, 4> g_raw_pad_btns{};
 
 struct Step {
   uint16_t buttons = 0;
@@ -181,6 +185,20 @@ void Apply(PPCContext& ctx, uint8_t* base, uint32_t user, uint32_t state_ea, boo
 namespace crackdown2 {
 // Test tools (ap_probe.cpp --ap_dev_sweep=jump): pad 0 buttons held in addition to the script, 0 = none.
 void SetTestButtons(uint16_t buttons) { g_test_buttons.store(buttons, std::memory_order_relaxed); }
+
+void NotifyRawPadButtons(uint32_t user, uint16_t btns) {
+  if (user < g_raw_pad_btns.size()) {
+    g_raw_pad_btns[user].store(btns, std::memory_order_relaxed);
+  }
+}
+
+uint16_t GetAnyRawPadButtons() {
+  uint16_t combined = 0u;
+  for (const auto& entry : g_raw_pad_btns) {
+    combined |= entry.load(std::memory_order_relaxed);
+  }
+  return combined;
+}
 }  // namespace crackdown2
 
 REX_HOOK_RAW(sub_829551C8) {
@@ -194,6 +212,12 @@ REX_HOOK_RAW(sub_829551D0) {
     std::lock_guard<std::recursive_mutex> lock(g_input_system_mutex);
     __imp__sub_829551D0(ctx, base);
   }
+  if (user < 4u) {
+    const uint16_t raw = (ctx.r3.u32 == 0u && state && !rexglue_guide::IsOpen())
+                             ? REX_LOAD_U16(state + 4u)
+                             : 0u;
+    crackdown2::NotifyRawPadButtons(user, raw);
+  }
   Apply(ctx, base, user, state, /*from_gameplay=*/false);
 }
 
@@ -203,6 +227,12 @@ REX_HOOK_RAW(sub_829551D8) {
   {
     std::lock_guard<std::recursive_mutex> lock(g_input_system_mutex);
     __imp__sub_829551D8(ctx, base);
+  }
+  if (user < 4u) {
+    const uint16_t raw = (ctx.r3.u32 == 0u && state && !rexglue_guide::IsOpen())
+                             ? REX_LOAD_U16(state + 4u)
+                             : 0u;
+    crackdown2::NotifyRawPadButtons(user, raw);
   }
   Apply(ctx, base, user, state, from_gameplay);
 }
@@ -225,17 +255,61 @@ REX_HOOK_RAW(sub_8232FA18) {
     } else {
       crackdown2::GameplayContext gctx = crackdown2::GameplayContext::kOnFoot;
       if (REX_LOAD_U32(self + 2144u) == 0u) {
-        const uint32_t cam = REX_LOAD_U32(self + 3864u);
-        const uint32_t cam_vt = cam ? REX_LOAD_U32(cam) : 0u;
-        const uint8_t b592 = cam ? REX_LOAD_U8(cam + 592u) : 0u;
-        const uint8_t b593 = cam ? REX_LOAD_U8(cam + 593u) : 0u;
-        const bool box_gnd = crackdown2::IsControlsBoxGroundVehicle(INT64_MAX);
-        const bool heli_or_turret = !box_gnd && (cam != 0u && b593 != 0u);
-        gctx = heli_or_turret ? crackdown2::GameplayContext::kHelicopterOrTurret
-                              : crackdown2::GameplayContext::kGroundVehicle;
-        (void)cam_vt;
-      } else {
-        crackdown2::ClearControlsBoxGroundVehicleLatch();
+        gctx = crackdown2::GameplayContext::kGroundVehicle;
+        // Resolve the occupied seat node (self+136) and owning vehicle/turret (node+5888),
+        // matching sub_82365D30 in the TU-patched XEX.
+        const uint32_t node_ptr = REX_LOAD_U32(self + 136u);
+        const uint32_t node =
+            (node_ptr > 28u && node_ptr < 0xE0000000u) ? (node_ptr - 28u) : 0u;
+        const uint32_t node_vt =
+            (node >= 0x00010000u && node < 0xE0000000u) ? REX_LOAD_U32(node) : 0u;
+        const bool node_vt_ok = (node_vt >= 0x82000000u && node_vt < 0x83000000u);
+        const uint32_t veh_ptr =
+            (node >= 0x00010000u && node < 0xDF000000u) ? REX_LOAD_U32(node + 5888u) : 0u;
+        const uint32_t veh =
+            (veh_ptr > 28u && veh_ptr < 0xE0000000u) ? (veh_ptr - 28u) : node;
+        const uint32_t veh_vt =
+            (veh >= 0x00010000u && veh < 0xE0000000u) ? REX_LOAD_U32(veh) : 0u;
+        const bool veh_vt_ok = (veh_vt >= 0x82000000u && veh_vt < 0x83000000u);
+
+        // Verified TU-patched XEX vtable layout:
+        // - cHelicopter (0x821378E8) & cWeaponisedHelicopter (0x82135668): vtable[1300] == 0x8288FB78.
+        // - cTurretBase (0x8213E020..0x82144C88): vtable[96] == 0x8272A7F8 / [1288] == 0x8272A4D0.
+        // - All ground vehicles (Cars, Trucks, SUV, Supercar, Buggy, Tank, DLC1 ATV): vtable[1300] == 0x827E56A8.
+        const bool veh_is_air = veh_vt_ok && (REX_LOAD_U32(veh_vt + 1300u) == 0x8288FB78u);
+        const bool node_is_turret =
+            node_vt_ok && (REX_LOAD_U32(node_vt + 96u) == 0x8272A7F8u ||
+                           REX_LOAD_U32(node_vt + 1288u) == 0x8272A4D0u);
+        const bool veh_is_turret =
+            veh_vt_ok && (REX_LOAD_U32(veh_vt + 96u) == 0x8272A7F8u ||
+                          REX_LOAD_U32(veh_vt + 1288u) == 0x8272A4D0u);
+        if (node_is_turret || veh_is_turret) {
+          gctx = crackdown2::GameplayContext::kTurret;
+        } else if (veh_is_air) {
+          // Seat 0 (+4496) is the pilot seat; passengers in chopper gunner seats get turret controls.
+          bool is_pilot = true;
+          if (veh < 0xDF000000u) {
+            const uint32_t vec_end = REX_LOAD_U32(veh + 4480u);
+            if (vec_end > veh + 4496u && vec_end < 0xE0000000u) {
+              const uint32_t seat0 = REX_LOAD_U32(veh + 4496u);
+              const uint32_t occ_ptr =
+                  (seat0 >= 0x00010000u && seat0 < 0xE0000000u) ? REX_LOAD_U32(seat0 + 64u) : 0u;
+              const uint32_t pilot =
+                  (occ_ptr > 28u && occ_ptr < 0xE0000000u) ? (occ_ptr - 28u) : 0u;
+              if (pilot != 0u && pilot != self) {
+                is_pilot = false;
+              }
+            }
+          }
+          gctx = is_pilot ? crackdown2::GameplayContext::kHelicopter
+                          : crackdown2::GameplayContext::kTurret;
+        } else if (!veh_vt_ok) {
+          const uint32_t cam = REX_LOAD_U32(self + 3864u);
+          const uint8_t b593 = cam ? REX_LOAD_U8(cam + 593u) : 0u;
+          if (cam != 0u && b593 != 0u) {
+            gctx = crackdown2::GameplayContext::kHelicopter;
+          }
+        }
       }
       crackdown2::KbmInput::Instance().NotifyGameplayTick(gctx);
     }
@@ -447,15 +521,31 @@ REX_HOOK_RAW(sub_8223F4B8) {
       }
     }
   } else if (ctx.lr == 0x82240B48u) {
-    // sub_8223F520 ground vehicle camera (r22==1).
-    if (ctx.r3.u32 != 0u && kbm.IsControllerRightStickActive()) {
-      const float vm = kbm.GetControllerVehicleSpeedMult();
-      if (vm != 1.0f) {
+    // sub_8223F520 ledge-hang / climb camera (r22==1).
+    // The guest r22==1 branch never multiplies yaw/pitch deltas (f22, f21) by dt (f25), so
+    // controller stick look and ledge-climb auto-align run N/30x too fast above 30 FPS.
+    if (ctx.r3.u32 != 0u) {
+      static const bool sim_clock = crackdown2::GetSettings().sim_game_clock.Get();
+      const float dt = static_cast<float>(ctx.f25.f64);
+      float guest_scale = (sim_clock && dt > 0.0f && dt < (1.0f / 30.0f)) ? (dt * 30.0f) : 1.0f;
+
+      if (kbm.IsControllerRightStickActive()) {
+        const bool on_foot = (t_cam_player == 0u) || (REX_LOAD_U32(t_cam_player + 2144u) != 0u);
+        guest_scale *= on_foot ? kbm.GetControllerLookSpeedMult()
+                               : kbm.GetControllerVehicleSpeedMult();
+      }
+
+      if (guest_scale != 1.0f) {
         const float old_f22 = static_cast<float>(ctx.f22.f64);
-        const float cur_yaw = std::bit_cast<float>(REX_LOAD_U32(ctx.r3.u32));
-        REX_STORE_U32(ctx.r3.u32, std::bit_cast<uint32_t>(cur_yaw + old_f22 * (vm - 1.0f)));
-        ctx.f22.f64 = static_cast<double>(old_f22 * vm);
-        ctx.f21.f64 = static_cast<double>(static_cast<float>(ctx.f21.f64) * vm);
+        const float old_f21 = static_cast<float>(ctx.f21.f64);
+        const float new_f22 = old_f22 * guest_scale;
+        const float new_f21 = old_f21 * guest_scale;
+        const float new_yaw = (ctx.r15.u32 != 0u)
+                                  ? (std::bit_cast<float>(REX_LOAD_U32(ctx.r15.u32 + 2028u)) + new_f22)
+                                  : (std::bit_cast<float>(REX_LOAD_U32(ctx.r3.u32)) + (new_f22 - old_f22));
+        REX_STORE_U32(ctx.r3.u32, std::bit_cast<uint32_t>(new_yaw));
+        ctx.f22.f64 = static_cast<double>(new_f22);
+        ctx.f21.f64 = static_cast<double>(new_f21);
       }
     }
     if (ctx.r3.u32 != 0u && std::fabs(ctx.f19.f64) > 0.001) {
@@ -468,7 +558,7 @@ REX_HOOK_RAW(sub_8223F4B8) {
         const float cur_yaw = std::bit_cast<float>(REX_LOAD_U32(ctx.r3.u32));
         REX_STORE_U32(ctx.r3.u32, std::bit_cast<uint32_t>(cur_yaw + dyaw));
         ctx.f22.f64 = static_cast<double>(static_cast<float>(ctx.f22.f64) + dyaw);
-        // Line 3824 computes new_pitch = old_pitch + f21, so adding +dpitch adds +dpitch.
+        // Line 3263 computes new_pitch = old_pitch + f21, so adding +dpitch adds +dpitch.
         ctx.f21.f64 = static_cast<double>(static_cast<float>(ctx.f21.f64) + dpitch);
       }
     }

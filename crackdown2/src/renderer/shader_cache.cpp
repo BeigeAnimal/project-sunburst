@@ -425,6 +425,7 @@ const char* kProgrammableVFetchHlsl = R"HLSL(
 cbuffer VFetchConstants : register(b3, space4)
 {
     uint4 g_VFetchDesc[16];
+    uint4 g_VFetchStreamBase;
 };
 ByteAddressBuffer g_VbStream0 : register(t0, space5);
 ByteAddressBuffer g_VbStream1 : register(t1, space5);
@@ -473,7 +474,13 @@ float4 VFetchAttr(uint slot, float idxF, bool isRounded)
     uint bufBytes = d.w;
     if (stride == 0u || bufBytes < 4u) return float4(0.0, 0.0, 0.0, 1.0);
     uint idx = (idxF < 0.0) ? 0u : (isRounded ? uint(floor(idxF + 0.5)) : uint(floor(idxF + 1e-4)));
-    uint addr = idx * stride + byteOffset;
+    uint rawAddr = idx * stride + byteOffset;
+    uint baseBytes = (stream == 0u) ? g_VFetchStreamBase.x
+                   : (stream == 1u) ? g_VFetchStreamBase.y
+                   : (stream == 2u) ? g_VFetchStreamBase.z
+                   : g_VFetchStreamBase.w;
+    if (rawAddr < baseBytes) return float4(0.0, 0.0, 0.0, 1.0);
+    uint addr = rawAddr - baseBytes;
     uint fmt = declType & 0x3Fu;
     uint need = (fmt == 38u) ? 16u : (fmt == 57u) ? 12u
               : (fmt == 37u || fmt == 32u || fmt == 26u) ? 8u : 4u;
@@ -1143,6 +1150,8 @@ namespace {
 constexpr uint32_t kShaderMetaMagic = 0x314D4443u;    // "CDM1"
 constexpr uint32_t kShaderMetaMagicV2 = 0x324D4443u;  // "CDM2"
 constexpr uint32_t kShaderMetaMagicV3 = 0x334D4443u;  // "CDM3"
+constexpr uint32_t kShaderMetaMagicV4 = 0x344D4443u;  // "CDM4"
+constexpr uint32_t kShaderMetaMagicV5 = 0x354D4443u;  // "CDM5"
 
 int SwzCharToComp(char c) {
   switch (c) {
@@ -1282,11 +1291,15 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
 
   VFetchIndexBound reg_bound[32][4]{};
   bool is_vid[32][4]{};
+  bool is_vid_biased[32][4]{};
   bool is_frac[32][4]{};
+  bool is_floor_scaled[32][4]{};
   is_vid[0][0] = true;
   VFetchIndexBound ps_bound{};
   bool ps_is_vid = false;
+  bool ps_is_vid_biased = false;
   bool ps_is_frac = false;
+  bool ps_is_floor_scaled = false;
   std::vector<uint8_t> slot_state(slot_count, 0u);  // 0=unseen, 1=set, 2=conflicting
 
   auto trim_ws = [](std::string& s) {
@@ -1401,6 +1414,126 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
     out_lane[0] = bd;
     return true;
   };
+  auto ParseVidPlusSmallLitExpr = [&](const std::string& rhs, size_t lhs_lanes) -> bool {
+    if (lhs_lanes != 1u) return false;
+    const size_t plus = rhs.find('+');
+    if (plus == std::string::npos || rhs.find('+', plus + 1) != std::string::npos) return false;
+    if (rhs.find('-') != std::string::npos || rhs.find('*') != std::string::npos) return false;
+    std::string t0 = rhs.substr(0, plus);
+    std::string t1 = rhs.substr(plus + 1);
+    trim_ws(t0);
+    trim_ws(t1);
+    auto MatchVidAndLit = [&](const std::string& vr, const std::string& lr) -> bool {
+      size_t end_r = 0, end_c = 0;
+      uint32_t rr = 0, cr = 0;
+      std::string rswz, cswz;
+      bool lit = false;
+      if (!ParseRegRef(vr, 0, end_r, rr, rswz) || end_r != vr.size() || rswz.size() != 1u) {
+        return false;
+      }
+      const int rc = SwzCharToComp(rswz[0]);
+      if (rc < 0 || !is_vid[rr][rc]) return false;
+      if (!ParseConstScaleRef(lr, 0, end_c, lit_c, lit_valid, lit, cr, cswz) ||
+          end_c != lr.size() || !lit || cswz.size() != 1u) {
+        return false;
+      }
+      const int cc = SwzCharToComp(cswz[0]);
+      if (cc < 0) return false;
+      const float cv = lit_c[cr][cc];
+      return std::isfinite(cv) && cv >= 0.0f && cv <= 1.0f;
+    };
+    return MatchVidAndLit(t0, t1) || MatchVidAndLit(t1, t0);
+  };
+  auto ParseFloorScaledExpr = [&](const std::string& rhs, size_t lhs_lanes,
+                                  VFetchIndexBound out_lane[4]) -> bool {
+    if (lhs_lanes != 1u) return false;
+    size_t open_len = 0;
+    if (rhs.compare(0, 6, "floor(") == 0) {
+      open_len = 6;
+    } else if (rhs.compare(0, 6, "trunc(") == 0) {
+      open_len = 6;
+    } else {
+      return false;
+    }
+    if (rhs.back() != ')') return false;
+    std::string inner = rhs.substr(open_len, rhs.size() - open_len - 1);
+    trim_ws(inner);
+    size_t end_p = 0;
+    uint32_t rr = 0;
+    std::string rswz;
+    if (!ParseRegRef(inner, 0, end_p, rr, rswz) || end_p != inner.size() || rswz.size() != 1u) {
+      return false;
+    }
+    const int rc = SwzCharToComp(rswz[0]);
+    if (rc < 0) return false;
+    const auto& bd = reg_bound[rr][rc];
+    if (bd.mode != 1u && bd.mode != 2u) return false;
+    out_lane[0] = bd;
+    return true;
+  };
+  auto ParseModRemainderExpr = [&](const std::string& rhs, size_t lhs_lanes,
+                                   VFetchIndexBound out_lane[4]) -> bool {
+    if (lhs_lanes != 1u) return false;
+    const size_t plus = rhs.find('+');
+    if (plus == std::string::npos || rhs.find('+', plus + 1) != std::string::npos) return false;
+    std::string t0 = rhs.substr(0, plus);
+    std::string t1 = rhs.substr(plus + 1);
+    trim_ws(t0);
+    trim_ws(t1);
+    auto MatchNegFloorMulMod = [&](const std::string& mul_term, const std::string& vid_term) -> bool {
+      size_t end_v = 0;
+      uint32_t vr = 0;
+      std::string vswz;
+      if (!ParseRegRef(vid_term, 0, end_v, vr, vswz) || end_v != vid_term.size() ||
+          vswz.size() != 1u) {
+        return false;
+      }
+      const int vc = SwzCharToComp(vswz[0]);
+      if (vc < 0 || !is_vid[vr][vc]) return false;
+      if (mul_term.empty() || mul_term[0] != '-') return false;
+      std::string rest = mul_term.substr(1);
+      trim_ws(rest);
+      const size_t star = rest.find('*');
+      if (star == std::string::npos || rest.find('*', star + 1) != std::string::npos) return false;
+      std::string p0 = rest.substr(0, star);
+      std::string p1 = rest.substr(star + 1);
+      trim_ws(p0);
+      trim_ws(p1);
+      size_t end_f = 0, end_m = 0;
+      uint32_t fr = 0, mr = 0;
+      std::string fswz, mswz;
+      bool mlit = false;
+      if (ParseRegRef(p0, 0, end_f, fr, fswz) && end_f == p0.size() &&
+          ParseConstScaleRef(p1, 0, end_m, lit_c, lit_valid, mlit, mr, mswz) &&
+          end_m == p1.size()) {
+      } else if (ParseConstScaleRef(p0, 0, end_m, lit_c, lit_valid, mlit, mr, mswz) &&
+                 end_m == p0.size() && ParseRegRef(p1, 0, end_f, fr, fswz) &&
+                 end_f == p1.size()) {
+      } else {
+        return false;
+      }
+      if (fswz.size() != 1u || mswz.size() != 1u) return false;
+      const int fc = SwzCharToComp(fswz[0]);
+      const int mc = SwzCharToComp(mswz[0]);
+      if (fc < 0 || mc < 0 || !is_floor_scaled[fr][fc]) return false;
+      VFetchIndexBound bd{};
+      bd.mode = 3u;
+      bd.bound_flags = 2u;
+      bd.literal_bias = 0.0f;
+      if (mlit) {
+        const float mv = lit_c[mr][mc];
+        if (!std::isfinite(mv) || mv < 1.0f || mv > 65536.0f) return false;
+        bd.bound_flags |= 1u;
+        bd.literal_scale = mv;
+      } else {
+        bd.const_reg = static_cast<uint16_t>(mr);
+        bd.const_comp = static_cast<uint8_t>(mc);
+      }
+      out_lane[0] = bd;
+      return true;
+    };
+    return MatchNegFloorMulMod(t0, t1) || MatchNegFloorMulMod(t1, t0);
+  };
   auto ParseMulScaleExpr = [&](const std::string& rhs, size_t lhs_lanes,
                                VFetchIndexBound out_lane[4]) -> bool {
     const size_t star = rhs.find('*');
@@ -1438,7 +1571,7 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
     for (size_t i = 0; i < lhs_lanes; ++i) {
       const int rc = SwzCharToComp(r_swz[i]);
       const int cc = SwzCharToComp(c_swz[i]);
-      if (rc < 0 || cc < 0 || !is_vid[r_reg][rc]) return false;
+      if (rc < 0 || cc < 0 || !(is_vid[r_reg][rc] || is_vid_biased[r_reg][rc])) return false;
       VFetchIndexBound bd{};
       if (is_lit) {
         const float sc = lit_c[c_reg][cc];
@@ -1496,7 +1629,12 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
           VFetchIndexBound bd{};
           if (ParseRegRef(line, q, reg_end, ir, iswz) && iswz.size() == 1u) {
             const int ic = SwzCharToComp(iswz[0]);
-            if (ic >= 0) bd = reg_bound[ir][ic];
+            if (ic >= 0) {
+              bd = reg_bound[ir][ic];
+              if (bd.mode == 0u && is_vid[ir][ic]) {
+                bd.mode = 4u;
+              }
+            }
           }
           if (slot_state[slot] == 0u) {
             out_bounds[slot] = bd;
@@ -1525,11 +1663,21 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
     if (line.compare(p, 3, "ps ") == 0 || line.compare(p, 3, "ps=") == 0) {
       VFetchIndexBound lane[4]{};
       ps_is_vid = false;
+      ps_is_vid_biased = false;
       ps_is_frac = false;
+      ps_is_floor_scaled = false;
       if (ParseMulScaleExpr(rhs, 1u, lane)) {
         ps_bound = lane[0];
       } else if (ParseFracAffineExpr(rhs, 1u, lane)) {
         ps_bound = lane[0];
+      } else if (ParseModRemainderExpr(rhs, 1u, lane)) {
+        ps_bound = lane[0];
+      } else if (ParseFloorScaledExpr(rhs, 1u, lane)) {
+        ps_bound = lane[0];
+        ps_is_floor_scaled = true;
+      } else if (ParseVidPlusSmallLitExpr(rhs, 1u)) {
+        ps_bound = VFetchIndexBound{};
+        ps_is_vid_biased = true;
       } else if (ParseFracUnaryExpr(rhs, 1u)) {
         ps_bound = VFetchIndexBound{};
         ps_is_frac = true;
@@ -1545,15 +1693,25 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
     if (ParseRegRef(line, p, lhs_end, dst_reg, dst_swz)) {
       VFetchIndexBound lane[4]{};
       bool lane_vid[4]{};
+      bool lane_vid_biased[4]{};
       bool lane_frac[4]{};
+      bool lane_floor_scaled[4]{};
       if (dst_swz.size() == 1u && rhs == "ps") {
         lane[0] = ps_bound;
         lane_vid[0] = ps_is_vid;
+        lane_vid_biased[0] = ps_is_vid_biased;
         lane_frac[0] = ps_is_frac;
+        lane_floor_scaled[0] = ps_is_floor_scaled;
       } else if (ParseMulScaleExpr(rhs, dst_swz.size(), lane)) {
         // populated
       } else if (ParseFracAffineExpr(rhs, dst_swz.size(), lane)) {
         // populated
+      } else if (ParseModRemainderExpr(rhs, dst_swz.size(), lane)) {
+        // populated
+      } else if (ParseFloorScaledExpr(rhs, dst_swz.size(), lane)) {
+        lane_floor_scaled[0] = true;
+      } else if (ParseVidPlusSmallLitExpr(rhs, dst_swz.size())) {
+        lane_vid_biased[0] = true;
       } else if (ParseFracUnaryExpr(rhs, dst_swz.size())) {
         lane_frac[0] = true;
       } else {
@@ -1567,7 +1725,9 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
             if (rc >= 0) {
               lane[i] = reg_bound[rr][rc];
               lane_vid[i] = is_vid[rr][rc];
+              lane_vid_biased[i] = is_vid_biased[rr][rc];
               lane_frac[i] = is_frac[rr][rc];
+              lane_floor_scaled[i] = is_floor_scaled[rr][rc];
             }
           }
         }
@@ -1577,7 +1737,9 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
         if (dc >= 0) {
           reg_bound[dst_reg][dc] = lane[i];
           is_vid[dst_reg][dc] = lane_vid[i];
+          is_vid_biased[dst_reg][dc] = lane_vid_biased[i];
           is_frac[dst_reg][dc] = lane_frac[i];
+          is_floor_scaled[dst_reg][dc] = lane_floor_scaled[i];
         }
       }
     }
@@ -1639,7 +1801,7 @@ void WriteShaderMeta(const std::filesystem::path& dxil_path, uint32_t max_const_
   std::ofstream mofs(meta_path, std::ios::binary | std::ios::trunc);
   if (mofs.is_open()) {
     const uint32_t count = static_cast<uint32_t>(std::min<size_t>(bounds.size(), 16u));
-    const uint32_t words[3] = {kShaderMetaMagicV3, max_const_bytes, count};
+    const uint32_t words[3] = {kShaderMetaMagicV5, max_const_bytes, count};
     mofs.write(reinterpret_cast<const char*>(words), sizeof(words));
     if (count > 0) {
       mofs.write(reinterpret_cast<const char*>(bounds.data()), count * sizeof(VFetchIndexBound));
@@ -1657,12 +1819,13 @@ bool ReadShaderMeta(const std::filesystem::path& dxil_path, uint32_t& out_max_co
   uint32_t words[2]{};
   if (!mifs.read(reinterpret_cast<char*>(words), sizeof(words))) return false;
   if (words[1] < 256u || words[1] > 4096u || (words[1] & 255u) != 0u) return false;
-  if (words[0] == kShaderMetaMagic || words[0] == kShaderMetaMagicV2) {
+  if (words[0] == kShaderMetaMagic || words[0] == kShaderMetaMagicV2 ||
+      words[0] == kShaderMetaMagicV3 || words[0] == kShaderMetaMagicV4) {
     if (expect_vfetch_bounds) return false;  // Upgrade vfetch .meta once from cached .hlsl
     out_max_const_bytes = words[1];
     return true;
   }
-  if (words[0] != kShaderMetaMagicV3) return false;
+  if (words[0] != kShaderMetaMagicV5) return false;
   uint32_t count = 0;
   if (!mifs.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
   if (count > 16u) return false;
@@ -1784,7 +1947,7 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
   }
   const uint64_t hash = XXH3_64bits(shader_data, size) ^
                         (is_pixel ? 0x50535F5245424C4Bull
-                                  : (uses_prog_vfetch ? 0x56535F5245425C49ull : 0x56535F5245424C47ull));
+                                  : (uses_prog_vfetch ? 0x56535F5245425C4Aull : 0x56535F5245424C47ull));
 
   {
     std::lock_guard<std::mutex> lock(cache_mutex_);
@@ -2888,7 +3051,7 @@ void EnqueueXenosShader(const uint8_t* sptr, uint32_t total, bool is_pixel,
   }
   const uint64_t hash = XXH3_64bits(sptr, total) ^
                         (is_pixel ? 0x50535F5245424C4Bull
-                                  : (uses_prog_vfetch ? 0x56535F5245425C49ull
+                                  : (uses_prog_vfetch ? 0x56535F5245425C4Aull
                                                       : 0x56535F5245424C47ull));
   if (!seen_hashes.insert(hash).second) return;
   const auto& cached_set = is_pixel ? cached_ps_hashes : cached_vs_hashes;

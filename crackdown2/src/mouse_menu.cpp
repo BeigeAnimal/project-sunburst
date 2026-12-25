@@ -4,6 +4,7 @@
 
 #include "generated/default/crackdown2_init.h"
 #include "cd2_log.h"
+#include "host_tuning.h"
 #include "kbm_input.h"
 #include "prompt_glyphs.h"
 #include "renderer/d3d12_backend.h"
@@ -919,7 +920,6 @@ std::atomic<int32_t> g_ctrl_box_vp_y{0};
 std::atomic<int32_t> g_ctrl_box_vp_w{1280};
 std::atomic<int32_t> g_ctrl_box_vp_h{720};
 std::atomic<int64_t> g_ctrl_box_last_render_ms{0};
-std::atomic<int64_t> g_ctrl_box_ground_veh_ms{0};
 std::atomic<uint8_t> g_ctrl_box_ctx{static_cast<uint8_t>(GameplayContext::kOnFoot)};
 thread_local bool g_in_host_gfx_call = false;
 }  // namespace
@@ -929,16 +929,6 @@ struct ScopedHostGfxFlag {
   ScopedHostGfxFlag() : prev(g_in_host_gfx_call) { g_in_host_gfx_call = true; }
   ~ScopedHostGfxFlag() { g_in_host_gfx_call = prev; }
 };
-
-// Free helper declarations exposed via mouse_menu.h
-bool IsControlsBoxGroundVehicle(int64_t max_age_ms) {
-  const int64_t t = g_ctrl_box_ground_veh_ms.load(std::memory_order_relaxed);
-  return t > 0 && (NowMs() - t) <= max_age_ms;
-}
-
-void ClearControlsBoxGroundVehicleLatch() {
-  g_ctrl_box_ground_veh_ms.store(0, std::memory_order_relaxed);
-}
 
 void MouseMenu::UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base) {
   std::lock_guard<std::mutex> lock(state_mtx_);
@@ -2226,6 +2216,7 @@ REX_HOOK_RAW(sub_828C4448) {
   crackdown2::MouseMenu::Instance().OnPauseScreenPreUpdate(ctx, base, ctx.r3.u32, inject_btns);
   crackdown2::MouseMenu::ScopedButtonEdge edge(base, inject_btns);
   __imp__sub_828C4448(ctx, base);
+  crackdown2::TickPendingCleanShutdown(ctx, base);
 }
 
 // sub_828915A0(CMap* map, bool force_snap): Tactical Map update (Pause Map & Drop Map).
@@ -2529,10 +2520,12 @@ REX_HOOK_RAW(sub_822EF5F0) {
             crackdown2::TryGetMovieVar(ctx, base, mv, "_root._visible", dummy_num, root_vis);
             crackdown2::TryGetMovieVar(ctx, base, mv, "_root._alpha", root_alpha, dummy_b);
           }
-          crackdown2::PromptGlyphSubmit subs[crackdown2::kMaxControlsBoxRows]{};
+          constexpr size_t kMaxControlsBoxSubmits = crackdown2::kMaxControlsBoxRows * 4u;
+          crackdown2::PromptGlyphSubmit subs[kMaxControlsBoxSubmits]{};
           size_t count = 0u;
           if (root_vis && root_alpha > 1.0) {
             for (size_t i = 0; i < crackdown2::kMaxControlsBoxRows; ++i) {
+              if (count >= kMaxControlsBoxSubmits) break;
               const auto& row = crackdown2::g_ctrl_box_rows[i];
               const int32_t frm = row.frame.load(std::memory_order_relaxed);
               if (frm <= 0 || !row.has_pos.load(std::memory_order_relaxed)) continue;
@@ -2551,6 +2544,64 @@ REX_HOOK_RAW(sub_822EF5F0) {
               const float alpha = std::clamp(
                   static_cast<float>((root_alpha / 100.0) * (row_alpha / 100.0)), 0.0f, 1.0f);
               if (!row_vis || alpha <= 0.01f) continue;
+
+              const float base_x =
+                  static_cast<float>(crackdown2::g_ctrl_box_vp_x.load(std::memory_order_relaxed)) +
+                  row.stage_x.load(std::memory_order_relaxed);
+              const float base_y =
+                  static_cast<float>(crackdown2::g_ctrl_box_vp_y.load(std::memory_order_relaxed)) +
+                  row.stage_y.load(std::memory_order_relaxed);
+
+              if (frm == 1) {  // RS (Sub-Target / Camera Look)
+                crackdown2::PromptGlyphSubmit g{};
+                g.filename = "mouse.png";
+                g.stage_x = base_x;
+                g.stage_y = base_y;
+                g.stage_size = 30.0f;
+                g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(0u);
+                g.alpha = alpha;
+                subs[count++] = g;
+                continue;
+              }
+              if (frm == 2) {  // LS (Move Agent / Steer): compact WASD inverted-T cluster
+                if (count + 4u <= kMaxControlsBoxSubmits) {
+                  static constexpr crackdown2::KbmAction kMoveActs[4] = {
+                      crackdown2::KbmAction::kMoveForward,
+                      crackdown2::KbmAction::kMoveLeft,
+                      crackdown2::KbmAction::kMoveBack,
+                      crackdown2::KbmAction::kMoveRight,
+                  };
+                  static constexpr float kDx[4] = {0.0f, -11.5f, 0.0f, 11.5f};
+                  static constexpr float kDy[4] = {-5.2f, 5.2f, 5.2f, 5.2f};
+                  const uint32_t tint = crackdown2::PromptGlyphs::TintForMenuXboxButton(0u);
+                  for (size_t k = 0; k < 4u; ++k) {
+                    const auto bind = crackdown2::KbmInput::Instance().GetBinding(kMoveActs[k]);
+                    crackdown2::PromptGlyphSubmit g{};
+                    g.filename = crackdown2::PromptGlyphs::FilenameForBinding(bind);
+                    g.stage_x = base_x + kDx[k];
+                    g.stage_y = base_y + kDy[k];
+                    g.stage_size = 14.5f;
+                    g.tint_rgba = tint;
+                    g.alpha = alpha;
+                    subs[count++] = g;
+                  }
+                }
+                continue;
+              }
+              if (frm == 11 || frm == 12 || frm == 13) {  // D-Pad Right / Left / 4-way
+                crackdown2::PromptGlyphSubmit g{};
+                g.filename = (frm == 11) ? "keyboard_arrow_right.png"
+                                         : (frm == 12 ? "keyboard_arrow_left.png"
+                                                      : "keyboard_arrows_horizontal.png");
+                g.stage_x = base_x;
+                g.stage_y = base_y;
+                g.stage_size = 28.0f;
+                g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(0u);
+                g.alpha = alpha;
+                subs[count++] = g;
+                continue;
+              }
+
               uint16_t mask = 0u;
               crackdown2::KbmAction act = crackdown2::KbmAction::kCount;
               if (frm == 3) {  // A
@@ -2561,11 +2612,12 @@ REX_HOOK_RAW(sub_822EF5F0) {
                 act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
                           ? crackdown2::KbmAction::kMoveForward
                           : crackdown2::KbmAction::kFire;
-              } else if (frm == 5) {  // LB (Fire Weapon on Tank / Reload on Foot / Descend in Heli)
+              } else if (frm == 5) {  // LB (Fire Weapon on Ground Veh/Turret / Reload on Foot / Descend in Heli)
                 mask = 0x0100u;  // soft orange tint
-                act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
+                act = (gctx == crackdown2::GameplayContext::kGroundVehicle ||
+                       gctx == crackdown2::GameplayContext::kTurret)
                           ? crackdown2::KbmAction::kFire
-                          : (gctx == crackdown2::GameplayContext::kHelicopterOrTurret
+                          : (gctx == crackdown2::GameplayContext::kHelicopter
                                  ? crackdown2::KbmAction::kCrouch
                                  : crackdown2::KbmAction::kReload);
               } else if (frm == 6) {  // LT
@@ -2573,14 +2625,17 @@ REX_HOOK_RAW(sub_822EF5F0) {
                 act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
                           ? crackdown2::KbmAction::kMoveBack
                           : crackdown2::KbmAction::kAimLockOn;
-              } else if (frm == 8) {  // B
+              } else if (frm == 7) {  // X (Swap Weapon / Deploy Vehicle Mine)
+                mask = crackdown2::kBtnX;
+                act = crackdown2::KbmAction::kSwapWeapon;
+              } else if (frm == 8) {  // B (Stick/Jump on ATV & Buggy, Hydraulics on SUV, Horn/Siren on Car/Tank)
                 mask = crackdown2::kBtnB;
                 act = (gctx == crackdown2::GameplayContext::kGroundVehicle)
                           ? crackdown2::KbmAction::kAimLockOn
                           : crackdown2::KbmAction::kMeleePickup;
-              } else if (frm == 9) {  // RB (Throw / Detonate Charge / Next Track)
+              } else if (frm == 9) {  // RB (Throw / Detonate Charge / Next Track / Heli Ascend)
                 mask = 0x0200u;  // soft orange tint
-                act = (gctx == crackdown2::GameplayContext::kHelicopterOrTurret)
+                act = (gctx == crackdown2::GameplayContext::kHelicopter)
                           ? crackdown2::KbmAction::kJump
                           : crackdown2::KbmAction::kGrenade;
               } else if (frm == 10) {  // Y
@@ -2597,10 +2652,8 @@ REX_HOOK_RAW(sub_822EF5F0) {
               }
               crackdown2::PromptGlyphSubmit g{};
               g.filename = fn;
-              g.stage_x = static_cast<float>(crackdown2::g_ctrl_box_vp_x.load(std::memory_order_relaxed)) +
-                          row.stage_x.load(std::memory_order_relaxed);
-              g.stage_y = static_cast<float>(crackdown2::g_ctrl_box_vp_y.load(std::memory_order_relaxed)) +
-                          row.stage_y.load(std::memory_order_relaxed);
+              g.stage_x = base_x;
+              g.stage_y = base_y;
               g.stage_size = sz;
               g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(mask);
               g.alpha = alpha;
@@ -2767,17 +2820,9 @@ REX_HOOK_RAW(sub_828D24C8) {
     crackdown2::g_ctrl_box_obj.store(hud_obj, std::memory_order_relaxed);
     crackdown2::g_ctrl_box_rows[ctrl_row_idx].frame.store(ctrl_icon_frame,
                                                           std::memory_order_relaxed);
-    if (ctrl_icon_frame == 3 || ctrl_icon_frame == 6) {
-      crackdown2::g_ctrl_box_ground_veh_ms.store(crackdown2::NowMs(),
-                                                 std::memory_order_relaxed);
-      crackdown2::g_ctrl_box_ctx.store(
-          static_cast<uint8_t>(crackdown2::GameplayContext::kGroundVehicle),
-          std::memory_order_relaxed);
-    } else if (prev_mv != mv) {
-      crackdown2::g_ctrl_box_ctx.store(
-          static_cast<uint8_t>(crackdown2::KbmInput::Instance().GetGameplayContext()),
-          std::memory_order_relaxed);
-    }
+    const auto live_ctx = crackdown2::KbmInput::Instance().GetGameplayContext();
+    crackdown2::g_ctrl_box_ctx.store(static_cast<uint8_t>(live_ctx),
+                                     std::memory_order_relaxed);
     const bool kbm = crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
     const uint32_t vtable = TraceLoad32(base, mv);
     if (kbm && vtable && TraceValidGuest(vtable + 68u)) {
@@ -2800,16 +2845,11 @@ REX_HOOK_RAW(sub_828D24C8) {
       crackdown2::ScopedHostGfxFlag host_guard;
       static std::atomic<int> s_box_logs{0};
       const bool log_probe = (s_box_logs.fetch_add(1, std::memory_order_relaxed) < 2);
-      bool box_has_ground = false;
+      const auto live_ctx = crackdown2::KbmInput::Instance().GetGameplayContext();
       for (size_t i = 0; i < crackdown2::kMaxControlsBoxRows; ++i) {
         auto& row = crackdown2::g_ctrl_box_rows[i];
         const int32_t frm = row.frame.load(std::memory_order_relaxed);
         if (frm <= 0) continue;
-        if (frm == 3 || frm == 6) {
-          box_has_ground = true;
-          crackdown2::g_ctrl_box_ground_veh_ms.store(crackdown2::NowMs(),
-                                                     std::memory_order_relaxed);
-        }
         char rp[64];
         double rx = 0.0, ry = 0.0, ix = 0.0, iy = 0.0, iw = 28.0, ih = 28.0, ra = 100.0;
         bool bv = false, rvis = true;
@@ -2847,11 +2887,8 @@ REX_HOOK_RAW(sub_828D24C8) {
         crackdown2::SetMovieBoolVar(ctx, base, mv, vp, !kbm, 0);
         crackdown2::SetMovieNumberVar(ctx, base, mv, ap, kbm ? 0.0 : 100.0, 0);
       }
-      if (box_has_ground) {
-        crackdown2::g_ctrl_box_ctx.store(
-            static_cast<uint8_t>(crackdown2::GameplayContext::kGroundVehicle),
-            std::memory_order_relaxed);
-      }
+      crackdown2::g_ctrl_box_ctx.store(static_cast<uint8_t>(live_ctx),
+                                       std::memory_order_relaxed);
     }
   }
 

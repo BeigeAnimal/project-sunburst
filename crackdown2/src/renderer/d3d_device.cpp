@@ -3617,7 +3617,7 @@ void NativeD3DDevice::SetVertexShaderConstantF(uint32_t device_addr, uint32_t st
   count = std::min(count, 256u - start_reg);
   const uint8_t* src = GuestVirtPtr(guest_base_, data_addr);
   const uint32_t dev = device_addr ? device_addr : device_guest_addr_;
-  if (D3D12Backend::Instance().phase_b_enabled()) {
+  if (phase_b_cached_) {
     if (dev) {
       std::memcpy(GuestVirtPtr(guest_base_, dev + CDeviceOffset::kVsConstants + start_reg * 16u),
                   src, count * 16u);
@@ -3648,7 +3648,7 @@ void NativeD3DDevice::SetPixelShaderConstantF(uint32_t device_addr, uint32_t sta
   count = std::min(count, 224u - start_reg);
   const uint8_t* src = GuestVirtPtr(guest_base_, data_addr);
   const uint32_t dev = device_addr ? device_addr : device_guest_addr_;
-  if (D3D12Backend::Instance().phase_b_enabled()) {
+  if (phase_b_cached_) {
     if (dev) {
       std::memcpy(GuestVirtPtr(guest_base_, dev + CDeviceOffset::kPsConstants + start_reg * 16u),
                   src, count * 16u);
@@ -4986,9 +4986,6 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
     ++stat_draws_no_shader_;
     return false;
   }
-  if (worker_cdev_active_) {
-    PublishVsProgVFetch(vertex_shader_, vs_sh->compiled->uses_programmable_vfetch);
-  }
   const CompiledShader* ps_compiled = nullptr;
   if (pixel_shader_ != 0) {
     GuestShader* ps_sh = GetOrDiscoverShader(pixel_shader_, true);
@@ -5000,6 +4997,9 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   }
 
   const GuestVertexDecl* decl = GetOrDiscoverVertexDecl(vertex_decl_);
+  if (worker_cdev_active_) {
+    PublishVsVFetchInfo(vertex_shader_, vertex_decl_, *vs_sh->compiled, decl);
+  }
   last_prepared_vs_ = vs_sh;
   last_prepared_decl_ = decl;
 
@@ -5940,7 +5940,8 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                                              uint32_t min_vtx_span,
                                              D3D12_GPU_VIRTUAL_ADDRESS override_s0_gpu,
                                              uint32_t override_s0_bytes,
-                                             uint32_t override_s0_stride) {
+                                             uint32_t override_s0_stride,
+                                             uint32_t first_vtx) {
   ++stat_vf_draws_;
   auto& backend = D3D12Backend::Instance();
   if (frame_vfetch_vb_frame_ != stat_swaps_) {
@@ -6058,13 +6059,14 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
   }
   bool used_stream[4] = {true, true, true, true};
   uint32_t stream_vtx_span[4] = {min_vtx_span, min_vtx_span, min_vtx_span, min_vtx_span};
+  uint32_t stream_first_vtx[4] = {0u, 0u, 0u, 0u};
   if (map_ptr) {
     used_stream[0] = used_stream[1] = used_stream[2] = used_stream[3] = false;
     for (uint32_t si = 0; si < map_ptr->count; ++si) {
       const auto& ms = map_ptr->slots[si];
       if (ms.valid && ms.stream < 4u) used_stream[ms.stream] = true;
     }
-    if (!vs.vfetch_bounds.empty() && min_vtx_span > 2u) {
+    if (!vs.vfetch_bounds.empty() && min_vtx_span > 0u) {
       auto ReadVsConstFloat = [&](uint32_t reg, uint32_t comp) -> float {
         if (reg >= 256u || comp >= 4u) return 0.0f;
         if (const uint8_t* dp = ActiveCDevicePtr()) {
@@ -6078,20 +6080,28 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
         return vs_const_f_[reg * 4u + comp];
       };
       uint32_t max_span[4]{};
+      uint32_t min_start[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
       for (uint32_t si = 0; si < map_ptr->count; ++si) {
         const auto& ms = map_ptr->slots[si];
         if (!ms.valid || ms.stream >= 4u) continue;
-        uint32_t eff = min_vtx_span;
+        uint32_t eff_max = min_vtx_span;
+        uint32_t eff_min = 0u;
         if (si < vs.vfetch_bounds.size()) {
           const auto& bd = vs.vfetch_bounds[si];
-          if (bd.mode == 1u || bd.mode == 2u) {
+          if (bd.mode == 4u) {
+            eff_max = min_vtx_span;
+            eff_min = first_vtx;
+          } else if (bd.mode == 1u || bd.mode == 2u) {
             const float scale =
                 (bd.mode == 1u) ? bd.literal_scale : ReadVsConstFloat(bd.const_reg, bd.const_comp);
             if (std::isfinite(scale) && scale > 0.0f && scale <= 1.0f) {
               const double max_idx =
                   static_cast<double>(min_vtx_span - 1u) * static_cast<double>(scale);
               const uint32_t bound_span = static_cast<uint32_t>(std::floor(max_idx + 1e-3)) + 2u;
-              eff = std::min(min_vtx_span, bound_span);
+              eff_max = std::min(min_vtx_span, bound_span);
+              const uint32_t lo = static_cast<uint32_t>(
+                  std::floor(static_cast<double>(first_vtx) * static_cast<double>(scale)));
+              eff_min = (lo > 1u) ? (lo - 1u) : 0u;
             }
           } else if (bd.mode == 3u) {
             const float a = (bd.bound_flags & 1u) ? bd.literal_scale
@@ -6099,18 +6109,21 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
             const float b = (bd.bound_flags & 2u) ? bd.literal_bias
                                                   : ReadVsConstFloat(bd.bias_reg, bd.bias_comp);
             if (std::isfinite(a) && std::isfinite(b) && a >= 0.0f && b >= 0.0f &&
-                (a + b) <= 1024.0f) {
+                (a + b) >= 1.0f && (a + b) <= 65536.0f) {
               const uint32_t bound_span =
                   static_cast<uint32_t>(std::floor(static_cast<double>(a) + b + 1e-3)) + 2u;
-              eff = std::min(min_vtx_span, bound_span);
+              eff_max = std::min(min_vtx_span, bound_span);
             }
+            eff_min = 0u;
           }
         }
-        if (eff > max_span[ms.stream]) max_span[ms.stream] = eff;
+        if (eff_max > max_span[ms.stream]) max_span[ms.stream] = eff_max;
+        if (eff_min < min_start[ms.stream]) min_start[ms.stream] = eff_min;
       }
       for (uint32_t s = 0; s < 4u; ++s) {
         if (used_stream[s]) {
           stream_vtx_span[s] = max_span[s];
+          stream_first_vtx[s] = (min_start[s] == UINT32_MAX) ? 0u : min_start[s];
         }
       }
     }
@@ -6126,12 +6139,20 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
     return nullptr;
   };
   auto InsertFrameVFetch = [&](uint32_t key, D3D12_GPU_VIRTUAL_ADDRESS addr, uint32_t sz,
-                               uint64_t sh, bool is_promoted) {
+                               uint64_t sh, bool is_promoted, bool preserve_larger = false) {
     constexpr uint32_t kMask = kFrameVFetchTableSize - 1u;
     const uint32_t start = (key * 2654435761u) >> 20;
     for (uint32_t p = 0; p < 16u; ++p) {
       auto& e = frame_vfetch_table_[(start + p) & kMask];
-      if (e.gen != frame_vfetch_gen_ || e.key == key) {
+      if (e.gen == frame_vfetch_gen_ && e.key == key) {
+        if ((e.is_promoted && !is_promoted && e.bytes > sz) ||
+            (preserve_larger && e.bytes > sz)) {
+          return;
+        }
+        e = {key, frame_vfetch_gen_, addr, sz, sh, is_promoted};
+        return;
+      }
+      if (e.gen != frame_vfetch_gen_) {
         e = {key, frame_vfetch_gen_, addr, sz, sh, is_promoted};
         return;
       }
@@ -6160,6 +6181,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
   };
   uint32_t stream_bytes[4]{};
   uint32_t stream_strides[4]{};
+  uint32_t stream_base_bytes[4]{};
   for (uint32_t s = 0; s < 4; ++s) {
     stream_strides[s] = streams_[s].stride;
     if (s == 0 && override_s0_gpu != 0) {
@@ -6200,7 +6222,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
           total_vb_bytes = (ReadBE32(guest_base_, streams_[s].vb_addr + 28) & 0x00FFFFFFu) * 4u;
         }
       }
-      const bool use_ov = (ov.ptr != nullptr && ov.first_vtx == 0u);
+      const bool use_ov = (ov.ptr != nullptr);
       if (use_ov || data_addr) {
         const uint32_t off = streams_[s].offset;
         const uint32_t min_span_bytes = stream_vtx_span[s] * streams_[s].stride;
@@ -6291,20 +6313,32 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                 const bool skip_unreadable =
                     (!entry.gpu_addr && entry.last_checked_frame == stat_swaps_);
                 if (!skip_unreadable) {
-                  if (IsHostRangeReadable(base_src, base_bytes)) {
-                    const uint32_t stg_align = (base_bytes >= 64u) ? 32u : 16u;
-                    auto stg = backend.AllocateUpload(base_bytes, stg_align, UploadTag::kVfStatic);
+                  uint32_t alloc_bytes = base_bytes;
+                  if (entry.gpu_addr != 0u) {
+                    const uint32_t max_phys_cap =
+                        std::min<uint32_t>(16u * 1024u * 1024u,
+                                           (base_phys < 0x20000000u) ? (0x20000000u - base_phys) : 0u) &
+                        ~3u;
+                    const uint32_t doubled = static_cast<uint32_t>(std::min<uint64_t>(
+                        static_cast<uint64_t>(entry.capacity) * 2ull, max_phys_cap)) & ~3u;
+                    if (doubled > alloc_bytes && IsHostRangeReadable(base_src, doubled)) {
+                      alloc_bytes = doubled;
+                    }
+                  }
+                  if (IsHostRangeReadable(base_src, alloc_bytes)) {
+                    const uint32_t stg_align = (alloc_bytes >= 64u) ? 32u : 16u;
+                    auto stg = backend.AllocateUpload(alloc_bytes, stg_align, UploadTag::kVfStatic);
                     if (stg.cpu_ptr) {
-                      CopySwap32(stg.cpu_ptr, base_src, base_bytes);
-                      if (AllocateStaticBuffer(cmd, base_bytes, stg.buffer, stg.offset, base_bytes,
+                      CopySwap32(stg.cpu_ptr, base_src, alloc_bytes);
+                      if (AllocateStaticBuffer(cmd, alloc_bytes, stg.buffer, stg.offset, alloc_bytes,
                                                entry.resource, entry.gpu_addr)) {
-                        stat_vf_bytes_ += base_bytes;
+                        stat_vf_bytes_ += alloc_bytes;
                         if (entry.data_addr != data_addr) {
                           static_vb_keys_by_addr_[data_addr].push_back(vb_key);
                         }
                         entry.data_addr = data_addr;
-                        entry.capacity = base_bytes;
-                        entry.content_hash = HashPhysPool(base_bytes);
+                        entry.capacity = alloc_bytes;
+                        entry.content_hash = HashPhysPool(alloc_bytes);
                         entry.created_frame = stat_swaps_;
                         entry.last_checked_frame = stat_swaps_;
                         entry.unchanged_frames = 0;
@@ -6322,21 +6356,67 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
             }
           }
           if (use_dynamic) {
-            const uint32_t dyn_cap = std::max(min_span_bytes, 4096u);
-            const uint32_t bytes = std::min(avail, dyn_cap) & ~3u;
+            uint32_t slice_vtx = stream_first_vtx[s];
+            uint32_t slice_base_bytes = 0u;
+            uint32_t dyn_avail = avail;
+            const uint8_t* dyn_src = vb_src;
+            if (use_ov) {
+              if (slice_vtx >= ov.first_vtx) {
+                const uint32_t rel_bytes = (slice_vtx - ov.first_vtx) * streams_[s].stride;
+                if (rel_bytes < ov.bytes) {
+                  dyn_src = ov.ptr + rel_bytes;
+                  dyn_avail = ov.bytes - rel_bytes;
+                  slice_base_bytes = slice_vtx * streams_[s].stride;
+                } else {
+                  dyn_avail = 0u;
+                }
+              } else {
+                // Defensive fallback if Phase B snapshot started after the required lower bound.
+                slice_vtx = 0u;
+                slice_base_bytes = 0u;
+                if (data_addr != 0u) {
+                  base_src = GuestGpuPtr(guest_base_, phys_base_, data_addr, known_virtual);
+                  dyn_src = base_src + off;
+                  dyn_avail = (total_vb_bytes > off) ? (total_vb_bytes - off)
+                                                     : (stream_vtx_span[s] * streams_[s].stride);
+                  if (!is_virt_addr) {
+                    const uint32_t phys_off = (data_addr + off) & 0x1FFFFFFFu;
+                    dyn_avail = (phys_off < 0x20000000u)
+                                    ? std::min(dyn_avail, 0x20000000u - phys_off)
+                                    : 0u;
+                  }
+                } else {
+                  dyn_avail = 0u;
+                }
+              }
+            } else {
+              slice_base_bytes = slice_vtx * streams_[s].stride;
+              if (slice_base_bytes > 0u && dyn_avail > slice_base_bytes) {
+                dyn_src += slice_base_bytes;
+                dyn_avail -= slice_base_bytes;
+              } else {
+                slice_vtx = 0u;
+                slice_base_bytes = 0u;
+              }
+            }
+            const uint32_t slice_verts =
+                (stream_vtx_span[s] > slice_vtx) ? (stream_vtx_span[s] - slice_vtx) : 1u;
+            const uint32_t slice_span_bytes = slice_verts * streams_[s].stride;
+            const uint32_t dyn_cap = std::max(slice_span_bytes, 4096u);
+            const uint32_t bytes = std::min(dyn_avail, dyn_cap) & ~3u;
             if (bytes >= 4u &&
-                (!is_virt_addr || known_virtual || IsHostRangeReadable(vb_src, bytes))) {
+                (!is_virt_addr || known_virtual || IsHostRangeReadable(dyn_src, bytes))) {
               auto HashDynSlice = [&](uint32_t len) -> uint64_t {
                 if (is_virt_addr) {
-                  if (len <= 4096u) return XXH3_64bits(vb_src, len);
-                  uint64_t h = XXH3_64bits(vb_src, std::min(len, 64u));
+                  if (len <= 4096u) return XXH3_64bits(dyn_src, len);
+                  uint64_t h = XXH3_64bits(dyn_src, std::min(len, 64u));
                   if (len > 128u) {
-                    h ^= XXH3_64bits(vb_src + len / 2u, 64u) * 0x9E3779B97F4A7C15ull;
-                    h ^= XXH3_64bits(vb_src + len - 64u, 64u) * 0xBF58476D1CE4E5B9ull;
+                    h ^= XXH3_64bits(dyn_src + len / 2u, 64u) * 0x9E3779B97F4A7C15ull;
+                    h ^= XXH3_64bits(dyn_src + len - 64u, 64u) * 0xBF58476D1CE4E5B9ull;
                   }
                   return h;
                 }
-                return SafePhysSliceHash(data_addr + off, vb_src, len);
+                return SafePhysSliceHash(data_addr + off + slice_base_bytes, dyn_src, len);
               };
               uint32_t memo_hash_len = 0;
               uint64_t memo_hash_val = 0;
@@ -6347,12 +6427,14 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                 memo_hash_val = h;
                 return h;
               };
-              const uint32_t fkey = data_addr + off;
+              const uint32_t fkey = data_addr + off + slice_base_bytes;
               FrameVFetchVb* fit = LookupFrameVFetch(fkey);
-              if (fit && fit->bytes >= bytes && fit->bytes <= avail &&
-                  (fit->is_promoted || fit->sample_hash == GetDynHash(fit->bytes))) {
+              if (fit && fit->bytes >= bytes &&
+                  (fit->is_promoted ||
+                   (fit->bytes <= dyn_avail && fit->sample_hash == GetDynHash(fit->bytes)))) {
                 gpu_addr = fit->gpu_addr;
                 stream_bytes[s] = fit->bytes;
+                stream_base_bytes[s] = slice_base_bytes;
               } else if (!is_virt_addr && bytes <= 4u * 1024u * 1024u) {
                 auto& hs = hot_vf_slice_cache_[HotVfSliceIndex(fkey)];
                 uint32_t sl_idx_plus_1 = (hs.idx_plus_1 != 0u && hs.key == fkey) ? hs.idx_plus_1 : 0u;
@@ -6362,19 +6444,38 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                   hs.idx_plus_1 = sl_idx_plus_1;
                 }
                 auto& sl = vfetch_slice_cache_.pool[sl_idx_plus_1 - 1u];
-                const bool size_ok = (sl.capacity >= bytes && sl.capacity <= avail);
+                const bool cap_covers = (sl.capacity >= bytes);
+                const bool size_ok = (cap_covers && sl.capacity <= dyn_avail);
                 const uint32_t check_bytes = size_ok ? sl.capacity : bytes;
                 const uint64_t check_period = (sl.unchanged_frames < 8u)
                                                   ? 1ull
                                                   : ((sl.unchanged_frames < 32u) ? 4ull : 8ull);
                 const bool promo_skip_hash =
-                    size_ok && sl.static_gpu_addr && sl.last_hash_check_frame != UINT64_MAX &&
+                    cap_covers && sl.static_gpu_addr && sl.last_hash_check_frame != UINT64_MAX &&
                     stat_swaps_ < sl.last_hash_check_frame + check_period;
                 if (promo_skip_hash) {
                   sl.last_seen_frame = stat_swaps_;
                   gpu_addr = sl.static_gpu_addr;
                   stream_bytes[s] = sl.capacity;
+                  stream_base_bytes[s] = slice_base_bytes;
                   InsertFrameVFetch(fkey, sl.static_gpu_addr, sl.capacity, sl.content_hash, true);
+                } else if (cap_covers && sl.capacity > dyn_avail) {
+                  // Smaller Phase B snapshot of a larger tracked/promoted slice: upload just
+                  // this draw's bytes without retiring, shrinking, or penalizing the larger entry.
+                  const uint32_t up_align = (bytes >= 64u) ? 32u : 16u;
+                  auto up = backend.AllocateUpload(bytes, up_align, UploadTag::kVfDyn);
+                  if (up.cpu_ptr) {
+                    CopySwap32(up.cpu_ptr, dyn_src, bytes);
+                    stat_vf_bytes_ += bytes;
+                    if (PerfLogEnabled()) {
+                      ++g_stutter.frame_dyn_vf;
+                      ++g_stutter.win_dyn_vf;
+                    }
+                    gpu_addr = up.gpu_addr;
+                    stream_bytes[s] = bytes;
+                    stream_base_bytes[s] = slice_base_bytes;
+                    InsertFrameVFetch(fkey, up.gpu_addr, bytes, GetDynHash(bytes), false, true);
+                  }
                 } else {
                   const uint64_t cur_h = GetDynHash(check_bytes);
                   if (size_ok && sl.static_gpu_addr && cur_h == sl.content_hash) {
@@ -6389,6 +6490,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                     sl.last_hash_check_frame = stat_swaps_ + stagger;
                     gpu_addr = sl.static_gpu_addr;
                     stream_bytes[s] = sl.capacity;
+                    stream_base_bytes[s] = slice_base_bytes;
                     InsertFrameVFetch(fkey, sl.static_gpu_addr, sl.capacity, cur_h, true);
                   } else {
                     const bool matched_prev =
@@ -6409,7 +6511,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                       if (sl.changes == 0u && sl.last_seen_frame != UINT64_MAX &&
                           sl.capacity > 0u && bytes > sl.capacity) {
                         const uint32_t max_safe =
-                            std::min<uint32_t>(avail, 4u * 1024u * 1024u) & ~3u;
+                            std::min<uint32_t>(dyn_avail, 4u * 1024u * 1024u) & ~3u;
                         const uint32_t doubled = static_cast<uint32_t>(std::min<uint64_t>(
                             static_cast<uint64_t>(sl.capacity) * 2ull, max_safe));
                         if (doubled > new_cap) new_cap = doubled & ~3u;
@@ -6423,12 +6525,12 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
 
                     // Avoid uploading doubled padding for mutating dynamic slices; keep doubled
                     // uploads only for growing non-mutating slices (sl.changes == 0) to stop O(N^2).
-                    const bool use_cap_up = (sl.changes == 0u) && (sl.capacity <= avail);
+                    const bool use_cap_up = (sl.changes == 0u) && (sl.capacity <= dyn_avail);
                     const uint32_t up_bytes = use_cap_up ? sl.capacity : bytes;
                     const uint32_t up_align = (up_bytes >= 64u) ? 32u : 16u;
                     auto up = backend.AllocateUpload(up_bytes, up_align, UploadTag::kVfDyn);
                     if (up.cpu_ptr) {
-                      CopySwap32(up.cpu_ptr, vb_src, up_bytes);
+                      CopySwap32(up.cpu_ptr, dyn_src, up_bytes);
                       stat_vf_bytes_ += up_bytes;
                       if (PerfLogEnabled()) {
                         ++g_stutter.frame_dyn_vf;
@@ -6436,6 +6538,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                       }
                       gpu_addr = up.gpu_addr;
                       stream_bytes[s] = up_bytes;
+                      stream_base_bytes[s] = slice_base_bytes;
 
                       // Progressive cooldown allows previously mutated slices that stabilize to
                       // re-promote to DEFAULT-heap VRAM while preventing thrashing.
@@ -6493,7 +6596,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                 const uint32_t up_align = (bytes >= 64u) ? 32u : 16u;
                 auto up = backend.AllocateUpload(bytes, up_align, UploadTag::kVfDyn);
                 if (up.cpu_ptr) {
-                  CopySwap32(up.cpu_ptr, vb_src, bytes);
+                  CopySwap32(up.cpu_ptr, dyn_src, bytes);
                   stat_vf_bytes_ += bytes;
                   if (PerfLogEnabled()) {
                     ++g_stutter.frame_dyn_vf;
@@ -6501,6 +6604,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
                   }
                   gpu_addr = up.gpu_addr;
                   stream_bytes[s] = bytes;
+                  stream_base_bytes[s] = slice_base_bytes;
                   InsertFrameVFetch(fkey, up.gpu_addr, bytes, sh, false);
                 }
               }
@@ -6515,7 +6619,7 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
     }
   }
 
-  uint32_t vfetch_cb[64]{};
+  uint32_t vfetch_cb[68]{};
   if (map_ptr) {
     for (uint32_t si = 0; si < map_ptr->count; ++si) {
       const auto& ms = map_ptr->slots[si];
@@ -6525,6 +6629,9 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
       vfetch_cb[si * 4 + 2] = stream_strides[ms.stream];
       vfetch_cb[si * 4 + 3] = stream_bytes[ms.stream];
     }
+  }
+  for (uint32_t s = 0; s < 4u; ++s) {
+    vfetch_cb[64u + s] = stream_base_bytes[s];
   }
   D3D12_GPU_VIRTUAL_ADDRESS vf_gpu_addr = 0;
   {
@@ -6607,7 +6714,8 @@ void NativeD3DDevice::DrawVerticesLocked(uint32_t device_addr, uint32_t prim_typ
   const bool prog_vfetch = (vs_sh_vf && vs_sh_vf->compiled && vs_sh_vf->compiled->uses_programmable_vfetch);
 
   if (prog_vfetch) {
-    BindProgrammableVFetch(cmd, *vs_sh_vf->compiled, decl, start_vertex + vertex_count);
+    BindProgrammableVFetch(cmd, *vs_sh_vf->compiled, decl, start_vertex + vertex_count, 0, 0, 0,
+                           start_vertex);
   } else {
     bool decl_uses_stream[4] = {true, true, true, true};
     if (decl && !decl->elements.empty()) {
@@ -6909,7 +7017,7 @@ void NativeD3DDevice::DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t p
 
   int32_t draw_base_vertex = base_vertex;
   if (prog_vfetch) {
-    BindProgrammableVFetch(cmd, *vs_sh_vf->compiled, decl, vtx_span);
+    BindProgrammableVFetch(cmd, *vs_sh_vf->compiled, decl, vtx_span, 0, 0, 0, first_vtx);
   } else {
     struct ResolvedStream {
       bool active = false;
@@ -10392,7 +10500,7 @@ void NativeD3DDevice::EnsurePhaseBInitialized() {
   auto& backend = D3D12Backend::Instance();
   if (!backend.phase_b_enabled()) return;
   if (!dyn_ring_.Init()) {
-    REXLOG_WARN("NativeD3DDevice: failed to allocate GuestDynRing (32 MB)");
+    REXLOG_WARN("NativeD3DDevice: failed to allocate GuestDynRing (64 MB)");
   }
   if (device_guest_addr_ && guest_base_) {
     std::memcpy(worker_cdev_buf_, guest_base_ + device_guest_addr_, CDeviceOffset::kSize);
@@ -10400,6 +10508,7 @@ void NativeD3DDevice::EnsurePhaseBInitialized() {
   backend.SetDevPacketHandler([this](const CmdPacketHeader& hdr, const uint8_t* payload) {
     ExecuteWorkerPacket(hdr, payload);
   });
+  phase_b_cached_ = true;
   phase_b_hook_installed_ = true;
 }
 
@@ -10436,19 +10545,314 @@ bool NativeD3DDevice::IsDynamicPhysAddr(uint32_t addr) const {
   return false;
 }
 
-void NativeD3DDevice::PublishVsProgVFetch(uint32_t vs_addr, bool prog_vfetch) {
-  if (!vs_addr) return;
-  const size_t idx = static_cast<size_t>((vs_addr * 2654435761u) >> 23) & (kVsProgVfSlots - 1u);
-  const uint64_t val = (static_cast<uint64_t>(vs_addr) << 1) | (prog_vfetch ? 1ull : 0ull);
-  guest_vs_prog_vfetch_[idx].store(val, std::memory_order_relaxed);
+bool NativeD3DDevice::ComputeGuestVFetchStreamSlice(const GuestStreamBound& b, uint32_t first_in,
+                                                    uint32_t span_in, const uint8_t* guest_base,
+                                                    uint32_t dev_addr, uint32_t& out_fv,
+                                                    uint32_t& out_cnt) {
+  if (b.mode == 4u) return false;
+  if (b.mode == 1u) {
+    out_fv = first_in;
+    out_cnt = (span_in > first_in) ? (span_in - first_in) : 1u;
+    return true;
+  }
+  if (b.mode == 2u) {
+    float min_s = b.min_scale;
+    float max_s = b.max_scale;
+    bool ok = true;
+    if ((b.bound_flags & 1u) != 0u) {
+      if (dev_addr != 0u && guest_base != nullptr) {
+        const uint32_t raw =
+            ReadBE32(guest_base, dev_addr + CDeviceOffset::kVsConstants +
+                                     b.const_reg * 16u + b.const_comp * 4u);
+        float cs = 0.0f;
+        std::memcpy(&cs, &raw, 4);
+        if (std::isfinite(cs) && cs > 0.0f && cs <= 1.0f) {
+          min_s = std::min(min_s, cs);
+          max_s = std::max(max_s, cs);
+        } else {
+          ok = false;
+        }
+      } else {
+        ok = false;
+      }
+    }
+    if (ok && min_s > 0.0f && max_s >= min_s) {
+      const uint32_t lo = static_cast<uint32_t>(
+          std::floor(static_cast<double>(first_in) * static_cast<double>(min_s)));
+      out_fv = (lo > 1u) ? (lo - 1u) : 0u;
+      const uint32_t hi = std::min(
+          span_in,
+          static_cast<uint32_t>(
+              std::floor(static_cast<double>(span_in > 0u ? (span_in - 1u) : 0u) *
+                             static_cast<double>(max_s) +
+                         1e-3)) +
+              2u);
+      out_cnt = (hi > out_fv) ? (hi - out_fv) : 1u;
+      return true;
+    }
+    out_fv = 0u;
+    out_cnt = span_in;
+    return true;
+  }
+  if (b.mode == 3u) {
+    auto ReadConstF = [&](uint16_t reg, uint8_t comp) -> float {
+      if (!dev_addr || !guest_base || reg >= 256u || comp >= 4u) return -1.0f;
+      const uint32_t raw =
+          ReadBE32(guest_base, dev_addr + CDeviceOffset::kVsConstants + reg * 16u + comp * 4u);
+      float v = 0.0f;
+      std::memcpy(&v, &raw, 4);
+      return v;
+    };
+    const float a = ((b.bound_flags & 1u) != 0u) ? b.min_scale : ReadConstF(b.const_reg, b.const_comp);
+    const float bval =
+        ((b.bound_flags & 2u) != 0u) ? b.max_scale : ReadConstF(b.bias_reg, b.bias_comp);
+    if (std::isfinite(a) && std::isfinite(bval) && a >= 0.0f && bval >= 0.0f &&
+        (a + bval) >= 1.0f && (a + bval) <= 65536.0f) {
+      out_fv = 0u;
+      out_cnt = std::min(
+          span_in,
+          static_cast<uint32_t>(std::floor(static_cast<double>(a) + bval + 1e-3)) + 2u);
+      return true;
+    }
+    out_fv = 0u;
+    out_cnt = span_in;
+    return true;
+  }
+  out_fv = 0u;
+  out_cnt = span_in;
+  return true;
 }
 
-int NativeD3DDevice::QueryVsProgVFetch(uint32_t vs_addr) const {
-  if (!vs_addr) return -1;
-  const size_t idx = static_cast<size_t>((vs_addr * 2654435761u) >> 23) & (kVsProgVfSlots - 1u);
-  const uint64_t val = guest_vs_prog_vfetch_[idx].load(std::memory_order_relaxed);
-  if ((val >> 1) == vs_addr) return static_cast<int>(val & 1ull);
-  return -1;
+void NativeD3DDevice::PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr,
+                                          const CompiledShader& vs,
+                                          const GuestVertexDecl* decl) {
+  if (!vs_addr) return;
+  const uint64_t key = (static_cast<uint64_t>(vs_addr) << 32) | decl_addr;
+  const uint64_t chash = vs.hash ^ (decl ? (decl->hash * 0x9E3779B97F4A7C15ull) : 0ull);
+  if (last_published_vf_key_ == key && last_published_vf_hash_ == chash) return;
+
+  const size_t start =
+      static_cast<size_t>(((vs_addr ^ (decl_addr * 0x9E3779B1u)) * 2654435761u) >> 22) &
+      (kVsProgVfSlots - 1u);
+  size_t target = start;
+  for (size_t p = 0; p < 4u; ++p) {
+    const size_t idx = (start + p) & (kVsProgVfSlots - 1u);
+    auto& slot = guest_vs_vfetch_slots_[idx];
+    const uint32_t seq = slot.seq.load(std::memory_order_relaxed);
+    if (seq != 0u && slot.key == key && slot.content_hash == chash) {
+      last_published_vf_key_ = key;
+      last_published_vf_hash_ = chash;
+      return;
+    }
+    if (seq == 0u || slot.key == key) {
+      target = idx;
+      break;
+    }
+  }
+
+  GuestStreamBound st[4]{};
+  if (!vs.uses_programmable_vfetch) {
+    for (uint32_t s = 0; s < 4u; ++s) st[s].mode = 1u;
+  } else if (decl && !decl->elements.empty() && !vs.vfetch_slots.empty() &&
+             !vs.vfetch_bounds.empty()) {
+    uint32_t slot_count_s[4]{};
+    bool all_direct[4] = {true, true, true, true};
+    bool all_scale[4] = {true, true, true, true};
+    bool has_const[4]{};
+    uint16_t s_creg[4]{};
+    uint8_t s_ccomp[4]{};
+    float s_min_s[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float s_max_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool all_m3[4] = {true, true, true, true};
+    bool all_m3_lit[4] = {true, true, true, true};
+    float s_m3_max_sum[4]{};
+    bool s_m3_first[4] = {true, true, true, true};
+    uint8_t s_m3_flags[4]{};
+    uint16_t s_m3_creg[4]{}, s_m3_breg[4]{};
+    uint8_t s_m3_ccomp[4]{}, s_m3_bcomp[4]{};
+    float s_m3_lita[4]{}, s_m3_litb[4]{};
+
+    const size_t nslots = std::min<size_t>(vs.vfetch_slots.size(), 16u);
+    int8_t slot_stream[16]{};
+    for (size_t i = 0; i < 16u; ++i) slot_stream[i] = -1;
+
+    for (size_t si = 0; si < nslots; ++si) {
+      const auto& vfs = vs.vfetch_slots[si];
+      uint32_t s = 4u;
+      for (const auto& e : decl->elements) {
+        if (e.usage == vfs.usage && e.usage_index == vfs.usage_index) {
+          if (e.stream < 4u) s = e.stream;
+          break;
+        }
+      }
+      if (s >= 4u) continue;
+      slot_stream[si] = static_cast<int8_t>(s);
+      ++slot_count_s[s];
+      if (si >= vs.vfetch_bounds.size()) {
+        all_direct[s] = false;
+        all_scale[s] = false;
+        all_m3[s] = false;
+        continue;
+      }
+      const auto& bd = vs.vfetch_bounds[si];
+      if (bd.mode == 4u) {
+        s_min_s[s] = std::min(s_min_s[s], 1.0f);
+        s_max_s[s] = std::max(s_max_s[s], 1.0f);
+        all_m3[s] = false;
+      } else if (bd.mode == 1u && std::isfinite(bd.literal_scale) && bd.literal_scale > 0.0f &&
+                 bd.literal_scale <= 1.0f) {
+        all_direct[s] = false;
+        s_min_s[s] = std::min(s_min_s[s], bd.literal_scale);
+        s_max_s[s] = std::max(s_max_s[s], bd.literal_scale);
+        all_m3[s] = false;
+      } else if (bd.mode == 2u && bd.const_reg < 256u && bd.const_comp < 4u) {
+        all_direct[s] = false;
+        all_m3[s] = false;
+        if (!has_const[s]) {
+          has_const[s] = true;
+          s_creg[s] = bd.const_reg;
+          s_ccomp[s] = bd.const_comp;
+        } else if (s_creg[s] != bd.const_reg || s_ccomp[s] != bd.const_comp) {
+          all_scale[s] = false;
+        }
+      } else if (bd.mode == 3u) {
+        all_direct[s] = false;
+        all_scale[s] = false;
+        const bool lit_a = (bd.bound_flags & 1u) != 0u;
+        const bool lit_b = (bd.bound_flags & 2u) != 0u;
+        if (lit_a && (!std::isfinite(bd.literal_scale) || bd.literal_scale < 0.0f)) {
+          all_m3[s] = false;
+        } else if (lit_b && (!std::isfinite(bd.literal_bias) || bd.literal_bias < 0.0f)) {
+          all_m3[s] = false;
+        } else {
+          if (lit_a && lit_b) {
+            s_m3_max_sum[s] = std::max(s_m3_max_sum[s], bd.literal_scale + bd.literal_bias);
+          } else {
+            all_m3_lit[s] = false;
+          }
+          if (s_m3_first[s]) {
+            s_m3_first[s] = false;
+            s_m3_flags[s] = bd.bound_flags;
+            s_m3_creg[s] = bd.const_reg;
+            s_m3_ccomp[s] = bd.const_comp;
+            s_m3_breg[s] = bd.bias_reg;
+            s_m3_bcomp[s] = bd.bias_comp;
+            s_m3_lita[s] = bd.literal_scale;
+            s_m3_litb[s] = bd.literal_bias;
+          } else if (s_m3_flags[s] != bd.bound_flags || s_m3_creg[s] != bd.const_reg ||
+                     s_m3_ccomp[s] != bd.const_comp || s_m3_breg[s] != bd.bias_reg ||
+                     s_m3_bcomp[s] != bd.bias_comp ||
+                     (lit_a && s_m3_lita[s] != bd.literal_scale) ||
+                     (lit_b && s_m3_litb[s] != bd.literal_bias)) {
+            if (!all_m3_lit[s]) all_m3[s] = false;
+          }
+        }
+      } else {
+        all_direct[s] = false;
+        all_scale[s] = false;
+        all_m3[s] = false;
+      }
+    }
+
+    bool any_sm0 = false;
+    for (uint32_t s = 0; s < 4u; ++s) {
+      if (slot_count_s[s] == 0u) {
+        st[s].mode = 4u;
+      } else if (all_direct[s]) {
+        st[s].mode = 1u;
+      } else if (all_scale[s] && (has_const[s] || (s_min_s[s] > 0.0f && s_max_s[s] >= s_min_s[s]))) {
+        st[s].mode = 2u;
+        st[s].bound_flags = has_const[s] ? 1u : 0u;
+        st[s].const_reg = s_creg[s];
+        st[s].const_comp = s_ccomp[s];
+        st[s].min_scale = s_min_s[s];
+        st[s].max_scale = s_max_s[s];
+      } else if (all_m3[s] && all_m3_lit[s] && s_m3_max_sum[s] >= 1.0f &&
+                 s_m3_max_sum[s] <= 65536.0f) {
+        st[s].mode = 3u;
+        st[s].bound_flags = 3u;
+        st[s].min_scale = s_m3_max_sum[s];
+        st[s].max_scale = 0.0f;
+      } else if (all_m3[s] && !s_m3_first[s]) {
+        st[s].mode = 3u;
+        st[s].bound_flags = s_m3_flags[s];
+        st[s].const_reg = s_m3_creg[s];
+        st[s].const_comp = s_m3_ccomp[s];
+        st[s].bias_reg = s_m3_breg[s];
+        st[s].bias_comp = s_m3_bcomp[s];
+        st[s].min_scale = s_m3_lita[s];
+        st[s].max_scale = s_m3_litb[s];
+      } else {
+        st[s].mode = 0u;
+        any_sm0 = true;
+      }
+    }
+
+    if (any_sm0) {
+      static std::array<std::atomic<uint64_t>, 16> s_sm0_logged{};
+      for (auto& lslot : s_sm0_logged) {
+        uint64_t cur = lslot.load(std::memory_order_relaxed);
+        if (cur == key) break;
+        if (cur == 0ull && lslot.compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
+          char bbuf[224]{};
+          size_t boff = 0;
+          for (size_t i = 0; i < vs.vfetch_bounds.size() && boff + 28 < sizeof(bbuf); ++i) {
+            const auto& bd = vs.vfetch_bounds[i];
+            boff += static_cast<size_t>(std::snprintf(
+                bbuf + boff, sizeof(bbuf) - boff, "%s%zu(s%d):m%u(f%u,r%u.%u,%.2f)",
+                i ? " " : "", i, (i < 16u) ? static_cast<int>(slot_stream[i]) : -1, bd.mode,
+                bd.bound_flags, bd.const_reg, bd.const_comp, bd.literal_scale));
+          }
+          REXLOG_INFO("NativeD3DDevice [vf_sm0]: vs=0x{:08X} decl=0x{:08X} hash={:016X} n={} [{}]",
+                      vs_addr, decl_addr, vs.hash, vs.vfetch_bounds.size(), bbuf);
+          break;
+        }
+      }
+    }
+  } else {
+    for (uint32_t s = 0; s < 4u; ++s) st[s].mode = 0u;
+  }
+
+  auto& slot = guest_vs_vfetch_slots_[target];
+  const uint32_t s0 = slot.seq.load(std::memory_order_relaxed);
+  slot.seq.store(s0 + 1u, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  slot.key = key;
+  slot.content_hash = chash;
+  slot.prog_vfetch = vs.uses_programmable_vfetch ? 1u : 0u;
+  for (uint32_t s = 0; s < 4u; ++s) slot.stream[s] = st[s];
+  slot.seq.store(s0 + 2u, std::memory_order_release);
+  last_published_vf_key_ = key;
+  last_published_vf_hash_ = chash;
+}
+
+NativeD3DDevice::GuestVsVFetchInfo NativeD3DDevice::QueryVsVFetchInfo(uint32_t vs_addr,
+                                                                      uint32_t decl_addr) const {
+  GuestVsVFetchInfo info{};
+  if (!vs_addr) return info;
+  const uint64_t target_key = (static_cast<uint64_t>(vs_addr) << 32) | decl_addr;
+  const size_t start =
+      static_cast<size_t>(((vs_addr ^ (decl_addr * 0x9E3779B1u)) * 2654435761u) >> 22) &
+      (kVsProgVfSlots - 1u);
+  for (size_t p = 0; p < 4u; ++p) {
+    const size_t idx = (start + p) & (kVsProgVfSlots - 1u);
+    const auto& slot = guest_vs_vfetch_slots_[idx];
+    const uint32_t s0 = slot.seq.load(std::memory_order_acquire);
+    if (s0 == 0u) return info;
+    if ((s0 & 1u) != 0u) continue;
+    const uint64_t k = slot.key;
+    const uint8_t pf = slot.prog_vfetch;
+    GuestStreamBound st[4];
+    for (uint32_t s = 0; s < 4u; ++s) st[s] = slot.stream[s];
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (slot.seq.load(std::memory_order_relaxed) == s0 && k == target_key) {
+      info.valid = true;
+      info.prog_vfetch = (pf != 0u);
+      for (uint32_t s = 0; s < 4u; ++s) info.stream[s] = st[s];
+      return info;
+    }
+  }
+  return info;
 }
 
 bool NativeD3DDevice::QueryGuestSurfDims(uint32_t surf_addr, GuestSurfMeta& out) {
@@ -10743,8 +11147,10 @@ void NativeD3DDevice::SnapshotGuestDrawVertices(uint32_t device_addr, uint32_t p
 
   const uint32_t live_vs =
       device_guest_addr_ ? ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVertexShader) : 0u;
-  const int vs_vf = live_vs ? QueryVsProgVFetch(live_vs) : -1;
-  const bool slice_from_start = (vs_vf == 0) && (start_vertex > 0u);
+  const uint32_t live_decl =
+      device_guest_addr_ ? ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVertexDecl) : 0u;
+  const GuestVsVFetchInfo vs_info =
+      live_vs ? QueryVsVFetchInfo(live_vs, live_decl) : GuestVsVFetchInfo{};
 
   CmdDevDraw p{};
   p.prim_type = prim_type;
@@ -10766,8 +11172,19 @@ void NativeD3DDevice::SnapshotGuestDrawVertices(uint32_t device_addr, uint32_t p
     p.vb_meta_mask |= static_cast<uint8_t>(1u << s);
     if (!known_virt && !IsDynamicPhysAddr(data_addr)) continue;
 
-    const uint32_t first_v = slice_from_start ? start_vertex : 0u;
-    const uint32_t count_v = slice_from_start ? vertex_count : (start_vertex + vertex_count);
+    uint32_t first_v = 0u;
+    uint32_t count_v = start_vertex + vertex_count;
+    if (vs_info.valid && !vs_info.prog_vfetch) {
+      first_v = start_vertex;
+      count_v = vertex_count;
+    } else if (vs_info.valid && vs_info.prog_vfetch) {
+      if (!ComputeGuestVFetchStreamSlice(vs_info.stream[s], start_vertex,
+                                         start_vertex + vertex_count, guest_base_,
+                                         device_guest_addr_, first_v, count_v)) {
+        continue;
+      }
+    }
+
     const uint32_t base_off = sb.offset + first_v * sb.stride;
     uint64_t need64 = static_cast<uint64_t>(count_v) * sb.stride;
     uint64_t avail = (total_bytes > base_off) ? static_cast<uint64_t>(total_bytes - base_off) : need64;
@@ -10777,6 +11194,29 @@ void NativeD3DDevice::SnapshotGuestDrawVertices(uint32_t device_addr, uint32_t p
     }
     const uint64_t copy64 = std::min<uint64_t>(need64, avail);
     if (copy64 == 0ull) continue;
+    if (copy64 >= 262144ull) {
+      static std::array<std::atomic<uint64_t>, 16> s_big_dv_keys{};
+      const uint64_t dkey =
+          (static_cast<uint64_t>(live_vs) << 32) ^
+          (static_cast<uint64_t>(sb.stride) << 16) ^
+          (static_cast<uint64_t>(vs_info.stream[s].mode) << 8) ^
+          (static_cast<uint64_t>(s) << 2) ^
+          (static_cast<uint64_t>(vs_info.valid ? 1u : 0u) << 1) ^
+          (vs_info.prog_vfetch ? 1ull : 0ull);
+      for (auto& slot : s_big_dv_keys) {
+        uint64_t cur = slot.load(std::memory_order_relaxed);
+        if (cur == dkey) break;
+        if (cur == 0ull && slot.compare_exchange_strong(cur, dkey, std::memory_order_relaxed)) {
+          REXLOG_INFO(
+              "NativeD3DDevice [snap_dv_big]: vs=0x{:08X} decl=0x{:08X} valid={} prog_vf={} "
+              "sm={} s={} stride={} start_v={} count_v={} fv={} cv={} bytes={} KB",
+              live_vs, live_decl, vs_info.valid ? 1 : 0, vs_info.prog_vfetch ? 1 : 0,
+              vs_info.stream[s].mode, s, sb.stride, start_vertex, vertex_count, first_v,
+              count_v, copy64 / 1024ull);
+          break;
+        }
+      }
+    }
     if (copy64 > 8ull * 1024ull * 1024ull) {
       need_fallback = true;
       break;
@@ -10846,25 +11286,57 @@ void NativeD3DDevice::SnapshotGuestDrawIndexedVertices(uint32_t device_addr, uin
   }
 
   uint32_t first_vtx = 0u, vtx_span = 0u, dyn_vtx_count = 0u;
-  bool can_slice_first = false;
+  GuestVsVFetchInfo vs_info{};
   if (any_dyn_vb) {
     const uint8_t* ib_src = GuestGpuPtr(guest_base_, phys_base_, ib_data, ib_known_virt);
-    const uint32_t cut_val = is_32 ? 0xFFFFFFFFu : 0xFFFFu;
     uint32_t min_vtx = UINT32_MAX, max_vtx = 0u;
-    for (uint32_t i = start_index; i < start_index + index_count; ++i) {
-      uint32_t v = 0u;
-      if (is_32) {
-        uint32_t raw = 0;
-        std::memcpy(&raw, ib_src + static_cast<size_t>(i) * 4u, 4u);
-        v = BSwap32(raw);
-      } else {
-        uint16_t raw = 0;
-        std::memcpy(&raw, ib_src + static_cast<size_t>(i) * 2u, 2u);
-        v = BSwap16(raw);
+    if (!is_32) {
+      const uint8_t* p = ib_src + static_cast<size_t>(start_index) * 2u;
+      uint32_t rem = index_count;
+      if (rem >= 16u) {
+        const __m256i bswap = _mm256_setr_epi8(
+            1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+            1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        const __m256i vcut = _mm256_set1_epi16(static_cast<short>(0xFFFFu));
+        __m256i vmin = vcut;
+        __m256i vmax = _mm256_setzero_si256();
+        while (rem >= 16u) {
+          const __m256i v = _mm256_shuffle_epi8(
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), bswap);
+          const __m256i is_cut = _mm256_cmpeq_epi16(v, vcut);
+          vmin = _mm256_min_epu16(vmin, v);
+          vmax = _mm256_max_epu16(vmax, _mm256_andnot_si256(is_cut, v));
+          p += 32;
+          rem -= 16u;
+        }
+        alignas(32) uint16_t lo_arr[16], hi_arr[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lo_arr), vmin);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(hi_arr), vmax);
+        for (int k = 0; k < 16; ++k) {
+          if (lo_arr[k] < min_vtx) min_vtx = lo_arr[k];
+          if (hi_arr[k] > max_vtx) max_vtx = hi_arr[k];
+        }
       }
-      if (v != cut_val) {
-        if (v < min_vtx) min_vtx = v;
-        if (v > max_vtx) max_vtx = v;
+      while (rem-- > 0u) {
+        uint16_t raw = 0;
+        std::memcpy(&raw, p, 2u);
+        p += 2;
+        const uint32_t v = BSwap16(raw);
+        if (v != 0xFFFFu) {
+          if (v < min_vtx) min_vtx = v;
+          if (v > max_vtx) max_vtx = v;
+        }
+      }
+    } else {
+      const uint8_t* p = ib_src + static_cast<size_t>(start_index) * 4u;
+      for (uint32_t i = 0; i < index_count; ++i, p += 4) {
+        uint32_t raw = 0;
+        std::memcpy(&raw, p, 4u);
+        const uint32_t v = BSwap32(raw);
+        if (v != 0xFFFFFFFFu) {
+          if (v < min_vtx) min_vtx = v;
+          if (v > max_vtx) max_vtx = v;
+        }
       }
     }
     if (min_vtx == UINT32_MAX) min_vtx = 0u;
@@ -10874,8 +11346,9 @@ void NativeD3DDevice::SnapshotGuestDrawIndexedVertices(uint32_t device_addr, uin
 
     const uint32_t live_vs =
         device_guest_addr_ ? ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVertexShader) : 0u;
-    const int vs_vf = live_vs ? QueryVsProgVFetch(live_vs) : -1;
-    can_slice_first = (vs_vf == 0) && all_nonnull_dyn && (first_vtx > 0u) && (dyn_vtx_count < vtx_span);
+    const uint32_t live_decl =
+        device_guest_addr_ ? ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kVertexDecl) : 0u;
+    vs_info = live_vs ? QueryVsVFetchInfo(live_vs, live_decl) : GuestVsVFetchInfo{};
   }
 
   CmdDevDrawIndexed p{};
@@ -10926,8 +11399,18 @@ void NativeD3DDevice::SnapshotGuestDrawIndexedVertices(uint32_t device_addr, uin
     for (uint32_t s = 0; s < 4u; ++s) {
       if (!vb_dyn[s]) continue;
       const auto& sb = guest_streams_[s];
-      const uint32_t fv = can_slice_first ? first_vtx : 0u;
-      const uint32_t cnt = can_slice_first ? dyn_vtx_count : vtx_span;
+      uint32_t fv = 0u;
+      uint32_t cnt = vtx_span;
+      if (vs_info.valid && vs_info.prog_vfetch) {
+        if (!ComputeGuestVFetchStreamSlice(vs_info.stream[s], first_vtx, vtx_span, guest_base_,
+                                           device_guest_addr_, fv, cnt)) {
+          continue;
+        }
+      } else if (vs_info.valid && !vs_info.prog_vfetch && all_nonnull_dyn && (first_vtx > 0u) &&
+                 (dyn_vtx_count < vtx_span)) {
+        fv = first_vtx;
+        cnt = dyn_vtx_count;
+      }
       const uint32_t base_off = sb.offset + fv * sb.stride;
       const uint64_t need64 = static_cast<uint64_t>(cnt) * sb.stride;
       uint64_t avail = (vb_total[s] > base_off) ? static_cast<uint64_t>(vb_total[s] - base_off) : need64;

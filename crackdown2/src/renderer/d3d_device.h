@@ -470,7 +470,8 @@ class NativeD3DDevice {
   void BindProgrammableVFetch(ReplayCmdList* cmd, const CompiledShader& vs,
                               const GuestVertexDecl* decl, uint32_t min_vtx_span,
                               D3D12_GPU_VIRTUAL_ADDRESS override_s0_gpu = 0,
-                              uint32_t override_s0_bytes = 0, uint32_t override_s0_stride = 0);
+                              uint32_t override_s0_bytes = 0, uint32_t override_s0_stride = 0,
+                              uint32_t first_vtx = 0);
   bool EnsureBlitPipeline();
   ID3D12PipelineState* GetBlitPso(DXGI_FORMAT rtv_format);
   void BlitSrvToTarget(DescriptorHandle src_srv, D3D12_CPU_DESCRIPTOR_HANDLE dst_rtv,
@@ -1008,7 +1009,7 @@ class NativeD3DDevice {
     uint64_t frame = UINT64_MAX;
     uint64_t hash = 0;
     D3D12_GPU_VIRTUAL_ADDRESS gpu_addr = 0;
-    std::array<uint32_t, 64> raw{};
+    std::array<uint32_t, 68> raw{};
   };
   std::array<VsCbSlot, kVsCbRingSlots> vs_cb_ring_{};
   std::array<PsCbSlot, kPsCbRingSlots> ps_cb_ring_{};
@@ -1292,7 +1293,7 @@ class NativeD3DDevice {
   };
   class GuestDynRing {
    public:
-    static constexpr size_t kCapacity = 32u * 1024u * 1024u;  // 32 MB power-of-2
+    static constexpr size_t kCapacity = 64u * 1024u * 1024u;  // 64 MB power-of-2
     static constexpr size_t kMask = kCapacity - 1u;
     bool Init();
     void Destroy();
@@ -1343,8 +1344,35 @@ class NativeD3DDevice {
   const uint8_t* ActiveCDevicePtr() const;
   void PublishDynamicPhysAddr(uint32_t addr);
   bool IsDynamicPhysAddr(uint32_t addr) const;
-  void PublishVsProgVFetch(uint32_t vs_addr, bool prog_vfetch);
-  int QueryVsProgVFetch(uint32_t vs_addr) const;
+  struct GuestStreamBound {
+    uint8_t mode = 0;         // 0=full, 1=direct, 2=scaled, 3=const_bounded, 4=unused
+    uint8_t bound_flags = 0;  // mode 2: bit0=has_const_scale; mode 3: bit0=lit_a, bit1=lit_b
+    uint8_t const_comp = 0;
+    uint8_t bias_comp = 0;
+    uint16_t const_reg = 0;
+    uint16_t bias_reg = 0;
+    float min_scale = 1.0f;   // mode 2: literal min_scale; mode 3: literal a
+    float max_scale = 0.0f;   // mode 2: literal max_scale; mode 3: literal b
+  };
+  struct GuestVsVFetchInfo {
+    bool valid = false;
+    bool prog_vfetch = false;
+    GuestStreamBound stream[4]{};
+  };
+  struct GuestVsVFetchSlot {
+    std::atomic<uint32_t> seq{0};  // 0=empty, odd=writing, even=stable
+    uint64_t key = 0;              // (uint64_t(vs_addr) << 32) | decl_addr
+    uint64_t content_hash = 0;     // vs.hash ^ (decl ? decl->hash : 0)
+    uint8_t prog_vfetch = 0;
+    GuestStreamBound stream[4]{};
+  };
+  void PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr, const CompiledShader& vs,
+                           const GuestVertexDecl* decl);
+  GuestVsVFetchInfo QueryVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr) const;
+  static bool ComputeGuestVFetchStreamSlice(const GuestStreamBound& b, uint32_t first_in,
+                                            uint32_t span_in, const uint8_t* guest_base,
+                                            uint32_t dev_addr, uint32_t& out_fv,
+                                            uint32_t& out_cnt);
   void SyncAndPushGuestState(bool need_regs_and_consts, bool need_streams, uint32_t live_ib);
   void ExecuteWorkerPacket(const CmdPacketHeader& hdr, const uint8_t* payload);
   void PublishWorkerStats();
@@ -1383,6 +1411,7 @@ class NativeD3DDevice {
   void HandleGuestSyncReset();
 
   bool phase_b_hook_installed_ = false;
+  bool phase_b_cached_ = false;
   GuestDynRing dyn_ring_;
   std::mutex guest_meta_mutex_;
   std::unordered_map<uint32_t, GuestBufMeta> guest_vbs_;
@@ -1394,8 +1423,10 @@ class NativeD3DDevice {
   std::unordered_set<uint32_t> guest_pending_unlocks_;
   static constexpr size_t kDynPhysSlots = 4096u;
   std::array<std::atomic<uint32_t>, kDynPhysSlots> guest_dyn_phys_{};
-  static constexpr size_t kVsProgVfSlots = 512u;
-  std::array<std::atomic<uint64_t>, kVsProgVfSlots> guest_vs_prog_vfetch_{};
+  static constexpr size_t kVsProgVfSlots = 1024u;
+  std::array<GuestVsVFetchSlot, kVsProgVfSlots> guest_vs_vfetch_slots_{};
+  uint64_t last_published_vf_key_ = 0;
+  uint64_t last_published_vf_hash_ = 0;
   std::mutex dev_reg_mutex_;
   std::deque<PendingDeclReg> pending_decl_regs_;
   std::deque<PendingShaderReg> pending_shader_regs_;

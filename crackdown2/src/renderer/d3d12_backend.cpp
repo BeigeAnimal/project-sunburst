@@ -432,6 +432,19 @@ void D3D12Backend::Shutdown() {
     }
     f.occ_readback.Reset();
     f.occ_query_heap.Reset();
+    if (f.pooled_overflow_buffer && f.pooled_overflow_cpu_ptr) {
+      f.pooled_overflow_buffer->Unmap(0, nullptr);
+    }
+    f.pooled_overflow_buffer.Reset();
+    f.pooled_overflow_cpu_ptr = nullptr;
+    f.pooled_overflow_gpu_base = 0;
+    f.pooled_overflow_capacity = 0;
+    f.pooled_overflow_idle_frames = 0;
+    f.overflow_buffer = nullptr;
+    f.overflow_cpu_ptr = nullptr;
+    f.overflow_gpu_base = 0;
+    f.overflow_offset = 0;
+    f.overflow_capacity = 0;
     f.transient_resources.clear();
     f.deferred_free_srvs.clear();
     f.deferred_free_guest_addrs.clear();
@@ -1045,6 +1058,10 @@ void D3D12Backend::WaitForWorkerFrameSeq(uint64_t needed_seq) {
 
 void D3D12Backend::DrainRenderThread() {
   if (!render_thread_enabled_ || !worker_running_.load(std::memory_order_acquire)) return;
+  // Called from the replay worker itself (e.g. AAPass::EnsureDlaaFeature during AA replay): everything
+  // queued before this point has already executed in order on this thread, and pushing a fence sync and
+  // waiting for ourselves would deadlock (DLAA black screen / hang, crackdown2_050).
+  if (t_is_replay_worker) return;
   const uint64_t id = ++guest_sync_seq_;
   cmd_ring_.Push(CmdOp::kFenceSync, CmdFenceSync{id}, true);
   if (worker_done_sync_seq_.load(std::memory_order_acquire) >= id) return;
@@ -1490,11 +1507,25 @@ bool D3D12Backend::BeginFrame() {
   }
   f.ui_upload_offset = 0;
   f.upload_offset = phase_b_enabled_ ? kUiUploadBytesPerFrame : 0u;
-  f.overflow_buffer = nullptr;
-  f.overflow_cpu_ptr = nullptr;
-  f.overflow_gpu_base = 0;
+  if (f.overflow_offset > 0u) {
+    f.pooled_overflow_idle_frames = 0u;
+  } else if (f.pooled_overflow_buffer) {
+    if (++f.pooled_overflow_idle_frames >= 120u) {
+      if (f.pooled_overflow_cpu_ptr) {
+        f.pooled_overflow_buffer->Unmap(0, nullptr);
+      }
+      f.pooled_overflow_buffer.Reset();
+      f.pooled_overflow_cpu_ptr = nullptr;
+      f.pooled_overflow_gpu_base = 0;
+      f.pooled_overflow_capacity = 0;
+      f.pooled_overflow_idle_frames = 0;
+    }
+  }
+  f.overflow_buffer = f.pooled_overflow_buffer.Get();
+  f.overflow_cpu_ptr = f.pooled_overflow_cpu_ptr;
+  f.overflow_gpu_base = f.pooled_overflow_gpu_base;
   f.overflow_offset = 0;
-  f.overflow_capacity = 0;
+  f.overflow_capacity = f.pooled_overflow_capacity;
   f.occ_cursor = 0;
   f.upload_bytes.fill(0);
   f.upload_calls.fill(0);
@@ -2014,7 +2045,19 @@ UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment,
     f.overflow_gpu_base = chunk->GetGPUVirtualAddress();
     f.overflow_offset = 0;
     f.overflow_capacity = chunk_bytes;
-    f.transient_resources.push_back(std::move(chunk));
+    if (!f.pooled_overflow_buffer || chunk_bytes > f.pooled_overflow_capacity) {
+      if (f.pooled_overflow_buffer) {
+        // Still referenced by earlier draws in this same frame; retire safely with the frame.
+        f.transient_resources.push_back(std::move(f.pooled_overflow_buffer));
+      }
+      f.pooled_overflow_buffer = std::move(chunk);
+      f.pooled_overflow_cpu_ptr = f.overflow_cpu_ptr;
+      f.pooled_overflow_gpu_base = f.overflow_gpu_base;
+      f.pooled_overflow_capacity = chunk_bytes;
+      f.pooled_overflow_idle_frames = 0u;
+    } else {
+      f.transient_resources.push_back(std::move(chunk));
+    }
     ov_aligned = 0;
     static int s_overflow_warns = 0;
     if (s_overflow_warns < 10) {
@@ -2024,9 +2067,10 @@ UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment,
       };
       REXLOG_INFO(
           "D3D12Backend: allocated {} MB upload overflow chunk (primary={} MB, req={}, "
-          "tex={:.1f}MB vf_s={:.1f}MB vf_d={:.1f}MB vb_s={:.1f}MB vb_d={:.1f}MB ib={:.1f}MB oth={:.1f}MB)",
+          "tex={:.1f}MB vf_s={:.1f}MB vf_d={:.1f}MB vf_d_n={} vb_s={:.1f}MB vb_d={:.1f}MB ib={:.1f}MB oth={:.1f}MB)",
           chunk_bytes / (1024u * 1024u), kUploadRingBytesPerFrame / (1024u * 1024u), size,
           mb(UploadTag::kTex), mb(UploadTag::kVfStatic), mb(UploadTag::kVfDyn),
+          f.upload_calls[static_cast<size_t>(UploadTag::kVfDyn)],
           mb(UploadTag::kVbStatic), mb(UploadTag::kVbDyn), mb(UploadTag::kIb),
           mb(UploadTag::kOther));
     }

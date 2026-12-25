@@ -1,4 +1,4 @@
-Project Sunburst v0.3.0-pre1 (Windows x64)
+Project Sunburst v0.3.0-pre2 (Windows x64)
 
 Requirements: x64 CPU with AVX2 and FMA3, a D3D12 GPU, Windows 10/11, the
 Microsoft Visual C++ x64 Redistributable, and Python 3.8+ (for the one-time setup).

@@ -62,7 +62,8 @@ enum class KbmAction : uint32_t {
 enum class GameplayContext : uint8_t {
   kOnFoot = 0,
   kGroundVehicle = 1,
-  kHelicopterOrTurret = 2,
+  kHelicopter = 2,
+  kTurret = 3,
 };
 
 class KbmInput {
@@ -214,6 +215,7 @@ class KbmInput {
   void ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t state_ea, bool from_gameplay);
 
   bool IsInMenuNow() const;
+  bool IsHostSpaceDown() const;
 
  private:
   KbmInput();
