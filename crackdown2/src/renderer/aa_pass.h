@@ -80,20 +80,20 @@ class AAPass {
   bool EnsureRcasPipeline();
   bool EnsureTargets(uint32_t width, uint32_t height, bool need_smaa, bool need_mv,
                      bool need_dlaa_depth, bool need_fsraa, bool need_sharp, bool need_uav);
-  void RunRcas(ID3D12GraphicsCommandList* cmd, DescriptorHandle src_srv, uint32_t width,
+  void RunRcas(ReplayCmdList* cmd, DescriptorHandle src_srv, uint32_t width,
                uint32_t height, float sharpness);
   bool EnsureNgxInitialized();
-  bool EnsureDlaaFeature(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height);
+  bool EnsureDlaaFeature(ReplayCmdList* cmd, uint32_t width, uint32_t height);
   void ReleaseDlaaFeature();
   bool EnsureXessInitialized();
   bool EnsureXessFeature(uint32_t width, uint32_t height);
   void ReleaseXessContext();
 
-  void RunFxaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs);
-  void RunSmaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs);
-  bool RunDlaa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs);
-  void RunFsraa(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs);
-  bool RunXess(ID3D12GraphicsCommandList* cmd, const AAPassInputs& inputs);
+  void RunFxaa(ReplayCmdList* cmd, const AAPassInputs& inputs);
+  void RunSmaa(ReplayCmdList* cmd, const AAPassInputs& inputs);
+  bool RunDlaa(ReplayCmdList* cmd, const AAPassInputs& inputs);
+  void RunFsraa(ReplayCmdList* cmd, const AAPassInputs& inputs);
+  bool RunXess(ReplayCmdList* cmd, const AAPassInputs& inputs);
 
   // Common fullscreen triangle root signature & VS/PS PSOs
   bool root_sig_ready_ = false;

@@ -681,6 +681,18 @@ REX_HOOK_RAW(sub_829560E8) {
   __imp__sub_829560E8(ctx, base);
 }
 
+// sub_82B841E8: XSessionWriteStats(session, xuid, num_views, views, overlapped).
+// Leaderboard submissions are disabled across all builds until explicitly re-enabled.
+// Returning ERROR_FUNCTION_FAILED (1627) here blocks RexLiveless uploads silently (no toast popup).
+REX_HOOK_RAW(sub_82B841E8) {
+  (void)base;
+  constexpr uint32_t kErrorFunctionFailed = 1627u;
+  if (ctx.r7.u32) {
+    CompleteWsaOverlapped(ctx.r7.u32, kErrorFunctionFailed, 0u);
+  }
+  ctx.r3.u64 = kErrorFunctionFailed;
+}
+
 // sub_82F392F0: XDK GetFileAttributesExA / file existence probe.
 REX_HOOK_RAW(sub_82F392F0) {
   if (IsBenignDrivelessProbe(ctx.r3.u32)) {

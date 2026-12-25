@@ -196,7 +196,7 @@ bool D3D12ImmediateDrawer::EnsurePipeline() {
       src.PlacedFootprint.Footprint.Height = 1;
       src.PlacedFootprint.Footprint.Depth = 1;
       src.PlacedFootprint.Footprint.RowPitch = 256;
-      backend.cmd_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      backend.cmd()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
       backend.TransitionResource(default_white_tex_.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
@@ -299,7 +299,7 @@ void D3D12ImmediateDrawer::UploadTextureOnRenderThread(OverlayTexture& tex) {
   src.PlacedFootprint.Footprint.Depth = 1;
   src.PlacedFootprint.Footprint.RowPitch = row_pitch;
 
-  backend.cmd_list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  backend.cmd()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   backend.TransitionResource(tex.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
@@ -428,11 +428,14 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
   ProcessImGuiTextureUpdates(draw_data);
   ProcessPendingTextureOps();
 
-  const float fb_w = draw_data.DisplaySize.x * draw_data.FramebufferScale.x;
-  const float fb_h = draw_data.DisplaySize.y * draw_data.FramebufferScale.y;
-  if (fb_w <= 0.0f || fb_h <= 0.0f || draw_data.CmdListsCount <= 0) return;
+  const float rt_w = static_cast<float>(backend.width());
+  const float rt_h = static_cast<float>(backend.height());
+  if (draw_data.DisplaySize.x <= 0.0f || draw_data.DisplaySize.y <= 0.0f ||
+      rt_w <= 0.0f || rt_h <= 0.0f || draw_data.CmdListsCount <= 0) {
+    return;
+  }
 
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(pso_triangles_.Get());
@@ -441,8 +444,8 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
   D3D12_VIEWPORT vp{};
   vp.TopLeftX = 0.0f;
   vp.TopLeftY = 0.0f;
-  vp.Width = static_cast<float>(backend.width());
-  vp.Height = static_cast<float>(backend.height());
+  vp.Width = rt_w;
+  vp.Height = rt_h;
   vp.MinDepth = 0.0f;
   vp.MaxDepth = 1.0f;
   cmd->RSSetViewports(1, &vp);
@@ -455,10 +458,11 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
     cmd->SetGraphicsRootDescriptorTable(2, sampler_linear_clamp_.gpu);
   }
 
+  // sdk/src/ui/imgui_host.cpp sets io.DisplaySize = physical / content_scale without updating
+  // io.DisplayFramebufferScale (left at 1.0). Derive clip scale from the actual viewport-to-
+  // DisplaySize ratio so scissor rects match the ortho vertex transform under Windows DPI scaling.
   const ImVec2 clip_off = draw_data.DisplayPos;
-  const ImVec2 clip_scale = draw_data.FramebufferScale;
-  const float rt_w = static_cast<float>(backend.width());
-  const float rt_h = static_cast<float>(backend.height());
+  const ImVec2 clip_scale(rt_w / draw_data.DisplaySize.x, rt_h / draw_data.DisplaySize.y);
 
   std::lock_guard<std::mutex> lock(tex_mutex_);
   for (int n = 0; n < draw_data.CmdListsCount; ++n) {
@@ -505,10 +509,14 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
         continue;
       }
 
-      const float x1 = std::clamp((pcmd.ClipRect.x - clip_off.x) * clip_scale.x, 0.0f, rt_w);
-      const float y1 = std::clamp((pcmd.ClipRect.y - clip_off.y) * clip_scale.y, 0.0f, rt_h);
-      const float x2 = std::clamp((pcmd.ClipRect.z - clip_off.x) * clip_scale.x, 0.0f, rt_w);
-      const float y2 = std::clamp((pcmd.ClipRect.w - clip_off.y) * clip_scale.y, 0.0f, rt_h);
+      const float x1 =
+          std::clamp(std::floor((pcmd.ClipRect.x - clip_off.x) * clip_scale.x), 0.0f, rt_w);
+      const float y1 =
+          std::clamp(std::floor((pcmd.ClipRect.y - clip_off.y) * clip_scale.y), 0.0f, rt_h);
+      const float x2 =
+          std::clamp(std::ceil((pcmd.ClipRect.z - clip_off.x) * clip_scale.x), 0.0f, rt_w);
+      const float y2 =
+          std::clamp(std::ceil((pcmd.ClipRect.w - clip_off.y) * clip_scale.y), 0.0f, rt_h);
       if (x2 <= x1 || y2 <= y1) continue;
 
       D3D12_RECT rect{static_cast<LONG>(x1), static_cast<LONG>(y1),
@@ -667,7 +675,7 @@ bool D3D12ImmediateDrawer::RenderPromptGroupInScene(uint32_t group_id,
   }
   if (!all_ready) return false;
 
-  backend.cmd_list()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+  backend.cmd()->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
   return DrawPromptQuadList(rt_w, rt_h);
 }
 
@@ -790,7 +798,7 @@ bool D3D12ImmediateDrawer::RenderPromptGlyphs() {
 
 bool D3D12ImmediateDrawer::DrawPromptQuadList(uint32_t rt_w, uint32_t rt_h) {
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   backend.SetDescriptorHeapsIfChanged();
   cmd->SetGraphicsRootSignature(root_sig_.Get());
   cmd->SetPipelineState(pso_triangles_.Get());
@@ -1090,7 +1098,7 @@ void D3D12ImmediateDrawer::RenderCustomCursor(bool state_already_bound) {
   std::memcpy(vb.cpu_ptr, mesh.verts.data(), vb_bytes);
   std::memcpy(ib.cpu_ptr, mesh.indices.data(), ib_bytes);
 
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
   if (!state_already_bound) {
     backend.SetDescriptorHeapsIfChanged();
     cmd->SetGraphicsRootSignature(root_sig_.Get());

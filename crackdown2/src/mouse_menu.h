@@ -17,11 +17,6 @@ struct PPCContext;
 
 namespace crackdown2 {
 
-// Returns true when the active vehicle controls box indicates a ground vehicle
-// (e.g., shows Brake/Reverse or Handbrake — including armed vehicles like the Agency Tank).
-bool IsControlsBoxGroundVehicle(int64_t max_age_ms = 250);
-void ClearControlsBoxGroundVehicleLatch();
-
 enum class CursorVisualMode : uint8_t {
   kHidden = 0,
   kDefault = 1,
@@ -70,6 +65,8 @@ class MouseMenu {
 
   // Called from our REX_HOOK_RAW(sub_828915A0) (CMap::Update for Pause Map & Drop Map).
   void OnMapPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t map, bool& force_snap);
+  void OnMapPostUpdate(PPCContext& ctx, uint8_t* base, uint32_t map, uint32_t pre_mode,
+                       float pre_x, float pre_y, bool force_snap);
 
   // Called from our REX_HOOK_RAW(sub_828BE0F0) (Agency Extraction / Drop Map screen).
   void OnDropMapPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t drop_screen,

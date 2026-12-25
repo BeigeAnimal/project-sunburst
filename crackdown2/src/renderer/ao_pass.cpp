@@ -694,7 +694,7 @@ DescriptorHandle AOPass::Apply(AmbientOcclusionMode mode, const AOPassInputs& in
   if (!EnsureTargets(inputs.width, inputs.height)) return {};
 
   auto& backend = D3D12Backend::Instance();
-  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  ReplayCmdList* cmd = backend.cmd();
 
   auto Trans = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES dst) {
     if (cur != dst) {

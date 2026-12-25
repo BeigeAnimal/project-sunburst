@@ -40,8 +40,18 @@ inline uint8_t* GuestVirtPtr(uint8_t* guest_base, uint32_t guest_addr) {
 
 inline const uint8_t* GuestGpuPtr(const uint8_t* guest_base, const uint8_t* phys_base,
                                   uint32_t addr, bool force_virtual = false) {
-  if (!force_virtual && phys_base && addr < 0x20000000u) {
-    return phys_base + addr;
+  if (!force_virtual && phys_base) {
+    if (addr < 0x20000000u) {
+      return phys_base + addr;
+    }
+    // Physical alias views (sdk/src/kernel/memory.cpp kViewRanges):
+    // 0xA0000000..0xDFFFFFFF -> phys + 0; 0xE0000000..0xFFFFFFFF -> phys + 0x1000.
+    if (addr >= 0xA0000000u && addr < 0xE0000000u) {
+      return phys_base + (addr & 0x1FFFFFFFu);
+    }
+    if (addr >= 0xE0000000u && addr < 0xFFFEFFFFu) {
+      return phys_base + (addr & 0x1FFFFFFFu) + 0x1000u;
+    }
   }
   return GuestVirtPtr(guest_base, addr);
 }

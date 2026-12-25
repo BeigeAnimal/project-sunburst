@@ -25,7 +25,7 @@ struct Isg1Input {
 };
 
 struct VFetchIndexBound {
-  uint8_t mode = 0;        // 0=unknown (full span), 1=literal float scale, 2=runtime g_C(reg).comp scale, 3=const-bounded frac(x)*a+b
+  uint8_t mode = 0;        // 0=unknown (full span), 1=literal float scale, 2=runtime g_C(reg).comp scale, 3=const-bounded frac(x)*a+b, 4=direct SV_VertexID (exact [first_vtx, vtx_span) range)
   uint8_t const_comp = 0;  // 0=x, 1=y, 2=z, 3=w
   uint16_t const_reg = 0;  // 0..255
   float literal_scale = 1.0f;

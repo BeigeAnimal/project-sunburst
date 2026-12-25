@@ -10,7 +10,8 @@
 // measured step / (1/30) and the 16 timers get the measured whole ms (remainder carried to the next frame);
 // the pooled 1/30 literal itself is left alone (Crackdown 1's --sim_step_literal: it has other readers, Havok's
 // hkWorldCinfo among them). Measured = host time between presents (hooks_frametime.cpp), clamped to
-// 1/240..1/20 s so loading stalls don't become huge steps. Flags are read once, at the first frame.
+// 1/2000..1/20 s so loading stalls don't become huge steps and unguarded 1/dt sites never divide by zero.
+// Flags are read once, at the first frame.
 //
 // --sim_frame_fixes (with --sim_game_clock): the frame-locked steps those three don't reach, the same classes as
 // Crackdown 1's docs/60fps-audit.md (bit: what, config/midasm_hooks.toml has the disassembly):
@@ -26,11 +27,14 @@
 #include "ap/bridge.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <mutex>
 #include <string>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -39,6 +43,7 @@
 #include <windows.h>
 #endif
 
+#include <fmt/format.h>
 #include <rex/ppc/hook.h>
 
 #include "cd2_log.h"
@@ -48,7 +53,7 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t kLockedFrameMs = 33;
-constexpr double kMinStep = 1.0 / 240.0;
+constexpr double kMinStep = 1.0 / 2000.0;
 constexpr double kMaxStep = 1.0 / 20.0;
 
 struct SimFlags {
@@ -71,9 +76,12 @@ double g_ms_carry = 0.0;
 std::atomic<uint32_t> g_frame_ms{kLockedFrameMs};  // read by the mid-asm hooks (any thread)
 std::atomic<float> g_step_scale{1.0f};             // measured step / (1/30)
 double g_counter_carry = 0.0;                      // frame counter: fractional 30 Hz ticks
+double g_climb_tick_carry = 0.0;                   // 30 Hz accumulator for climb/ledge frame counters
+std::atomic<bool> g_climb_tick_30hz{true};
 
 bool Fix(int bit) { return Sim().game_clock && (Sim().fixes & (1 << bit)); }
 float StepScale() { return g_step_scale.load(std::memory_order_relaxed); }
+bool ClimbTick30Hz() { return !Fix(7) || g_climb_tick_30hz.load(std::memory_order_relaxed); }
 
 // --diag_sim_sites: calls per site since the last report.
 constexpr int kDiagSlots = 8;
@@ -96,20 +104,35 @@ void ReportSites() {
 }  // namespace
 
 namespace crackdown2 {
+void ReportDiagHighFpsFns();
+bool DiagHighFpsEnabled();
+bool IsSimGameClockEnabled() { return Sim().game_clock; }
+float GetSimStepScale() { return StepScale(); }
 // Called once per guest frame, right after the frame pacer (hooks_frametime.cpp).
 void UpdateSimClock() {
   if (Sim().diag) ReportSites();
+  if (DiagHighFpsEnabled()) ReportDiagHighFpsFns();
   if (!Sim().game_clock) return;
   const Clock::time_point now = Clock::now();
   if (g_last_frame != Clock::time_point{}) {
     const double dt = std::clamp(std::chrono::duration<double>(now - g_last_frame).count(), kMinStep, kMaxStep);
     g_ms_carry += dt * 1000.0;
-    const uint32_t ms = uint32_t(std::floor(g_ms_carry));  // >= 4 since dt >= 1/240 s
+    const uint32_t ms = uint32_t(std::floor(g_ms_carry));  // fractional ms carried across frames (may be 0 above 1000 FPS)
     g_ms_carry -= ms;
     g_frame_ms.store(ms, std::memory_order_relaxed);
     // Use unquantized measured dt for continuous simulation/physics/camera scaling so 90/120 FPS
     // never suffers 9-12.5% frame-to-frame integer-ms step jitter while staying locked to 30 Hz speed.
-    g_step_scale.store(static_cast<float>(dt * 30.0), std::memory_order_relaxed);
+    const float scale = static_cast<float>(dt * 30.0);
+    g_step_scale.store(scale, std::memory_order_relaxed);
+    if (scale >= 1.0f) {
+      g_climb_tick_carry = 0.0;
+      g_climb_tick_30hz.store(true, std::memory_order_relaxed);
+    } else {
+      g_climb_tick_carry += static_cast<double>(scale);
+      const bool tick = (g_climb_tick_carry >= 1.0);
+      if (tick) g_climb_tick_carry -= 1.0;
+      g_climb_tick_30hz.store(tick, std::memory_order_relaxed);
+    }
   }
   g_last_frame = now;
 }
@@ -167,6 +190,28 @@ void Cd2FrameCounterTick(PPCRegister& r) {
   r.u64 = uint32_t(r.u32 - 1u + ticks);
 }
 
+bool DiagHighFps() {
+  static const bool enabled = [] {
+#if defined(_WIN32)
+    char* v = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&v, &len, "CD2_DIAG_HIGHFPS") == 0 && v) {
+      const bool on = v[0] != '\0' && v[0] != '0';
+      std::free(v);
+      return on;
+    }
+    return false;
+#else
+    const char* v = std::getenv("CD2_DIAG_HIGHFPS");
+    return v && v[0] != '\0' && v[0] != '0';
+#endif
+  }();
+  return enabled;
+}
+namespace crackdown2 {
+bool DiagHighFpsEnabled() { return DiagHighFps(); }
+}  // namespace crackdown2
+
 // Bit 7: stairs speed bug (Crackdown 1 hooks_framerate.cpp, sub_822B4D40; same code here). The character
 // controller sub_822498F8 calls the step-down snap sub_82208998(controller r3, dt f1, out r5), which ends with
 // (0x8220911C..0x82209124) `fdivs f12,f13,f21; fneg f11,f12; stfs f11,4(r23)`: out.y = -drop * gain / dt
@@ -186,76 +231,395 @@ REX_HOOK_RAW(sub_82208998) {
   if (after == before) return;  // no snap this step
   Count(7);
   if (Fix(7) && dt > 0.0f && dt < 1.0f / 32.0f) {
-    REX_STORE_U32(out + 4, std::bit_cast<uint32_t>(std::bit_cast<float>(after) * dt * 30.0f));
+    const float raw_y = std::bit_cast<float>(after);
+    const float scaled_y = raw_y * dt * 30.0f;
+    REX_STORE_U32(out + 4, std::bit_cast<uint32_t>(scaled_y));
+    if (DiagHighFps()) {
+      static Clock::time_point last_log{};
+      const Clock::time_point now = Clock::now();
+      if (now - last_log > std::chrono::milliseconds(100)) {
+        last_log = now;
+        REXLOG_INFO("diag_highfps: sub_82208998 dt={:.5f} raw_y={:.2f} scaled_y={:.2f}", dt, raw_y, scaled_y);
+      }
+    }
+  }
+}
+
+// Bit 7: horizontal overlap/separation velocity explosion at >30 FPS (same 1/dt class as sub_82208998).
+// Both sub_8222FEF8 (133.cpp:1337, called from sub_822498F8) and sub_822D4528 (245.cpp:6284, called from
+// sub_822FBD88 -> sub_8230BD50) compute geometric separation displacements and divide by dt before calling
+// setLinearVelocity (sub_82551910 / vtable+256), preserving Y via (vel_y * dt) / dt. At 180 FPS that
+// multiplies horizontal push velocity by ~6x. Clamping their dt argument to >= 1/30 s gives the 30 Hz
+// separation velocity while leaving Y unchanged.
+REX_HOOK_RAW(sub_8222FEF8) {
+  const float dt = float(ctx.f1.f64);
+  if (Fix(7) && dt > 0.0f && dt < 1.0f / 30.0f) {
+    ctx.f1.f64 = double(1.0f / 30.0f);
+  }
+  __imp__sub_8222FEF8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_822D4528) {
+  const float dt = float(ctx.f1.f64);
+  if (Fix(7) && dt > 0.0f && dt < 1.0f / 30.0f) {
+    ctx.f1.f64 = double(1.0f / 30.0f);
+  }
+  __imp__sub_822D4528(ctx, base);
+}
+
+// Optional high-FPS diagnostics (CD2_DIAG_HIGHFPS=1; zero logging overhead when unset).
+REX_HOOK_RAW(sub_82551910) {
+  if (DiagHighFps() && ctx.r4.u32) {
+    const uint32_t vel_ptr = ctx.r4.u32;
+    const float vx = std::bit_cast<float>(REX_LOAD_U32(vel_ptr + 0));
+    const float vy = std::bit_cast<float>(REX_LOAD_U32(vel_ptr + 4));
+    const float vz = std::bit_cast<float>(REX_LOAD_U32(vel_ptr + 8));
+    const float horiz = std::sqrt(vx * vx + vz * vz);
+    if (horiz > 15.0f) {
+      static Clock::time_point last_log{};
+      const Clock::time_point now = Clock::now();
+      if (now - last_log > std::chrono::milliseconds(50)) {
+        last_log = now;
+        REXLOG_INFO("diag_highfps: setLinearVelocity lr={:08X} ent={:08X} v=({:.2f},{:.2f},{:.2f}) h={:.2f} scale={:.4f}",
+                    uint32_t(ctx.lr), ctx.r3.u32, vx, vy, vz, horiz, StepScale());
+      }
+    }
+  }
+  __imp__sub_82551910(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8239DD28) {
+  const float dt = float(ctx.f1.f64);
+  if (Fix(7) && dt > 0.0f && dt < 1.0f / 30.0f) {
+    ctx.f1.f64 = double(1.0f / 30.0f);
+  }
+  __imp__sub_8239DD28(ctx, base);
+  if (DiagHighFps() && ctx.r3.u32 != 0) {
+    static Clock::time_point last_log{};
+    const Clock::time_point now = Clock::now();
+    if (now - last_log > std::chrono::milliseconds(100)) {
+      last_log = now;
+      REXLOG_INFO("diag_highfps: sub_8239DD28 step-up hit r3={:08X} dt={:.5f} scale={:.4f}",
+                  ctx.r3.u32, dt, StepScale());
+    }
   }
 }
 
 // Distant/crowd NPC movement speed at >30 FPS (gated by Fix(1), crowd clock bit):
-// These six crowd/pedestrian movement functions read the pooled 1/30 s literal at 0x82114994
-// to compute per-frame step distances ([npc+72] = speed * 1/30) and spline-edge progress
-// (sub_825E70E8: u16 step along sidewalk edge), causing distant NPCs to move 2x..4x fast at
-// 60..120 FPS. Temporarily scale 0x82114994 by StepScale() for the duration of these game-thread
-// calls (depth-guarded so nested calls like sub_82293230 -> sub_822902E8/sub_82292300 don't
-// double-scale). None of their callees read 0x82114994 through an already-hooked site.
+// These crowd/pedestrian movement functions read the pooled 1/30 s literal at 0x82114994
+// (and sub_82292300's `[npc+240] != 1` branch used by `([ped+943] & 0x10) != 0` fleeing/active
+// sidewalk civilians reads 0x820F91DC, which has no other readers in the binary) to compute
+// per-frame step distances ([npc+72] = speed * step) and spline-edge progress (sub_825E70E8).
+// Leaving 0x820F91DC unscaled caused those active/fleeing civilians to run 3x..4x fast at 100..124 FPS
+// while `[ped+943] & 0x10 == 0` civilians moved normally. Temporarily scale both literals by
+// StepScale() for the duration of these calls (mutex + refcount guarded).
 namespace {
 constexpr uint32_t kStepLiteralAddr = 0x82114994u;
-thread_local int g_step_literal_depth = 0;
+constexpr uint32_t kAltStepLiteralAddr = 0x820F91DCu;  // sub_82292300 (`[npc+240] != 1`) sole reader
+std::mutex g_step_literal_mutex;
+int g_step_literal_refcount = 0;
+uint32_t g_step_literal_orig_bits = 0;
+uint32_t g_alt_step_literal_orig_bits = 0;
 
 struct ScopedScaleStepLiteral {
   uint8_t* base = nullptr;
-  uint32_t orig_bits = 0;
   bool entered = false;
-  bool active = false;
 
   explicit ScopedScaleStepLiteral(uint8_t* mem_base) : base(mem_base) {
     if (!base || !Fix(1)) return;
     entered = true;
-    if (g_step_literal_depth++ == 0) {
+    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+    if (g_step_literal_refcount++ == 0) {
 #if defined(_WIN32)
       static const bool s_writable = [mem_base] {
         DWORD old_prot = 0;
         VirtualProtect(mem_base + kStepLiteralAddr, sizeof(uint32_t), PAGE_READWRITE, &old_prot);
+        VirtualProtect(mem_base + kAltStepLiteralAddr, sizeof(uint32_t), PAGE_READWRITE, &old_prot);
         return true;
       }();
       (void)s_writable;
 #endif
-      orig_bits = REX_LOAD_U32(kStepLiteralAddr);
-      const float scaled = std::bit_cast<float>(orig_bits) * StepScale();
-      REX_STORE_U32(kStepLiteralAddr, std::bit_cast<uint32_t>(scaled));
-      active = true;
+      const float scale = StepScale();
+      g_step_literal_orig_bits = REX_LOAD_U32(kStepLiteralAddr);
+      g_alt_step_literal_orig_bits = REX_LOAD_U32(kAltStepLiteralAddr);
+      REX_STORE_U32(kStepLiteralAddr, std::bit_cast<uint32_t>(std::bit_cast<float>(g_step_literal_orig_bits) * scale));
+      REX_STORE_U32(kAltStepLiteralAddr, std::bit_cast<uint32_t>(std::bit_cast<float>(g_alt_step_literal_orig_bits) * scale));
+      if (DiagHighFps()) {
+        static bool logged_consts = false;
+        if (!logged_consts) {
+          logged_consts = true;
+          REXLOG_INFO("diag_highfps: crowd constants step={:.6f} alt={:.6f} ms_mul={:.6f} crowd_dt={:.6f}",
+                      std::bit_cast<float>(g_step_literal_orig_bits),
+                      std::bit_cast<float>(g_alt_step_literal_orig_bits),
+                      std::bit_cast<float>(REX_LOAD_U32(0x820F97F8u)),
+                      std::bit_cast<float>(REX_LOAD_U32(0x830A0014u)));
+        }
+      }
     }
   }
   ~ScopedScaleStepLiteral() {
     if (!entered) return;
-    if (active) {
-      REX_STORE_U32(kStepLiteralAddr, orig_bits);
+    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+    if (--g_step_literal_refcount == 0) {
+      REX_STORE_U32(kStepLiteralAddr, g_step_literal_orig_bits);
+      REX_STORE_U32(kAltStepLiteralAddr, g_alt_step_literal_orig_bits);
     }
-    --g_step_literal_depth;
   }
 };
 }  // namespace
 
+// CD2_DIAG_HIGHFPS=1: calls per frame of every remaining unhooked 1/30 (0x82114994) reader plus the scaled
+// crowd functions, logged every 5 s, to find which path drives the NPCs that still move fast at high FPS.
+namespace {
+enum DiagFn : int {
+  kDiag825E70E8, kDiag825E3CC8, kDiag825E46E0, kDiag82292300, kDiag822902E8, kDiag82293230,
+  kDiag82586FF0, kDiag8270A708, kDiag82309E20, kDiag827245A8, kDiag822A01E0, kDiag8292C5B8,
+  kDiagFnCount
+};
+constexpr const char* kDiagFnNames[kDiagFnCount] = {
+  "825E70E8", "825E3CC8", "825E46E0", "82292300", "822902E8", "82293230",
+  "82586FF0", "8270A708", "82309E20", "827245A8", "822A01E0", "8292C5B8"};
+std::atomic<uint32_t> g_diag_fn_calls[kDiagFnCount];
+std::atomic<uint32_t> g_diag_fn_frames{0};
+void DiagFnCall(int fn) {
+  if (DiagHighFps()) g_diag_fn_calls[fn].fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+
+namespace crackdown2 {
+// Called once per guest frame from UpdateSimClock when CD2_DIAG_HIGHFPS=1.
+void ReportDiagHighFpsFns() {
+  static Clock::time_point last = Clock::now();
+  g_diag_fn_frames.fetch_add(1, std::memory_order_relaxed);
+  const Clock::time_point now = Clock::now();
+  if (now - last < std::chrono::seconds(5)) return;
+  last = now;
+  const uint32_t frames = g_diag_fn_frames.exchange(0);
+  std::string line;
+  for (int i = 0; i < kDiagFnCount; ++i) {
+    const uint32_t c = g_diag_fn_calls[i].exchange(0);
+    if (c) line += fmt::format(" {}={:.2f}", kDiagFnNames[i], frames ? double(c) / frames : 0.0);
+  }
+  REXLOG_INFO("diag_highfps: calls/frame over {} frames (scale {:.3f}):{}", frames, StepScale(), line);
+}
+}  // namespace crackdown2
+
+REX_HOOK_RAW(sub_82586FF0) { DiagFnCall(kDiag82586FF0); __imp__sub_82586FF0(ctx, base); }
+REX_HOOK_RAW(sub_8270A708) { DiagFnCall(kDiag8270A708); __imp__sub_8270A708(ctx, base); }
+REX_HOOK_RAW(sub_82309E20) { DiagFnCall(kDiag82309E20); __imp__sub_82309E20(ctx, base); }
+REX_HOOK_RAW(sub_827245A8) { DiagFnCall(kDiag827245A8); __imp__sub_827245A8(ctx, base); }
+REX_HOOK_RAW(sub_822A01E0) { DiagFnCall(kDiag822A01E0); __imp__sub_822A01E0(ctx, base); }
+REX_HOOK_RAW(sub_8292C5B8) { DiagFnCall(kDiag8292C5B8); __imp__sub_8292C5B8(ctx, base); }
+
 REX_HOOK_RAW(sub_825E70E8) {
+  DiagFnCall(kDiag825E70E8);
   ScopedScaleStepLiteral guard(base);
   __imp__sub_825E70E8(ctx, base);
 }
 REX_HOOK_RAW(sub_825E3CC8) {
+  DiagFnCall(kDiag825E3CC8);
   ScopedScaleStepLiteral guard(base);
   __imp__sub_825E3CC8(ctx, base);
 }
 REX_HOOK_RAW(sub_825E46E0) {
+  DiagFnCall(kDiag825E46E0);
   ScopedScaleStepLiteral guard(base);
   __imp__sub_825E46E0(ctx, base);
 }
 REX_HOOK_RAW(sub_82292300) {
+  DiagFnCall(kDiag82292300);
   ScopedScaleStepLiteral guard(base);
   __imp__sub_82292300(ctx, base);
 }
 REX_HOOK_RAW(sub_822902E8) {
+  DiagFnCall(kDiag822902E8);
   ScopedScaleStepLiteral guard(base);
   __imp__sub_822902E8(ctx, base);
 }
 REX_HOOK_RAW(sub_82293230) {
+  DiagFnCall(kDiag82293230);
   ScopedScaleStepLiteral guard(base);
   __imp__sub_82293230(ctx, base);
+}
+
+// High-FPS climbing & geometry-edge traversal fixes (Fix(7)):
+// 1. sub_822498F8 writes raw 1-frame dist_sq = ||pos_start - pos_end||^2 into *(ctrl + 312), which
+//    shrinks as dt^2 (~45x at 200 FPS). Both sub_822489D8 and next-frame sub_822498F8 compare *(ctrl + 312)
+//    against fixed 30 Hz thresholds; failing that check prevents resetting the stuck timer *(ctrl + 316) and
+//    strips ground support while climbing/stepping onto corners. Normalize *(ctrl + 312) to 30 Hz equivalent.
+// 2. sub_825984E8 belongs to actor+100 (fall/land/ground-impact, not ledge-grab). Its dt-scaled
+//    lookahead drives landing raycasts (note: actor+100 active bit also blocks ledge-grab in
+//    sub_8259D060). Keep the existing 30 Hz dt floor pending separate A/B testing.
+// 3. The ledge-hang/climb state machine (sub_825A53B8, sub_825A5B88, sub_825A4BA8) uses
+//    hardcoded per-frame byte counters (+3154, +3149, +3150, +3148). In sub_825A53B8, each call
+//    also subtracts *(vec4*)(ctrl + 2416) = (startPos - targetPos) * 0.25 from currentPos; running
+//    that subtraction on non-30Hz frames while holding +3154 overshoots targetPos by ~6-8x (~1m
+//    below the ledge at 230 FPS). Temporarily zero ctrl+2416 on held frames so velocity zeroing
+//    and transform locking still run every frame while total displacement stays exactly 1.0*delta.
+// 4. sub_82348480 wipes airborne upward velY (ctrl+356) to 0 on the first frame Havok's integrate
+//    (sub_823AFDC0) grazes an overhang/bevel lip. At 30 FPS a single 33 ms integrate sweeps ~35 cm
+//    and deflects horizontally past protruding bevels; at 230 FPS each 4.3 ms step only sweeps
+//    ~4.5 cm and wipes velY on the first graze before horizontal deflection can clear the lip.
+//    Debounce airborne upward velY wipes over a 50 ms window so overhangs clear like 30 FPS while
+//    flat ceilings still stop the jump normally.
+namespace {
+thread_local uint32_t t_climb_init_depth = 0u;
+
+struct CeilingGraceEntry {
+  uint32_t ctrl = 0;
+  float accum_s = 0.0f;
+  uint64_t stamp = 0;
+};
+std::mutex g_ceiling_grace_mutex;
+std::array<CeilingGraceEntry, 32> g_ceiling_grace{};
+uint64_t g_ceiling_grace_stamp = 0;
+constexpr float kCeilingGraceSec = 0.050f;
+}  // namespace
+
+REX_HOOK_RAW(sub_82348480) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const uint32_t desired_vel = ctx.r5.u32;
+  const float dt = float(ctx.f1.f64);
+  const bool active = base && Fix(7) && ctrl != 0u && dt > 0.0f && dt < 1.0f / 30.0f;
+  const float prev_vy = active ? std::bit_cast<float>(REX_LOAD_U32(ctrl + 356u)) : 0.0f;
+  const float desired_vy =
+      (active && desired_vel) ? std::bit_cast<float>(REX_LOAD_U32(desired_vel + 4u)) : 0.0f;
+
+  __imp__sub_82348480(ctx, base);
+
+  if (!active) return;
+  const float after_vy = std::bit_cast<float>(REX_LOAD_U32(ctrl + 356u));
+  const bool wiped_upward = (prev_vy > 0.05f && desired_vy > 0.05f && after_vy == 0.0f);
+
+  std::lock_guard<std::mutex> lock(g_ceiling_grace_mutex);
+  CeilingGraceEntry* match = nullptr;
+  CeilingGraceEntry* free_slot = nullptr;
+  CeilingGraceEntry* oldest = &g_ceiling_grace[0];
+  for (auto& e : g_ceiling_grace) {
+    if (e.ctrl == ctrl) {
+      match = &e;
+      break;
+    }
+    if (e.ctrl == 0u && !free_slot) free_slot = &e;
+    if (e.stamp < oldest->stamp) oldest = &e;
+  }
+
+  if (!wiped_upward) {
+    if (match) {
+      match->ctrl = 0u;
+      match->accum_s = 0.0f;
+    }
+    return;
+  }
+
+  CeilingGraceEntry* slot = match ? match : (free_slot ? free_slot : oldest);
+  if (slot->ctrl != ctrl) {
+    slot->ctrl = ctrl;
+    slot->accum_s = 0.0f;
+  }
+  slot->accum_s += dt;
+  slot->stamp = ++g_ceiling_grace_stamp;
+
+  if (slot->accum_s < kCeilingGraceSec) {
+    REX_STORE_U32(ctrl + 356u, std::bit_cast<uint32_t>(prev_vy));
+    const float post_vy = std::bit_cast<float>(REX_LOAD_U32(ctrl + 404u));
+    if (post_vy < prev_vy) {
+      REX_STORE_U32(ctrl + 404u, std::bit_cast<uint32_t>(prev_vy));
+    }
+    if (DiagHighFps()) {
+      static Clock::time_point last_log{};
+      const Clock::time_point now = Clock::now();
+      if (now - last_log > std::chrono::milliseconds(100)) {
+        last_log = now;
+        REXLOG_INFO("diag_highfps: sub_82348480 deferred ceiling wipe ctrl={:08X} prev_vy={:.2f} accum_ms={:.1f}",
+                    ctrl, prev_vy, slot->accum_s * 1000.0f);
+      }
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_822489D8) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const float dt = float(ctx.f1.f64);
+  if (base && Fix(7) && ctrl && ctx.lr == 0x8224B4D8u && dt > 0.0f && dt < 1.0f / 32.0f) {
+    const float inv_scale = 1.0f / (dt * 30.0f);
+    const float dist_sq = std::bit_cast<float>(REX_LOAD_U32(ctrl + 312u));
+    const float norm_sq = dist_sq * inv_scale * inv_scale;
+    REX_STORE_U32(ctrl + 312u, std::bit_cast<uint32_t>(norm_sq));
+  }
+  __imp__sub_822489D8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_825984E8) {
+  const float dt = float(ctx.f1.f64);
+  if (Fix(7) && dt > 0.0f && dt < 1.0f / 30.0f) {
+    ctx.f1.f64 = double(1.0f / 30.0f);
+  }
+  __imp__sub_825984E8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_825A5AF8) {
+  ++t_climb_init_depth;
+  __imp__sub_825A5AF8(ctx, base);
+  --t_climb_init_depth;
+}
+
+REX_HOOK_RAW(sub_825A58D8) {
+  ++t_climb_init_depth;
+  __imp__sub_825A58D8(ctx, base);
+  --t_climb_init_depth;
+}
+
+REX_HOOK_RAW(sub_825A53B8) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const bool hold = base && Fix(7) && !ClimbTick30Hz() && t_climb_init_depth == 0u && ctrl != 0u;
+  const uint8_t prev_3154 = hold ? REX_LOAD_U8(ctrl + 3154u) : 0u;
+  const bool hold_step = hold && prev_3154 > 0u;
+  uint32_t saved_delta[4]{};
+  if (hold_step) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      saved_delta[i] = REX_LOAD_U32(ctrl + 2416u + i * 4u);
+      REX_STORE_U32(ctrl + 2416u + i * 4u, 0u);
+    }
+  }
+  __imp__sub_825A53B8(ctx, base);
+  if (hold_step) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      REX_STORE_U32(ctrl + 2416u + i * 4u, saved_delta[i]);
+    }
+    if (REX_LOAD_U8(ctrl + 3154u) == uint8_t(prev_3154 - 1u)) {
+      REX_STORE_U8(ctrl + 3154u, prev_3154);
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_825A5B88) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const bool hold = base && Fix(7) && !ClimbTick30Hz() && ctrl != 0u;
+  const uint8_t prev_3149 = hold ? REX_LOAD_U8(ctrl + 3149u) : 0u;
+  const uint8_t prev_3150 = hold ? REX_LOAD_U8(ctrl + 3150u) : 0u;
+  __imp__sub_825A5B88(ctx, base);
+  if (hold) {
+    const uint32_t actor_obj = REX_LOAD_U32(ctrl + 16u);
+    const uint32_t inner = actor_obj ? REX_LOAD_U32(actor_obj + 304u) : 0u;
+    const uint32_t action = inner ? REX_LOAD_U32(inner + 5356u) : 0u;
+    if (action != 39u && action != 41u) {
+      if (prev_3149 > 0u && REX_LOAD_U8(ctrl + 3149u) == uint8_t(prev_3149 - 1u)) {
+        REX_STORE_U8(ctrl + 3149u, prev_3149);
+      }
+      if (prev_3150 > 0u && REX_LOAD_U8(ctrl + 3150u) == uint8_t(prev_3150 - 1u)) {
+        REX_STORE_U8(ctrl + 3150u, prev_3150);
+      }
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_825A4BA8) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const bool hold = base && Fix(7) && !ClimbTick30Hz() && ctrl != 0u;
+  const uint8_t prev_3148 = hold ? REX_LOAD_U8(ctrl + 3148u) : 0u;
+  __imp__sub_825A4BA8(ctx, base);
+  if (hold && prev_3148 < 3u && REX_LOAD_U8(ctrl + 3148u) == uint8_t(prev_3148 + 1u)) {
+    REX_STORE_U8(ctrl + 3148u, prev_3148);
+  }
 }
