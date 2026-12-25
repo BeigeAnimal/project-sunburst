@@ -25,6 +25,7 @@ set(CRACKDOWN2_SOURCES
     src/hooks_cpu_perf.cpp
     src/hooks_live.cpp
     src/hooks_graphics_menu.cpp
+    src/hooks_kttc.cpp
     src/renderer/d3d12_backend.cpp
     src/renderer/d3d12_immediate_drawer.cpp
     src/renderer/shader_cache.cpp

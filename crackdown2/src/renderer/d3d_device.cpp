@@ -5081,6 +5081,9 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
     tc.sampler_idx = idx;
     return idx;
   };
+  const bool rt_is_upgraded_half_res =
+      (rt0_surf && rt0_surf->tile_height > 0u && rt0_surf->height > rt0_surf->tile_height &&
+       rt0_surf->width == guest_width_ / 2u);
   for (uint32_t i = 0; i < 16; ++i) {
     uint32_t srv_2d = default_null_srv_.index;
     uint32_t srv_cube = default_null_srv_cube_.index;
@@ -5090,7 +5093,8 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
     if (tex_addr) {
       auto& tc = tex_slot_cache_[i];
       if (tc.addr == tex_addr && tc.frame == stat_swaps_ && tc.resolve_gen == resolve_gen_counter_ &&
-          tc.pred_mask == pred_mask_ && tc.tiling_count == tiling_count_) {
+          tc.pred_mask == pred_mask_ && tc.tiling_count == tiling_count_ &&
+          tc.rt_half_res == static_cast<uint8_t>(rt_is_upgraded_half_res)) {
         srv_2d = tc.srv_2d;
         srv_cube = tc.srv_cube;
         bias_bits = tc.bias_bits;
@@ -5119,14 +5123,24 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
             } else {
               srv_2d = src_tex->srv.index;
               if (src_tex->has_tile_variants) {
+                // Upgraded half-res tiled passes (e.g. 640x360 normal/depth downsample) sample
+                // full-res tile-variant G-buffers with global screen-space UVs (screen_y / 484.0),
+                // NOT tile-local UVs. Sampling tile_variants[1] (1280x484 with only rows 0..240
+                // filled) reads black rows 480..483 at the tile seam (normal = (-1,-1,-1) bright
+                // headlight stripe) and wraps with a 4-pixel shift below. Use the stitched base
+                // resource with bit 29 (v * 484/720) so Tile 1 maps 1:1 to screen_y / 720.0.
+                const bool sample_full_stitched =
+                    rt_is_upgraded_half_res && src_tex->width >= guest_width_;
                 const int tv_idx =
-                    (tiling_count_ > 1) ? ((pred_mask_ == 0x3u) ? 0 : (pred_mask_ == 0xCu ? 1 : -1)) : -1;
+                    (!sample_full_stitched && tiling_count_ > 1)
+                        ? ((pred_mask_ == 0x3u) ? 0 : (pred_mask_ == 0xCu ? 1 : -1))
+                        : -1;
                 if (tv_idx >= 0 && src_tex->tile_variants[tv_idx].resource &&
                     src_tex->tile_variants[tv_idx].srv.valid()) {
                   srv_2d = src_tex->tile_variants[tv_idx].srv.index;
                 } else {
-                  // Unpredicated world passes sample the full-screen stitched 1280x720 base resource
-                  // using tile-height UVs (VPOS.y / 484.0); bit 29 rescales V to (VPOS.y / 720.0).
+                  // Sample the full-screen stitched 1280x720 base resource using tile-height UVs
+                  // (VPOS.y / 484.0); bit 29 rescales V to (VPOS.y / 720.0).
                   bias_bits |= 0x20000000u;
                 }
               }
@@ -5138,6 +5152,7 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
         tc.resolve_gen = resolve_gen_counter_;
         tc.pred_mask = pred_mask_;
         tc.tiling_count = tiling_count_;
+        tc.rt_half_res = static_cast<uint8_t>(rt_is_upgraded_half_res);
         tc.srv_2d = srv_2d;
         tc.srv_cube = srv_cube;
         tc.bias_bits = bias_bits;
@@ -8554,13 +8569,22 @@ void NativeD3DDevice::ResolveWorkerLocked(const CmdDevResolve& p) {
           const uint32_t dh = ddesc_h;
           uint32_t dst_x = 0, dst_y = 0, dst_w = dw, dst_h = dh;
           float u0 = 0.0f, v0 = 0.0f, du = 1.0f, dv = 1.0f;
+          const bool is_half_res_upgraded =
+              (src_surf->tile_height > 0u && src_surf->height > dst_tex->height &&
+               src_surf->width == dst_tex->width);
+          const float hr_sy = src_surf->scaled ? src_surf->scale_y : 1.0f;
+          const uint32_t hr_y_off =
+              (is_half_res_upgraded && tiling_count_ > 1u && pred_mask_ == 0xCu &&
+               tile_rects_[1].top > 0)
+                  ? static_cast<uint32_t>(std::lround((tile_rects_[1].top / 2.0) * hr_sy))
+                  : 0u;
           // For same-size depth resolves with sr_origin == dp_origin (e.g. shadow cascades
           // resolving a tight caster bounding box from a cleared 1024x1024 DSV), blit the full
           // surface so cleared border texels (1.0) are preserved in dst_tex instead of 0.0.
           const bool same_size_in_place =
               (is_depth_resolve && sw == dw && sh == dh && tiling_count_ <= 1 &&
                (!has_valid_sr || (sr_l == dp_x && sr_t == dp_y)));
-          if (!same_size_in_place && (has_valid_sr || dp_x > 0 || dp_y > 0)) {
+          if (!same_size_in_place && (has_valid_sr || dp_x > 0 || dp_y > 0 || is_half_res_upgraded)) {
             const uint32_t dx0 =
                 static_cast<uint32_t>(std::clamp<int32_t>(dp_x, 0, static_cast<int32_t>(dw)));
             const uint32_t dy0 =
@@ -8568,15 +8592,20 @@ void NativeD3DDevice::ResolveWorkerLocked(const CmdDevResolve& p) {
             const uint32_t sx0 = has_valid_sr
                                      ? static_cast<uint32_t>(std::clamp<int32_t>(sr_l, 0, static_cast<int32_t>(sw)))
                                      : 0u;
-            const uint32_t sy0 = has_valid_sr
-                                     ? static_cast<uint32_t>(std::clamp<int32_t>(sr_t, 0, static_cast<int32_t>(sh)))
-                                     : 0u;
+            const uint32_t base_sy0 =
+                has_valid_sr
+                    ? static_cast<uint32_t>(std::clamp<int32_t>(sr_t, 0, static_cast<int32_t>(sh)))
+                    : 0u;
             const uint32_t sx1 = has_valid_sr
                                      ? static_cast<uint32_t>(std::clamp<int32_t>(sr_r, 0, static_cast<int32_t>(sw)))
                                      : std::min(sw, dw > dx0 ? dw - dx0 : 0u);
-            const uint32_t sy1 = has_valid_sr
-                                     ? static_cast<uint32_t>(std::clamp<int32_t>(sr_b, 0, static_cast<int32_t>(sh)))
-                                     : std::min(sh, dh > dy0 ? dh - dy0 : 0u);
+            const uint32_t base_sy1 =
+                has_valid_sr
+                    ? static_cast<uint32_t>(std::clamp<int32_t>(sr_b, 0, static_cast<int32_t>(sh)))
+                    : std::min(sh, dh > dy0 ? dh - dy0 : 0u);
+            const uint32_t apply_y_off = (hr_y_off > 0u && base_sy0 < hr_y_off) ? hr_y_off : 0u;
+            const uint32_t sy0 = std::min(sh, base_sy0 + apply_y_off);
+            const uint32_t sy1 = std::min(sh, base_sy1 + apply_y_off);
             const uint32_t cw = std::min(sx1 > sx0 ? sx1 - sx0 : 0u, dw > dx0 ? dw - dx0 : 0u);
             const uint32_t ch = std::min(sy1 > sy0 ? sy1 - sy0 : 0u, dh > dy0 ? dh - dy0 : 0u);
             if (cw > 0 && ch > 0 && sw > 0 && sh > 0) {

@@ -529,7 +529,7 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.kbm_reset_desc = AllocUtf16BE("RESTORE DEFAULT KEY BINDINGS");
 
   s_strs.save_close_label = AllocUtf16BE("SAVE AND CLOSE");
-  s_strs.save_close_desc = AllocUtf16BE("SAVE GAME PROGRESS AND CLOSE APPLICATION CLEANLY");
+  s_strs.save_close_desc = AllocUtf16BE("SAVES AND CLOSES THE GAME TO DESKTOP");
   s_strs.save_close_prompt = AllocUtf16BE("SAVE PROGRESS AND CLOSE THE GAME?");
   s_strs.save_close_yes = AllocUtf16BE("YES");
   s_strs.save_close_no = AllocUtf16BE("NO");
@@ -731,15 +731,17 @@ uint32_t CreateCustomMultiOptionItem(PPCContext& ctx, uint8_t* base, uint32_t pa
 }
 
 uint32_t CreateActionItem(PPCContext& ctx, uint8_t* base, uint32_t panel, uint32_t label_str,
-                          uint32_t desc_str, uint32_t action_type, uint32_t action_arg) {
+                          uint32_t desc_str, uint32_t action_type, uint32_t action_arg,
+                          bool use_col0 = false) {
   ctx.r3.u64 = panel;
   sub_828F3260(ctx, base);
   const uint32_t item = ctx.r3.u32;
   if (!item) return 0u;
 
+  // Pause menu tabs (e.g. Tab 4 SYSTEM) render column 0 (r4); Options screens (23/28) render column 1 (r5).
   ctx.r3.u64 = item;
-  ctx.r4.u64 = 0;
-  ctx.r5.u64 = label_str;
+  ctx.r4.u64 = use_col0 ? label_str : 0u;
+  ctx.r5.u64 = use_col0 ? 0u : label_str;
   sub_828F3400(ctx, base);
 
   Store8(item + 178u, desc_str ? 1u : 0u);
@@ -2408,7 +2410,7 @@ void TickPendingCleanShutdown(PPCContext& ctx, uint8_t* base) {
 }  // namespace crackdown2
 
 // sub_828C5358(pause_screen, tab_idx): Pause Menu tab item builder.
-// Append a 5th "SAVE AND CLOSE" action on Tab 4 (QUIT / SETTINGS tab, 6 visible slots).
+// Insert a "SAVE AND CLOSE" action on Tab 4 (SYSTEM tab) immediately underneath "SAVE AND QUIT" (index 1).
 REX_HOOK_RAW(sub_828C5358) {
   const uint32_t pause_screen = ctx.r3.u32;
   const uint32_t tab_idx = ctx.r4.u32;
@@ -2429,7 +2431,28 @@ REX_HOOK_RAW(sub_828C5358) {
   const uint64_t saved_r6 = ctx.r6.u64;
   const uint64_t saved_lr = ctx.lr;
 
-  CreateActionItem(ctx, base, panel, s.save_close_label, s.save_close_desc, 3u, kSaveAndCloseMagic);
+  const uint32_t save_close_item =
+      CreateActionItem(ctx, base, panel, s.save_close_label, s.save_close_desc, 3u,
+                       kSaveAndCloseMagic, /*use_col0=*/true);
+  if (save_close_item) {
+    // Move the newly appended item from the end to index 1 (right below "SAVE AND QUIT").
+    const uint32_t new_begin = Load32(panel + 44u);
+    const uint32_t new_end = Load32(panel + 48u);
+    const uint32_t new_count = (new_begin && new_end > new_begin) ? ((new_end - new_begin) >> 2) : 0u;
+    const uint32_t insert_at = 1u;
+    if (new_count > insert_at + 1u) {
+      const uint32_t tail = new_count - 1u;
+      const uint32_t tail_ptr = Load32(new_begin + tail * 4u);
+      for (uint32_t i = tail; i > insert_at; --i) {
+        Store32(new_begin + i * 4u, Load32(new_begin + (i - 1u) * 4u));
+      }
+      Store32(new_begin + insert_at * 4u, tail_ptr);
+    }
+    for (uint32_t i = 0; i < new_count; ++i) {
+      const uint32_t it = Load32(new_begin + i * 4u);
+      if (it) Store32(it + 4u, i);
+    }
+  }
   if (Load32(pause_screen + 64u) != 0u) {
     ctx.r3.u64 = pause_screen;
     ctx.r4.u64 = panel;
@@ -2444,28 +2467,36 @@ REX_HOOK_RAW(sub_828C5358) {
 }
 
 // sub_828C6550(pause_screen, action_id, param, item_idx): Pause Menu item activation dispatcher.
-// When activating item 4 ("SAVE AND CLOSE") on Tab 4, open a native YES/NO confirmation popup.
+// When activating item 1 ("SAVE AND CLOSE") on Tab 4, open a native YES/NO confirmation popup;
+// shift subsequent native items (2..4) back down to (1..3).
 REX_HOOK_RAW(sub_828C6550) {
   const uint32_t screen = ctx.r3.u32;
   const uint32_t action_id = ctx.r4.u32;
   const uint32_t item_idx = ctx.r6.u32;
 
-  if (screen && action_id == 0u && Load32(screen + 344u) == 4u && item_idx == 4u) {
-    if (g_pending_clean_exit.load(std::memory_order_acquire)) return;
-    const auto& s = GetGuestUiStrings();
-    if (s.ready && s.save_close_prompt && s.save_close_yes && s.save_close_no) {
-      const uint64_t saved_r3 = ctx.r3.u64;
-      const uint64_t saved_lr = ctx.lr;
-      ctx.r3.u64 = s.save_close_prompt;
-      sub_828B2308(ctx, base);
-      const uint32_t handle = ctx.r3.u32;
-      g_save_close_popup_handle.store(handle, std::memory_order_release);
-      ctx.r3.u64 = s.save_close_yes;
-      sub_82896C18(ctx, base);
-      ctx.r3.u64 = s.save_close_no;
-      sub_82896C18(ctx, base);
-      ctx.r3.u64 = saved_r3;
-      ctx.lr = saved_lr;
+  if (screen && action_id == 0u && Load32(screen + 344u) == 4u) {
+    if (item_idx == 1u) {
+      if (g_pending_clean_exit.load(std::memory_order_acquire)) return;
+      const auto& s = GetGuestUiStrings();
+      if (s.ready && s.save_close_prompt && s.save_close_yes && s.save_close_no) {
+        const uint64_t saved_r3 = ctx.r3.u64;
+        const uint64_t saved_lr = ctx.lr;
+        ctx.r3.u64 = s.save_close_prompt;
+        sub_828B2308(ctx, base);
+        const uint32_t handle = ctx.r3.u32;
+        g_save_close_popup_handle.store(handle, std::memory_order_release);
+        ctx.r3.u64 = s.save_close_yes;
+        sub_82896C18(ctx, base);
+        ctx.r3.u64 = s.save_close_no;
+        sub_82896C18(ctx, base);
+        ctx.r3.u64 = saved_r3;
+        ctx.lr = saved_lr;
+        return;
+      }
+    } else if (item_idx >= 2u) {
+      ctx.r6.u64 = item_idx - 1u;
+      __imp__sub_828C6550(ctx, base);
+      ctx.r6.u64 = item_idx;
       return;
     }
   }

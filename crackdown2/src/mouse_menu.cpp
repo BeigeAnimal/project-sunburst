@@ -331,8 +331,9 @@ void SyncMapScaleformAndRenderer(PPCContext& ctx, uint8_t* base, uint32_t map, f
   const uint32_t owner_holder = Load32(base, map + 88u);
   const uint32_t movie = owner_holder ? Load32(base, owner_holder + 264u) : 0u;
   if (movie) {
-    SetMovieNumberVar(ctx, base, movie, "map.inside._x", static_cast<double>(inside_x));
-    SetMovieNumberVar(ctx, base, movie, "map.inside._y", static_cast<double>(inside_y));
+    // Match sub_828915A0's SV_Sticky (2) mode so Scaleform doesn't retain stale unscaled coords.
+    SetMovieNumberVar(ctx, base, movie, "map.inside._x", static_cast<double>(inside_x), 2);
+    SetMovieNumberVar(ctx, base, movie, "map.inside._y", static_cast<double>(inside_y), 2);
   }
 }
 
@@ -471,6 +472,16 @@ uint32_t CallGetMapHoveredIcon(PPCContext& ctx, uint8_t* base, uint32_t map) {
   ctx.r3.u64 = map;
   sub_82891538(ctx, base);
   return ctx.r3.u32;
+}
+
+float CallGetStickAxis(PPCContext& ctx, uint8_t* base, uint32_t ctrl, uint32_t stick,
+                       uint32_t axis) {
+  ScopedGuestRegs guard(ctx);
+  ctx.r3.u64 = ctrl;
+  ctx.r4.u64 = stick;
+  ctx.r5.u64 = axis;
+  sub_823BD348(ctx, base);
+  return static_cast<float>(ctx.f1.f64);
 }
 
 // Projects a world-space map icon to its target (inside_x, inside_y) coordinates using
@@ -1943,6 +1954,86 @@ void MouseMenu::OnMapPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t map, boo
   }
 }
 
+void MouseMenu::OnMapPostUpdate(PPCContext& ctx, uint8_t* base, uint32_t map, uint32_t pre_mode,
+                                float pre_x, float pre_y, bool force_snap) {
+  if (!base || !ValidGuestAddr(map) || force_snap || !IsSimGameClockEnabled()) return;
+  if (pre_mode != 0u && pre_mode != 4u) return;
+
+  const float scale = GetSimStepScale();
+  if (!std::isfinite(scale) || scale <= 0.0f || scale >= 1.0f) return;
+
+  const float post_x = LoadFloat(base, map + 36u);
+  const float post_y = LoadFloat(base, map + 40u);
+  if (post_x == pre_x && post_y == pre_y) return;
+
+  // In sub_828915A0 (CMap::Update), mode 0 & mode 4 left-stick pan and mode 4 icon auto-snap
+  // lerp are mutually exclusive per frame and both apply unscaled 30 Hz per-frame constants:
+  //   - Pan:  inside += (-stick_x, +stick_y) * *(float*)0x820F7E50
+  //   - Snap: inside += (target - inside) * *(float*)0x82114960
+  // When stick pans in mode 4, sub_828915A0 clears map+8 to -1 and updates map+80 to now_ms,
+  // skipping auto-snap. When auto-snap runs in mode 4, map+8 holds the snapped icon index >= 0.
+  const int32_t post_icon = static_cast<int32_t>(Load32(base, map + 8u));
+  float new_x = post_x;
+  float new_y = post_y;
+
+  if (pre_mode == 4u && post_icon >= 0) {
+    const uint32_t layer = Load32(base, map + 12u);
+    float target_x = post_x;
+    float target_y = post_y;
+    bool have_target = false;
+    if (layer < 42u) {
+      const uint32_t vec_ea = kGuestMapIconLayersAddr + (layer << 4);
+      const uint32_t beg = Load32(base, vec_ea + 4u);
+      const uint32_t end = Load32(base, vec_ea + 8u);
+      const int32_t count = (beg && end > beg) ? static_cast<int32_t>((end - beg) >> 2) : 0;
+      if (post_icon < count) {
+        const uint32_t icon = Load32(base, beg + static_cast<uint32_t>(post_icon) * 4u);
+        have_target = ProjectMapIconToInsideCoords(ctx, base, map, icon, target_x, target_y);
+      }
+    }
+    const float k = LoadFloat(base, 0x82114960u);
+    if (have_target && std::isfinite(k) && k > 0.0f && k < 1.0f) {
+      const float rem_x = target_x - pre_x;
+      const float rem_y = target_y - pre_y;
+      if ((std::fabs(rem_x) + std::fabs(rem_y)) > 0.25f) {
+        const float k_scaled = 1.0f - std::pow(1.0f - k, scale);
+        new_x = pre_x + rem_x * k_scaled;
+        new_y = pre_y + rem_y * k_scaled;
+      } else {
+        new_x = target_x;
+        new_y = target_y;
+      }
+    }
+  } else {
+    const float inside_w = LoadFloat(base, map + 44u);
+    const float inside_h = LoadFloat(base, map + 48u);
+    const float center_x = LoadFloat(base, map + 52u);
+    const float center_y = LoadFloat(base, map + 56u);
+    const float half = LoadFloat(base, 0x820EAA48u);
+    const float min_x = center_x - inside_w * half;
+    const float max_x = center_x + inside_w * half;
+    const float min_y = center_y - inside_h * half;
+    const float max_y = center_y + inside_h * half;
+
+    const uint32_t ctrl = Load32(base, kGuestActiveControllerAddr);
+    const float pan_speed = LoadFloat(base, 0x820F7E50u);
+    if (post_x != pre_x) {
+      const float raw_dx = -CallGetStickAxis(ctx, base, ctrl, 0u, 0u) * pan_speed;
+      const float dx_30hz = (raw_dx * (post_x - pre_x) > 0.0f) ? raw_dx : (post_x - pre_x);
+      new_x = std::clamp(pre_x + dx_30hz * scale, min_x, max_x);
+    }
+    if (post_y != pre_y) {
+      const float raw_dy = CallGetStickAxis(ctx, base, ctrl, 0u, 1u) * pan_speed;
+      const float dy_30hz = (raw_dy * (post_y - pre_y) > 0.0f) ? raw_dy : (post_y - pre_y);
+      new_y = std::clamp(pre_y + dy_30hz * scale, min_y, max_y);
+    }
+  }
+
+  if (new_x != post_x || new_y != post_y) {
+    SyncMapScaleformAndRenderer(ctx, base, map, new_x, new_y);
+  }
+}
+
 void MouseMenu::OnDropMapPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t drop_screen,
                                    uint32_t& out_inject_buttons) {
   out_inject_buttons = 0u;
@@ -1969,6 +2060,7 @@ void MouseMenu::OnPopupPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t popup_
   if (!base || !popup_screen) return;
   const int32_t opt_count = static_cast<int32_t>(Load32(base, popup_screen + 324u));
   if (opt_count <= 0) {
+    last_popup_movie_ = 0u;
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupPopup);
     return;
   }
@@ -1980,6 +2072,7 @@ void MouseMenu::OnPopupPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t popup_
 
   const uint32_t popup_data = Load32(base, kGuestPopupDataPtrAddr);
   if (!popup_data) {
+    last_popup_movie_ = 0u;
     PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupPopup);
     return;
   }
@@ -1988,6 +2081,15 @@ void MouseMenu::OnPopupPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t popup_
   const bool kbm_active = PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
   const bool need_popup_sync =
       (popup_movie != last_popup_movie_ || kbm_active != last_popup_kbm_active_);
+
+  // Lightweight periodic guard (SV_Normal=0) in case Scaleform re-shows option%dButton after
+  // popup open/animation (same pattern as footer/social button hiding).
+  static int64_t s_last_popup_rehide_ms = 0;
+  const int64_t now_ms = NowMs();
+  const bool periodic_rehide = kbm_active && ((now_ms - s_last_popup_rehide_ms) >= 60);
+  if (periodic_rehide) {
+    s_last_popup_rehide_ms = now_ms;
+  }
 
   PromptGlyphSubmit popup_submits[4]{};
   size_t popup_submit_count = 0;
@@ -2003,9 +2105,10 @@ void MouseMenu::OnPopupPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t popup_
     const uint32_t mask = 1u << bit_idx;
     if (opt_active && bit_idx == 13u) back_btn_mask = mask;  // B button option (Cancel / No)
 
-    char var_btn_vis[48], var_btn_x[48], var_btn_y[48];
+    char var_btn_vis[48], var_btn_alpha[48], var_btn_x[48], var_btn_y[48];
     char var_txt_x[48], var_txt_y[48], var_txt_w[48], var_txt_h[48];
     std::snprintf(var_btn_vis, sizeof(var_btn_vis), "option%dButton._visible", i + 1);
+    std::snprintf(var_btn_alpha, sizeof(var_btn_alpha), "option%dButton._alpha", i + 1);
     std::snprintf(var_btn_x, sizeof(var_btn_x), "option%dButton._x", i + 1);
     std::snprintf(var_btn_y, sizeof(var_btn_y), "option%dButton._y", i + 1);
     std::snprintf(var_txt_x, sizeof(var_txt_x), "option%dText._x", i + 1);
@@ -2015,8 +2118,22 @@ void MouseMenu::OnPopupPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t popup_
 
     const bool want_native_vis = kbm_active ? false : opt_active;
     if (popup_movie && (need_popup_sync || last_popup_opt_vis_[i] != want_native_vis)) {
-      SetMovieBoolVar(ctx, base, popup_movie, var_btn_vis, want_native_vis);
+      ScopedHostGfxFlag host_guard;
+      SetMovieBoolVar(ctx, base, popup_movie, var_btn_vis, want_native_vis, 2);
+      SetMovieNumberVar(ctx, base, popup_movie, var_btn_alpha, want_native_vis ? 100.0 : 0.0, 2);
       last_popup_opt_vis_[i] = want_native_vis;
+    } else if (popup_movie && periodic_rehide && opt_active) {
+      bool cur_vis = true;
+      double cur_alpha = 100.0;
+      double dummy_num = 0.0;
+      bool dummy_b = false;
+      const bool got_v = TryGetMovieVar(ctx, base, popup_movie, var_btn_vis, dummy_num, cur_vis);
+      const bool got_a = TryGetMovieVar(ctx, base, popup_movie, var_btn_alpha, cur_alpha, dummy_b);
+      if (!got_v || cur_vis || !got_a || cur_alpha > 1.0) {
+        ScopedHostGfxFlag host_guard;
+        SetMovieBoolVar(ctx, base, popup_movie, var_btn_vis, false, 0);
+        SetMovieNumberVar(ctx, base, popup_movie, var_btn_alpha, 0.0, 0);
+      }
     }
 
     if (!opt_active) continue;
@@ -2221,10 +2338,24 @@ REX_HOOK_RAW(sub_828C4448) {
 
 // sub_828915A0(CMap* map, bool force_snap): Tactical Map update (Pause Map & Drop Map).
 REX_HOOK_RAW(sub_828915A0) {
+  const uint32_t map = ctx.r3.u32;
   bool force_snap = (ctx.r4.u32 & 0xFFu) != 0u;
-  crackdown2::MouseMenu::Instance().OnMapPreUpdate(ctx, base, ctx.r3.u32, force_snap);
+  crackdown2::MouseMenu::Instance().OnMapPreUpdate(ctx, base, map, force_snap);
   if (force_snap) ctx.r4.u64 = 1u;
+
+  uint32_t pre_mode = 0u;
+  float pre_x = 0.0f;
+  float pre_y = 0.0f;
+  if (base && map >= 0x00010000u && map < 0xF0000000u) {
+    pre_mode = rex::memory::load_and_swap<uint32_t>(base + map + 4u);
+    pre_x = std::bit_cast<float>(rex::memory::load_and_swap<uint32_t>(base + map + 36u));
+    pre_y = std::bit_cast<float>(rex::memory::load_and_swap<uint32_t>(base + map + 40u));
+  }
+
   __imp__sub_828915A0(ctx, base);
+
+  crackdown2::MouseMenu::Instance().OnMapPostUpdate(ctx, base, map, pre_mode, pre_x, pre_y,
+                                                    force_snap);
 }
 
 // sub_828BE0F0(drop_screen): Agency Extraction / Drop Point Map screen update.

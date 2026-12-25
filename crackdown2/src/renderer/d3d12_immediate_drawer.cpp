@@ -428,9 +428,12 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
   ProcessImGuiTextureUpdates(draw_data);
   ProcessPendingTextureOps();
 
-  const float fb_w = draw_data.DisplaySize.x * draw_data.FramebufferScale.x;
-  const float fb_h = draw_data.DisplaySize.y * draw_data.FramebufferScale.y;
-  if (fb_w <= 0.0f || fb_h <= 0.0f || draw_data.CmdListsCount <= 0) return;
+  const float rt_w = static_cast<float>(backend.width());
+  const float rt_h = static_cast<float>(backend.height());
+  if (draw_data.DisplaySize.x <= 0.0f || draw_data.DisplaySize.y <= 0.0f ||
+      rt_w <= 0.0f || rt_h <= 0.0f || draw_data.CmdListsCount <= 0) {
+    return;
+  }
 
   ReplayCmdList* cmd = backend.cmd();
   backend.SetDescriptorHeapsIfChanged();
@@ -441,8 +444,8 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
   D3D12_VIEWPORT vp{};
   vp.TopLeftX = 0.0f;
   vp.TopLeftY = 0.0f;
-  vp.Width = static_cast<float>(backend.width());
-  vp.Height = static_cast<float>(backend.height());
+  vp.Width = rt_w;
+  vp.Height = rt_h;
   vp.MinDepth = 0.0f;
   vp.MaxDepth = 1.0f;
   cmd->RSSetViewports(1, &vp);
@@ -455,10 +458,11 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
     cmd->SetGraphicsRootDescriptorTable(2, sampler_linear_clamp_.gpu);
   }
 
+  // sdk/src/ui/imgui_host.cpp sets io.DisplaySize = physical / content_scale without updating
+  // io.DisplayFramebufferScale (left at 1.0). Derive clip scale from the actual viewport-to-
+  // DisplaySize ratio so scissor rects match the ortho vertex transform under Windows DPI scaling.
   const ImVec2 clip_off = draw_data.DisplayPos;
-  const ImVec2 clip_scale = draw_data.FramebufferScale;
-  const float rt_w = static_cast<float>(backend.width());
-  const float rt_h = static_cast<float>(backend.height());
+  const ImVec2 clip_scale(rt_w / draw_data.DisplaySize.x, rt_h / draw_data.DisplaySize.y);
 
   std::lock_guard<std::mutex> lock(tex_mutex_);
   for (int n = 0; n < draw_data.CmdListsCount; ++n) {
@@ -505,10 +509,14 @@ void D3D12ImmediateDrawer::RenderOverlays(ImDrawData& draw_data) {
         continue;
       }
 
-      const float x1 = std::clamp((pcmd.ClipRect.x - clip_off.x) * clip_scale.x, 0.0f, rt_w);
-      const float y1 = std::clamp((pcmd.ClipRect.y - clip_off.y) * clip_scale.y, 0.0f, rt_h);
-      const float x2 = std::clamp((pcmd.ClipRect.z - clip_off.x) * clip_scale.x, 0.0f, rt_w);
-      const float y2 = std::clamp((pcmd.ClipRect.w - clip_off.y) * clip_scale.y, 0.0f, rt_h);
+      const float x1 =
+          std::clamp(std::floor((pcmd.ClipRect.x - clip_off.x) * clip_scale.x), 0.0f, rt_w);
+      const float y1 =
+          std::clamp(std::floor((pcmd.ClipRect.y - clip_off.y) * clip_scale.y), 0.0f, rt_h);
+      const float x2 =
+          std::clamp(std::ceil((pcmd.ClipRect.z - clip_off.x) * clip_scale.x), 0.0f, rt_w);
+      const float y2 =
+          std::clamp(std::ceil((pcmd.ClipRect.w - clip_off.y) * clip_scale.y), 0.0f, rt_h);
       if (x2 <= x1 || y2 <= y1) continue;
 
       D3D12_RECT rect{static_cast<LONG>(x1), static_cast<LONG>(y1),

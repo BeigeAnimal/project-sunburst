@@ -27,6 +27,7 @@
 #include "ap/bridge.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -105,6 +106,8 @@ void ReportSites() {
 namespace crackdown2 {
 void ReportDiagHighFpsFns();
 bool DiagHighFpsEnabled();
+bool IsSimGameClockEnabled() { return Sim().game_clock; }
+float GetSimStepScale() { return StepScale(); }
 // Called once per guest frame, right after the frame pacer (hooks_frametime.cpp).
 void UpdateSimClock() {
   if (Sim().diag) ReportSites();
@@ -444,13 +447,96 @@ REX_HOOK_RAW(sub_82293230) {
 //    shrinks as dt^2 (~45x at 200 FPS). Both sub_822489D8 and next-frame sub_822498F8 compare *(ctrl + 312)
 //    against fixed 30 Hz thresholds; failing that check prevents resetting the stuck timer *(ctrl + 316) and
 //    strips ground support while climbing/stepping onto corners. Normalize *(ctrl + 312) to 30 Hz equivalent.
-// 2. sub_825984E8 scales its forward ledge-grab lookahead by dt, shrinking reach at >30 FPS.
-// 3. The ledge-hang/climb state machine (sub_825A53B8, sub_825A5B88, sub_825A4BA8, sub_825A5DD8) uses
-//    hardcoded per-frame byte counters (+3154, +3149, +3150, +3148, +3155). Pace them at 30 Hz while keeping
-//    sub_825A5AF8's synchronous two-step initialization untouched.
+// 2. sub_825984E8 belongs to actor+100 (fall/land/ground-impact, not ledge-grab). Its dt-scaled
+//    lookahead drives landing raycasts (note: actor+100 active bit also blocks ledge-grab in
+//    sub_8259D060). Keep the existing 30 Hz dt floor pending separate A/B testing.
+// 3. The ledge-hang/climb state machine (sub_825A53B8, sub_825A5B88, sub_825A4BA8) uses
+//    hardcoded per-frame byte counters (+3154, +3149, +3150, +3148). In sub_825A53B8, each call
+//    also subtracts *(vec4*)(ctrl + 2416) = (startPos - targetPos) * 0.25 from currentPos; running
+//    that subtraction on non-30Hz frames while holding +3154 overshoots targetPos by ~6-8x (~1m
+//    below the ledge at 230 FPS). Temporarily zero ctrl+2416 on held frames so velocity zeroing
+//    and transform locking still run every frame while total displacement stays exactly 1.0*delta.
+// 4. sub_82348480 wipes airborne upward velY (ctrl+356) to 0 on the first frame Havok's integrate
+//    (sub_823AFDC0) grazes an overhang/bevel lip. At 30 FPS a single 33 ms integrate sweeps ~35 cm
+//    and deflects horizontally past protruding bevels; at 230 FPS each 4.3 ms step only sweeps
+//    ~4.5 cm and wipes velY on the first graze before horizontal deflection can clear the lip.
+//    Debounce airborne upward velY wipes over a 50 ms window so overhangs clear like 30 FPS while
+//    flat ceilings still stop the jump normally.
 namespace {
 thread_local uint32_t t_climb_init_depth = 0u;
+
+struct CeilingGraceEntry {
+  uint32_t ctrl = 0;
+  float accum_s = 0.0f;
+  uint64_t stamp = 0;
+};
+std::mutex g_ceiling_grace_mutex;
+std::array<CeilingGraceEntry, 32> g_ceiling_grace{};
+uint64_t g_ceiling_grace_stamp = 0;
+constexpr float kCeilingGraceSec = 0.050f;
 }  // namespace
+
+REX_HOOK_RAW(sub_82348480) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const uint32_t desired_vel = ctx.r5.u32;
+  const float dt = float(ctx.f1.f64);
+  const bool active = base && Fix(7) && ctrl != 0u && dt > 0.0f && dt < 1.0f / 30.0f;
+  const float prev_vy = active ? std::bit_cast<float>(REX_LOAD_U32(ctrl + 356u)) : 0.0f;
+  const float desired_vy =
+      (active && desired_vel) ? std::bit_cast<float>(REX_LOAD_U32(desired_vel + 4u)) : 0.0f;
+
+  __imp__sub_82348480(ctx, base);
+
+  if (!active) return;
+  const float after_vy = std::bit_cast<float>(REX_LOAD_U32(ctrl + 356u));
+  const bool wiped_upward = (prev_vy > 0.05f && desired_vy > 0.05f && after_vy == 0.0f);
+
+  std::lock_guard<std::mutex> lock(g_ceiling_grace_mutex);
+  CeilingGraceEntry* match = nullptr;
+  CeilingGraceEntry* free_slot = nullptr;
+  CeilingGraceEntry* oldest = &g_ceiling_grace[0];
+  for (auto& e : g_ceiling_grace) {
+    if (e.ctrl == ctrl) {
+      match = &e;
+      break;
+    }
+    if (e.ctrl == 0u && !free_slot) free_slot = &e;
+    if (e.stamp < oldest->stamp) oldest = &e;
+  }
+
+  if (!wiped_upward) {
+    if (match) {
+      match->ctrl = 0u;
+      match->accum_s = 0.0f;
+    }
+    return;
+  }
+
+  CeilingGraceEntry* slot = match ? match : (free_slot ? free_slot : oldest);
+  if (slot->ctrl != ctrl) {
+    slot->ctrl = ctrl;
+    slot->accum_s = 0.0f;
+  }
+  slot->accum_s += dt;
+  slot->stamp = ++g_ceiling_grace_stamp;
+
+  if (slot->accum_s < kCeilingGraceSec) {
+    REX_STORE_U32(ctrl + 356u, std::bit_cast<uint32_t>(prev_vy));
+    const float post_vy = std::bit_cast<float>(REX_LOAD_U32(ctrl + 404u));
+    if (post_vy < prev_vy) {
+      REX_STORE_U32(ctrl + 404u, std::bit_cast<uint32_t>(prev_vy));
+    }
+    if (DiagHighFps()) {
+      static Clock::time_point last_log{};
+      const Clock::time_point now = Clock::now();
+      if (now - last_log > std::chrono::milliseconds(100)) {
+        last_log = now;
+        REXLOG_INFO("diag_highfps: sub_82348480 deferred ceiling wipe ctrl={:08X} prev_vy={:.2f} accum_ms={:.1f}",
+                    ctrl, prev_vy, slot->accum_s * 1000.0f);
+      }
+    }
+  }
+}
 
 REX_HOOK_RAW(sub_822489D8) {
   const uint32_t ctrl = ctx.r3.u32;
@@ -487,10 +573,24 @@ REX_HOOK_RAW(sub_825A58D8) {
 REX_HOOK_RAW(sub_825A53B8) {
   const uint32_t ctrl = ctx.r3.u32;
   const bool hold = base && Fix(7) && !ClimbTick30Hz() && t_climb_init_depth == 0u && ctrl != 0u;
-  if (hold && REX_LOAD_U8(ctrl + 3154u) > 0u) {
-    return;
+  const uint8_t prev_3154 = hold ? REX_LOAD_U8(ctrl + 3154u) : 0u;
+  const bool hold_step = hold && prev_3154 > 0u;
+  uint32_t saved_delta[4]{};
+  if (hold_step) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      saved_delta[i] = REX_LOAD_U32(ctrl + 2416u + i * 4u);
+      REX_STORE_U32(ctrl + 2416u + i * 4u, 0u);
+    }
   }
   __imp__sub_825A53B8(ctx, base);
+  if (hold_step) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      REX_STORE_U32(ctrl + 2416u + i * 4u, saved_delta[i]);
+    }
+    if (REX_LOAD_U8(ctrl + 3154u) == uint8_t(prev_3154 - 1u)) {
+      REX_STORE_U8(ctrl + 3154u, prev_3154);
+    }
+  }
 }
 
 REX_HOOK_RAW(sub_825A5B88) {
@@ -500,11 +600,16 @@ REX_HOOK_RAW(sub_825A5B88) {
   const uint8_t prev_3150 = hold ? REX_LOAD_U8(ctrl + 3150u) : 0u;
   __imp__sub_825A5B88(ctx, base);
   if (hold) {
-    if (prev_3149 > 0u && REX_LOAD_U8(ctrl + 3149u) == uint8_t(prev_3149 - 1u)) {
-      REX_STORE_U8(ctrl + 3149u, prev_3149);
-    }
-    if (prev_3150 > 0u && REX_LOAD_U8(ctrl + 3150u) == uint8_t(prev_3150 - 1u)) {
-      REX_STORE_U8(ctrl + 3150u, prev_3150);
+    const uint32_t actor_obj = REX_LOAD_U32(ctrl + 16u);
+    const uint32_t inner = actor_obj ? REX_LOAD_U32(actor_obj + 304u) : 0u;
+    const uint32_t action = inner ? REX_LOAD_U32(inner + 5356u) : 0u;
+    if (action != 39u && action != 41u) {
+      if (prev_3149 > 0u && REX_LOAD_U8(ctrl + 3149u) == uint8_t(prev_3149 - 1u)) {
+        REX_STORE_U8(ctrl + 3149u, prev_3149);
+      }
+      if (prev_3150 > 0u && REX_LOAD_U8(ctrl + 3150u) == uint8_t(prev_3150 - 1u)) {
+        REX_STORE_U8(ctrl + 3150u, prev_3150);
+      }
     }
   }
 }
@@ -516,15 +621,5 @@ REX_HOOK_RAW(sub_825A4BA8) {
   __imp__sub_825A4BA8(ctx, base);
   if (hold && prev_3148 < 3u && REX_LOAD_U8(ctrl + 3148u) == uint8_t(prev_3148 + 1u)) {
     REX_STORE_U8(ctrl + 3148u, prev_3148);
-  }
-}
-
-REX_HOOK_RAW(sub_825A5DD8) {
-  const uint32_t ctrl = ctx.r3.u32;
-  const bool hold = base && Fix(7) && !ClimbTick30Hz() && ctrl != 0u;
-  const uint8_t prev_3155 = hold ? REX_LOAD_U8(ctrl + 3155u) : 0u;
-  __imp__sub_825A5DD8(ctx, base);
-  if (hold && prev_3155 < 255u && REX_LOAD_U8(ctrl + 3155u) == uint8_t(prev_3155 + 1u)) {
-    REX_STORE_U8(ctrl + 3155u, prev_3155);
   }
 }

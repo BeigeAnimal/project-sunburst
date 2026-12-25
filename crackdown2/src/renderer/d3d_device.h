@@ -1110,6 +1110,7 @@ class NativeD3DDevice {
     uint64_t resolve_gen = UINT64_MAX;
     uint32_t pred_mask = 0;
     uint32_t tiling_count = 0;
+    uint8_t rt_half_res = 0;
     uint32_t srv_2d = 0;
     uint32_t srv_cube = 0;
     uint32_t bias_bits = 0;

@@ -25,6 +25,8 @@ void SetLiveFpsCap(int32_t fps);
 int32_t GetLiveFpsCap();
 // --crackdown2.sim_game_clock: measures this frame (hooks_framerate.cpp); called from the per-frame hook.
 void UpdateSimClock();
+bool IsSimGameClockEnabled();
+float GetSimStepScale();
 // Polls in-flight guest XContent save tasks and triggers clean App::RequestShutdown once flushed.
 void TickPendingCleanShutdown(PPCContext& ctx, uint8_t* base);
 // Tracks raw physical controller button masks (before KB&M merge) across pads 0..3.

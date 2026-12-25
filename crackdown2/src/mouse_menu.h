@@ -65,6 +65,8 @@ class MouseMenu {
 
   // Called from our REX_HOOK_RAW(sub_828915A0) (CMap::Update for Pause Map & Drop Map).
   void OnMapPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t map, bool& force_snap);
+  void OnMapPostUpdate(PPCContext& ctx, uint8_t* base, uint32_t map, uint32_t pre_mode,
+                       float pre_x, float pre_y, bool force_snap);
 
   // Called from our REX_HOOK_RAW(sub_828BE0F0) (Agency Extraction / Drop Map screen).
   void OnDropMapPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t drop_screen,
