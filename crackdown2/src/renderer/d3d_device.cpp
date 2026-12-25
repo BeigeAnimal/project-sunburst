@@ -5269,20 +5269,33 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   WriteF32(109, 1.0f / static_cast<float>(std::max(rt_w, 1u)));
   WriteF32(110, 1.0f / static_cast<float>(std::max(rt_h, 1u)));
   // D3D9 -> D3D12 half-pixel center adjustment (+1/vpW, -1/vpH) when viewport transform is enabled.
-  // When NVIDIA DLAA is active, also inject Halton(2, 3) sub-pixel jitter on 3D main-scene draws
-  // and capture the main-scene depth surface for motion vector synthesis.
+  // When temporal AA (DLAA / FSRAA / XeSS AA) or AO is active, capture the main-scene depth
+  // surface and perspective ViewProj matrix on true 3D draws only (excluding Scaleform HUD/menu
+  // draws, which bind D32S8 for stencil masking with a flat Z range or depth testing disabled,
+  // as well as any post-AA HUD draws), and inject Halton(2, 3) sub-pixel jitter on 3D draws.
+  const auto cur_aa_mode =
+      static_cast<AntiAliasingMode>(aa_preset_.load(std::memory_order_relaxed));
+  const bool is_temporal_aa =
+      (cur_aa_mode == AntiAliasingMode::kDlaa ||
+       cur_aa_mode == AntiAliasingMode::kFsraa ||
+       cur_aa_mode == AntiAliasingMode::kXessAa);
+  const bool need_scene_depth_vp =
+      is_temporal_aa || (ao_preset_.load(std::memory_order_relaxed) != 0u);
+  bool is_main_3d_draw = false;
   if (!viewport_disabled) {
     const float vp_w =
         std::max(1e-3f, (viewport_.width > 0.0f ? viewport_.width : static_cast<float>(std::max(rt_w, 1u))) * draw_sx);
     const float vp_h =
         std::max(1e-3f, (viewport_.height > 0.0f ? viewport_.height : static_cast<float>(std::max(rt_h, 1u))) * draw_sy);
     float jx = 0.0f, jy = 0.0f;
-    const bool is_main_3d_draw =
+    const bool has_3d_z_range = (std::fabs(viewport_.max_z - viewport_.min_z) > 1e-4f);
+    const bool z_enable =
+        !dev_ptr || ((LoadBE32Fast(dev_ptr, CDeviceOffset::kRbDepthControl) & 2u) != 0u);
+    is_main_3d_draw =
         (prim_type != D3DPT_RECTLIST && depth_stencil_ != 0 && num_rts > 0 &&
-         rt_w == guest_width_ && rt_h == guest_height_);
-    const bool need_scene_depth =
-        dlaa_jitter_active_ || (ao_preset_.load(std::memory_order_relaxed) != 0u);
-    if (is_main_3d_draw && need_scene_depth) {
+         rt_w == guest_width_ && rt_h == guest_height_ &&
+         !cur_frame_aa_applied_ && has_3d_z_range && z_enable);
+    if (is_main_3d_draw && !cur_frame_ao_applied_ && need_scene_depth_vp) {
       cur_frame_depth_surf_ = depth_stencil_;
     }
     if (is_main_3d_draw && dlaa_jitter_active_) {
@@ -5323,12 +5336,9 @@ bool NativeD3DDevice::PrepareDrawPipeline(uint32_t /*device_addr*/, uint32_t pri
   const uint8_t* vs_src_ptr =
       dev_ptr ? (dev_ptr + CDeviceOffset::kVsConstants)
               : reinterpret_cast<const uint8_t*>(vs_const_f_.data());
-  // Capture main-scene perspective ViewProj matrix (VS c12..c15) once per frame for AO / DLAA / FSRAA.
-  const bool need_scene_vp =
-      dlaa_jitter_active_ || (ao_preset_.load(std::memory_order_relaxed) != 0u);
-  if (need_scene_vp && !cur_frame_has_vp_ && dev_ptr &&
-      !viewport_disabled && prim_type != D3DPT_RECTLIST && depth_stencil_ != 0 && num_rts > 0 &&
-      rt_w == guest_width_ && rt_h == guest_height_) {
+  // Capture main-scene perspective ViewProj matrix (VS c12..c15) once per frame for AO / DLAA / FSRAA / XeSS AA.
+  if (need_scene_depth_vp && !cur_frame_has_vp_ && dev_ptr &&
+      is_main_3d_draw && !cur_frame_ao_applied_) {
     float vp_m[16]{};
     const uint8_t* vp_ptr = dev_ptr + CDeviceOffset::kVsConstants + 12u * 16u;
     for (uint32_t k = 0; k < 16u; ++k) {
@@ -9212,18 +9222,24 @@ void NativeD3DDevice::SwapBlitWorkerLocked(uint32_t front_buffer_addr, uint64_t 
     DescriptorHandle final_srv = src_srv;
 
     const float swap_sharpness = GetSharpnessAmount();
-    if ((ao_mode != AmbientOcclusionMode::kOff || aa_mode != AntiAliasingMode::kOff ||
-         (swap_sharpness > 0.001f && !cur_frame_sharp_applied_)) &&
-        src_res && src_srv.valid()) {
+    const bool want_swap_ao = (ao_mode != AmbientOcclusionMode::kOff && !cur_frame_ao_applied_);
+    const bool want_swap_aa =
+        (aa_mode != AntiAliasingMode::kOff && !aa_needs_depth && !cur_frame_aa_applied_);
+    const bool want_swap_sharp =
+        (aa_mode == AntiAliasingMode::kOff && swap_sharpness > 0.001f && !cur_frame_sharp_applied_);
+    if (aa_needs_depth && !cur_frame_aa_applied_) {
+      // Pure 2D menus / loading screens / Agent Setup (no pre-HUD 3D resolve):
+      // never run temporal AA over HUD/menu elements, and reset history for the next 3D frame.
+      aa_reset_history_.store(true, std::memory_order_release);
+    }
+    if ((want_swap_ao || want_swap_aa || want_swap_sharp) && src_res && src_srv.valid()) {
       const auto desc = src_res->GetDesc();
       const uint32_t w = static_cast<uint32_t>(desc.Width);
       const uint32_t h = desc.Height;
 
       GuestSurface* depth_s = nullptr;
       D3D12_RESOURCE_STATES prev_depth_state = D3D12_RESOURCE_STATE_COMMON;
-      const bool swap_needs_depth =
-          (ao_mode != AmbientOcclusionMode::kOff && !cur_frame_ao_applied_) ||
-          (aa_needs_depth && !cur_frame_aa_applied_);
+      const bool swap_needs_depth = want_swap_ao;
       if (swap_needs_depth && cur_frame_depth_surf_) {
         auto dit = surfaces_.find(cur_frame_depth_surf_);
         if (dit != surfaces_.end() && dit->second.resource && dit->second.srv.valid() &&
@@ -9259,47 +9275,23 @@ void NativeD3DDevice::SwapBlitWorkerLocked(uint32_t front_buffer_addr, uint64_t 
         }
       }
 
-      // 2. Anti-Aliasing pass (FXAA / SMAA, or DLAA / FSRAA / XeSS AA fallback if pre-HUD Resolve did not run).
-      if (aa_mode != AntiAliasingMode::kOff && !cur_frame_aa_applied_) {
+      // 2. Anti-Aliasing pass (spatial FXAA / SMAA only; temporal AA runs strictly pre-HUD).
+      if (want_swap_aa) {
         AAPassInputs aa_in{};
         aa_in.color_res = cur_res;
         aa_in.color_srv = final_srv;
         aa_in.width = w;
         aa_in.height = h;
-        aa_in.jitter_x = dlaa_jitter_x_;
-        aa_in.jitter_y = dlaa_jitter_y_;
+        aa_in.jitter_x = 0.0f;
+        aa_in.jitter_y = 0.0f;
         aa_in.reset_history = aa_reset_history_.exchange(false, std::memory_order_acq_rel);
         aa_in.sharpness = swap_sharpness;
-
-        if (aa_needs_depth && depth_s) {
-          aa_in.depth_res = depth_s->resource.Get();
-          aa_in.depth_srv = depth_s->srv;
-          aa_in.depth_width = depth_s->phys_width;
-          aa_in.depth_height = depth_s->phys_height;
-        }
-        if (aa_needs_depth && cur_frame_has_vp_ && prev_frame_has_vp_) {
-          float inv_cur[16]{};
-          if (InvertMat4(cur_frame_vp_, inv_cur)) {
-            for (int r = 0; r < 4; ++r) {
-              for (int c = 0; c < 4; ++c) {
-                double s = 0.0;
-                for (int k = 0; k < 4; ++k) {
-                  s += static_cast<double>(prev_frame_vp_[r * 4 + k]) *
-                       static_cast<double>(inv_cur[k * 4 + c]);
-                }
-                aa_in.cur_to_prev_clip[r * 4 + c] = static_cast<float>(s);
-              }
-            }
-            aa_in.has_valid_reproj = true;
-          }
-        }
         DescriptorHandle aa_srv = aa_pass_.Apply(aa_mode, aa_in);
         if (aa_srv.valid()) {
           final_srv = aa_srv;
           cur_frame_sharp_applied_ = (swap_sharpness > 0.001f);
         }
-      } else if (aa_mode == AntiAliasingMode::kOff && swap_sharpness > 0.001f &&
-                 !cur_frame_sharp_applied_) {
+      } else if (want_swap_sharp) {
         DescriptorHandle sharp_srv =
             aa_pass_.ApplySharpness(cur_res, final_srv, w, h, swap_sharpness);
         if (sharp_srv.valid()) {
@@ -9354,15 +9346,17 @@ void NativeD3DDevice::SwapBlitWorkerLocked(uint32_t front_buffer_addr, uint64_t 
   }
   cur_frame_has_vp_ = false;
   cur_frame_depth_surf_ = 0;
+  const bool had_pre_hud_aa = cur_frame_aa_applied_;
   cur_frame_ao_applied_ = false;
   cur_frame_aa_applied_ = false;
   cur_frame_sharp_applied_ = false;
   const auto next_aa_mode =
       static_cast<AntiAliasingMode>(aa_preset_.load(std::memory_order_acquire));
   const bool want_jitter =
-      (next_aa_mode == AntiAliasingMode::kFsraa) ||
-      (next_aa_mode == AntiAliasingMode::kDlaa && aa_pass_.IsDlaaAvailable()) ||
-      (next_aa_mode == AntiAliasingMode::kXessAa && aa_pass_.IsXessAvailable());
+      had_pre_hud_aa && !aa_reset_history_.load(std::memory_order_acquire) &&
+      ((next_aa_mode == AntiAliasingMode::kFsraa) ||
+       (next_aa_mode == AntiAliasingMode::kDlaa && aa_pass_.IsDlaaAvailable()) ||
+       (next_aa_mode == AntiAliasingMode::kXessAa && aa_pass_.IsXessAvailable()));
   if (want_jitter) {
     AAPass::ComputeHaltonJitter(stat_swaps_, dlaa_jitter_x_, dlaa_jitter_y_);
     dlaa_jitter_active_ = true;
