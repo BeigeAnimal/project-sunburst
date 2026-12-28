@@ -1573,6 +1573,7 @@ constexpr uint32_t kShaderMetaMagicV2 = 0x324D4443u;  // "CDM2"
 constexpr uint32_t kShaderMetaMagicV3 = 0x334D4443u;  // "CDM3"
 constexpr uint32_t kShaderMetaMagicV4 = 0x344D4443u;  // "CDM4"
 constexpr uint32_t kShaderMetaMagicV5 = 0x354D4443u;  // "CDM5"
+constexpr uint32_t kShaderMetaMagicV6 = 0x364D4443u;  // "CDM6"
 
 int SwzCharToComp(char c) {
   switch (c) {
@@ -1713,14 +1714,44 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
   VFetchIndexBound reg_bound[32][4]{};
   bool is_vid[32][4]{};
   bool is_vid_biased[32][4]{};
+  bool is_vid_half[32][4]{};
   bool is_frac[32][4]{};
   bool is_floor_scaled[32][4]{};
+  int16_t rcp_w_reg[32][4]{};
+  int16_t div_w_reg[32][4]{};
+  int16_t rib_reg[32][4]{};
+  int16_t rib_mul_y_reg[32][4]{};
+  int16_t rib_base_reg[32][4]{};
+  int16_t neg_cap_reg[32][4]{};
+  int16_t wrap_sub_reg[32][4]{};
+  std::string wrap_sub_src[32][4]{};
+  int16_t wrap_ge_reg[32][4]{};
+  std::string wrap_ge_src[32][4]{};
+  int16_t wrapped_mod_reg[32][4]{};
+  for (int r = 0; r < 32; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      rcp_w_reg[r][c] = -1;
+      div_w_reg[r][c] = -1;
+      rib_reg[r][c] = -1;
+      rib_mul_y_reg[r][c] = -1;
+      rib_base_reg[r][c] = -1;
+      neg_cap_reg[r][c] = -1;
+      wrap_sub_reg[r][c] = -1;
+      wrap_ge_reg[r][c] = -1;
+      wrapped_mod_reg[r][c] = -1;
+    }
+  }
   is_vid[0][0] = true;
   VFetchIndexBound ps_bound{};
   bool ps_is_vid = false;
   bool ps_is_vid_biased = false;
+  bool ps_is_vid_half = false;
   bool ps_is_frac = false;
   bool ps_is_floor_scaled = false;
+  int16_t ps_rcp_w_reg = -1;
+  int16_t ps_rib_reg = -1;
+  int16_t ps_rib_base_reg = -1;
+  int16_t ps_neg_cap_reg = -1;
   std::vector<uint8_t> slot_state(slot_count, 0u);  // 0=unseen, 1=set, 2=conflicting
 
   auto trim_ws = [](std::string& s) {
@@ -1835,7 +1866,9 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
     out_lane[0] = bd;
     return true;
   };
-  auto ParseVidPlusSmallLitExpr = [&](const std::string& rhs, size_t lhs_lanes) -> bool {
+  auto ParseVidPlusSmallLitExpr = [&](const std::string& rhs, size_t lhs_lanes,
+                                      bool& out_is_half) -> bool {
+    out_is_half = false;
     if (lhs_lanes != 1u) return false;
     const size_t plus = rhs.find('+');
     if (plus == std::string::npos || rhs.find('+', plus + 1) != std::string::npos) return false;
@@ -1861,9 +1894,36 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
       const int cc = SwzCharToComp(cswz[0]);
       if (cc < 0) return false;
       const float cv = lit_c[cr][cc];
+      if (cv == 0.5f) out_is_half = true;
       return std::isfinite(cv) && cv >= 0.0f && cv <= 1.0f;
     };
     return MatchVidAndLit(t0, t1) || MatchVidAndLit(t1, t0);
+  };
+  auto ParseSingleReg = [&](std::string expr, uint32_t& out_r, int& out_c) -> bool {
+    trim_ws(expr);
+    size_t ep = 0;
+    std::string swz;
+    if (!ParseRegRef(expr, 0, ep, out_r, swz) || ep != expr.size() || swz.size() != 1u) {
+      return false;
+    }
+    out_c = SwzCharToComp(swz[0]);
+    return out_c >= 0;
+  };
+  auto ParseConstComp = [&](std::string expr, uint32_t& out_r, int& out_c) -> bool {
+    trim_ws(expr);
+    size_t ep = 0;
+    bool is_lit = false;
+    std::string swz;
+    if (!ParseConstScaleRef(expr, 0, ep, lit_c, lit_valid, is_lit, out_r, swz) ||
+        ep != expr.size() || is_lit || swz.size() != 1u) {
+      return false;
+    }
+    out_c = SwzCharToComp(swz[0]);
+    return out_c >= 0;
+  };
+  auto CanonicalReg = [](uint32_t r, int c) -> std::string {
+    static constexpr char kSwz[4] = {'x', 'y', 'z', 'w'};
+    return "r" + std::to_string(r) + "." + kSwz[c];
   };
   auto ParseFloorScaledExpr = [&](const std::string& rhs, size_t lhs_lanes,
                                   VFetchIndexBound out_lane[4]) -> bool {
@@ -2085,23 +2145,58 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
       VFetchIndexBound lane[4]{};
       ps_is_vid = false;
       ps_is_vid_biased = false;
+      ps_is_vid_half = false;
       ps_is_frac = false;
       ps_is_floor_scaled = false;
-      if (ParseMulScaleExpr(rhs, 1u, lane)) {
-        ps_bound = lane[0];
-      } else if (ParseFracAffineExpr(rhs, 1u, lane)) {
-        ps_bound = lane[0];
-      } else if (ParseModRemainderExpr(rhs, 1u, lane)) {
-        ps_bound = lane[0];
-      } else if (ParseFloorScaledExpr(rhs, 1u, lane)) {
-        ps_bound = lane[0];
-        ps_is_floor_scaled = true;
-      } else if (ParseVidPlusSmallLitExpr(rhs, 1u)) {
-        ps_bound = VFetchIndexBound{};
-        ps_is_vid_biased = true;
-      } else if (ParseFracUnaryExpr(rhs, 1u)) {
-        ps_bound = VFetchIndexBound{};
-        ps_is_frac = true;
+      ps_rcp_w_reg = -1;
+      ps_rib_reg = -1;
+      ps_rib_base_reg = -1;
+      ps_neg_cap_reg = -1;
+      if (rhs.compare(0, 10, "clamp(rcp(") == 0) {
+        const size_t cp = rhs.find("),", 10);
+        if (cp != std::string::npos) {
+          uint32_t cr = 0;
+          int cc = -1;
+          if (ParseConstComp(rhs.substr(10, cp - 10), cr, cc) && cc == 3) {
+            ps_rcp_w_reg = static_cast<int16_t>(cr);
+          }
+        }
+      } else if (rhs.compare(0, 6, "trunc(") == 0 && rhs.back() == ')') {
+        std::string inner = rhs.substr(6, rhs.size() - 7);
+        trim_ws(inner);
+        uint32_t rr = 0, cr = 0;
+        int rc = -1, cc = -1;
+        if (inner.size() > 1 && inner[0] == '-' &&
+            ParseConstComp(inner.substr(1), cr, cc) && cc == 1) {
+          ps_neg_cap_reg = static_cast<int16_t>(cr);
+        } else if (ParseSingleReg(inner, rr, rc) && div_w_reg[rr][rc] >= 0) {
+          ps_rib_reg = div_w_reg[rr][rc];
+        } else if (ParseFloorScaledExpr(rhs, 1u, lane)) {
+          ps_bound = lane[0];
+          ps_is_floor_scaled = true;
+        }
+      }
+      if (ps_rcp_w_reg < 0 && ps_rib_reg < 0 && ps_neg_cap_reg < 0 && !ps_is_floor_scaled) {
+        bool is_half = false;
+        if (ParseMulScaleExpr(rhs, 1u, lane)) {
+          ps_bound = lane[0];
+        } else if (ParseFracAffineExpr(rhs, 1u, lane)) {
+          ps_bound = lane[0];
+        } else if (ParseModRemainderExpr(rhs, 1u, lane)) {
+          ps_bound = lane[0];
+        } else if (ParseFloorScaledExpr(rhs, 1u, lane)) {
+          ps_bound = lane[0];
+          ps_is_floor_scaled = true;
+        } else if (ParseVidPlusSmallLitExpr(rhs, 1u, is_half)) {
+          ps_bound = VFetchIndexBound{};
+          ps_is_vid_biased = true;
+          ps_is_vid_half = is_half;
+        } else if (ParseFracUnaryExpr(rhs, 1u)) {
+          ps_bound = VFetchIndexBound{};
+          ps_is_frac = true;
+        } else {
+          ps_bound = VFetchIndexBound{};
+        }
       } else {
         ps_bound = VFetchIndexBound{};
       }
@@ -2115,40 +2210,197 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
       VFetchIndexBound lane[4]{};
       bool lane_vid[4]{};
       bool lane_vid_biased[4]{};
+      bool lane_vid_half[4]{};
       bool lane_frac[4]{};
       bool lane_floor_scaled[4]{};
+      int16_t lane_rcp_w[4] = {-1, -1, -1, -1};
+      int16_t lane_div_w[4] = {-1, -1, -1, -1};
+      int16_t lane_rib[4] = {-1, -1, -1, -1};
+      int16_t lane_rib_mul_y[4] = {-1, -1, -1, -1};
+      int16_t lane_rib_base[4] = {-1, -1, -1, -1};
+      int16_t lane_neg_cap[4] = {-1, -1, -1, -1};
+      int16_t lane_wrap_sub[4] = {-1, -1, -1, -1};
+      std::string lane_wrap_sub_src[4]{};
+      int16_t lane_wrap_ge[4] = {-1, -1, -1, -1};
+      std::string lane_wrap_ge_src[4]{};
+      int16_t lane_wrapped_mod[4] = {-1, -1, -1, -1};
+      bool is_half = false;
+      bool matched_ribbon = false;
       if (dst_swz.size() == 1u && rhs == "ps") {
         lane[0] = ps_bound;
         lane_vid[0] = ps_is_vid;
         lane_vid_biased[0] = ps_is_vid_biased;
+        lane_vid_half[0] = ps_is_vid_half;
         lane_frac[0] = ps_is_frac;
         lane_floor_scaled[0] = ps_is_floor_scaled;
-      } else if (ParseMulScaleExpr(rhs, dst_swz.size(), lane)) {
-        // populated
-      } else if (ParseFracAffineExpr(rhs, dst_swz.size(), lane)) {
-        // populated
-      } else if (ParseModRemainderExpr(rhs, dst_swz.size(), lane)) {
-        // populated
-      } else if (ParseFloorScaledExpr(rhs, dst_swz.size(), lane)) {
-        lane_floor_scaled[0] = true;
-      } else if (ParseVidPlusSmallLitExpr(rhs, dst_swz.size())) {
-        lane_vid_biased[0] = true;
-      } else if (ParseFracUnaryExpr(rhs, dst_swz.size())) {
-        lane_frac[0] = true;
-      } else {
+        lane_rcp_w[0] = ps_rcp_w_reg;
+        lane_rib[0] = ps_rib_reg;
+        lane_rib_base[0] = ps_rib_base_reg;
+        lane_neg_cap[0] = ps_neg_cap_reg;
+        matched_ribbon = (ps_rcp_w_reg >= 0 || ps_rib_reg >= 0 || ps_rib_base_reg >= 0 ||
+                          ps_neg_cap_reg >= 0 || ps_is_vid_half);
+      } else if (rhs.compare(0, 6, "trunc(") == 0 && rhs.back() == ')') {
         size_t rend = 0;
         uint32_t rr = 0;
         std::string rswz;
-        if (ParseRegRef(rhs, 0, rend, rr, rswz) && rend == rhs.size() &&
+        std::string inner = rhs.substr(6, rhs.size() - 7);
+        trim_ws(inner);
+        if (ParseRegRef(inner, 0, rend, rr, rswz) && rend == inner.size() &&
             rswz.size() == dst_swz.size()) {
           for (size_t i = 0; i < dst_swz.size(); ++i) {
             const int rc = SwzCharToComp(rswz[i]);
-            if (rc >= 0) {
-              lane[i] = reg_bound[rr][rc];
-              lane_vid[i] = is_vid[rr][rc];
-              lane_vid_biased[i] = is_vid_biased[rr][rc];
-              lane_frac[i] = is_frac[rr][rc];
-              lane_floor_scaled[i] = is_floor_scaled[rr][rc];
+            if (rc >= 0 && rib_mul_y_reg[rr][rc] >= 0) {
+              lane_rib_base[i] = rib_mul_y_reg[rr][rc];
+              matched_ribbon = true;
+            } else if (rc >= 0 && div_w_reg[rr][rc] >= 0) {
+              lane_rib[i] = div_w_reg[rr][rc];
+              matched_ribbon = true;
+            }
+          }
+          if (dst_swz.size() == 1u && !matched_ribbon && ParseFloorScaledExpr(rhs, 1u, lane)) {
+            lane_floor_scaled[0] = true;
+          }
+        }
+      } else if (rhs.compare(0, 7, "select(") == 0 && rhs.back() == ')') {
+        const size_t c1 = rhs.find(',', 7);
+        const size_t c2 = (c1 != std::string::npos) ? rhs.find(',', c1 + 1) : std::string::npos;
+        if (dst_swz.size() == 1u && c1 != std::string::npos && c2 != std::string::npos) {
+          std::string cond = rhs.substr(7, c1 - 7);
+          std::string fv = rhs.substr(c1 + 1, c2 - c1 - 1);
+          std::string tv = rhs.substr(c2 + 1, rhs.size() - c2 - 2);
+          trim_ws(cond);
+          trim_ws(fv);
+          trim_ws(tv);
+          const size_t eq0 = cond.find("== 0.0");
+          uint32_t cr = 0, fr = 0, tr = 0;
+          int cc = -1, fc = -1, tc = -1;
+          if (eq0 != std::string::npos && ParseSingleReg(cond.substr(0, eq0), cr, cc) &&
+              ParseSingleReg(fv, fr, fc) && ParseSingleReg(tv, tr, tc)) {
+            const std::string fcanon = CanonicalReg(fr, fc);
+            if (wrap_ge_reg[cr][cc] >= 0 && wrap_ge_src[cr][cc] == fcanon &&
+                wrap_sub_reg[tr][tc] == wrap_ge_reg[cr][cc] && wrap_sub_src[tr][tc] == fcanon) {
+              lane_wrapped_mod[0] = wrap_ge_reg[cr][cc];
+              matched_ribbon = true;
+            }
+          }
+        }
+      } else {
+        const size_t ge_pos = rhs.find(">=");
+        const size_t star_pos = rhs.find('*');
+        const size_t plus_pos = rhs.find('+');
+        if (dst_swz.size() == 1u && ge_pos != std::string::npos) {
+          uint32_t rr = 0, cr = 0;
+          int rc = -1, cc = -1;
+          if (ParseSingleReg(rhs.substr(0, ge_pos), rr, rc) &&
+              ParseConstComp(rhs.substr(ge_pos + 2), cr, cc) && cc == 1) {
+            lane_wrap_ge[0] = static_cast<int16_t>(cr);
+            lane_wrap_ge_src[0] = CanonicalReg(rr, rc);
+            matched_ribbon = true;
+          }
+        } else if (star_pos != std::string::npos && plus_pos == std::string::npos &&
+                   rhs.find('-') == std::string::npos) {
+          std::string a = rhs.substr(0, star_pos);
+          std::string b = rhs.substr(star_pos + 1);
+          trim_ws(a);
+          trim_ws(b);
+          uint32_t ar = 0, br = 0;
+          int ac = -1, bc = -1;
+          size_t ea = 0, eb = 0;
+          std::string aswz, bswz;
+          bool is_lit = false;
+          if (dst_swz.size() == 1u && ParseSingleReg(a, ar, ac) && ParseSingleReg(b, br, bc)) {
+            if (is_vid_half[ar][ac] && rcp_w_reg[br][bc] >= 0) {
+              lane_div_w[0] = rcp_w_reg[br][bc];
+              matched_ribbon = true;
+            } else if (is_vid_half[br][bc] && rcp_w_reg[ar][ac] >= 0) {
+              lane_div_w[0] = rcp_w_reg[ar][ac];
+              matched_ribbon = true;
+            }
+          } else if (ParseRegRef(a, 0, ea, ar, aswz) && ea == a.size() &&
+                     ParseConstScaleRef(b, 0, eb, lit_c, lit_valid, is_lit, br, bswz) &&
+                     eb == b.size() && !is_lit && aswz.size() == dst_swz.size() &&
+                     bswz.size() == dst_swz.size()) {
+            for (size_t i = 0; i < dst_swz.size(); ++i) {
+              const int rc = SwzCharToComp(aswz[i]);
+              const int cc = SwzCharToComp(bswz[i]);
+              if (rc >= 0 && cc == 1 && rib_reg[ar][rc] == static_cast<int16_t>(br)) {
+                lane_rib_mul_y[i] = static_cast<int16_t>(br);
+                matched_ribbon = true;
+              }
+            }
+          }
+        } else if (dst_swz.size() == 1u && plus_pos != std::string::npos &&
+                   rhs.find('+', plus_pos + 1) == std::string::npos &&
+                   rhs.find('-') == std::string::npos && star_pos == std::string::npos) {
+          std::string a = rhs.substr(0, plus_pos);
+          std::string b = rhs.substr(plus_pos + 1);
+          trim_ws(a);
+          trim_ws(b);
+          uint32_t ar = 0, br = 0;
+          int ac = -1, bc = -1;
+          if (ParseSingleReg(a, ar, ac) && ParseSingleReg(b, br, bc)) {
+            if (neg_cap_reg[br][bc] >= 0) {
+              lane_wrap_sub[0] = neg_cap_reg[br][bc];
+              lane_wrap_sub_src[0] = CanonicalReg(ar, ac);
+              matched_ribbon = true;
+            } else if (neg_cap_reg[ar][ac] >= 0) {
+              lane_wrap_sub[0] = neg_cap_reg[ar][ac];
+              lane_wrap_sub_src[0] = CanonicalReg(br, bc);
+              matched_ribbon = true;
+            } else if ((rib_base_reg[ar][ac] >= 0 &&
+                        wrapped_mod_reg[br][bc] == rib_base_reg[ar][ac]) ||
+                       (rib_base_reg[br][bc] >= 0 &&
+                        wrapped_mod_reg[ar][ac] == rib_base_reg[br][bc])) {
+              const int16_t rreg =
+                  (rib_base_reg[ar][ac] >= 0) ? rib_base_reg[ar][ac] : rib_base_reg[br][bc];
+              lane[0].mode = 5u;
+              lane[0].const_reg = static_cast<uint16_t>(rreg);
+              matched_ribbon = true;
+            }
+          }
+        }
+      }
+      if (!matched_ribbon) {
+        if (ParseMulScaleExpr(rhs, dst_swz.size(), lane)) {
+          // populated
+        } else if (ParseFracAffineExpr(rhs, dst_swz.size(), lane)) {
+          // populated
+        } else if (ParseModRemainderExpr(rhs, dst_swz.size(), lane)) {
+          // populated
+        } else if (ParseFloorScaledExpr(rhs, dst_swz.size(), lane)) {
+          lane_floor_scaled[0] = true;
+        } else if (ParseVidPlusSmallLitExpr(rhs, dst_swz.size(), is_half)) {
+          lane_vid_biased[0] = true;
+          lane_vid_half[0] = is_half;
+        } else if (ParseFracUnaryExpr(rhs, dst_swz.size())) {
+          lane_frac[0] = true;
+        } else {
+          size_t rend = 0;
+          uint32_t rr = 0;
+          std::string rswz;
+          if (ParseRegRef(rhs, 0, rend, rr, rswz) && rend == rhs.size() &&
+              rswz.size() == dst_swz.size()) {
+            for (size_t i = 0; i < dst_swz.size(); ++i) {
+              const int rc = SwzCharToComp(rswz[i]);
+              if (rc >= 0) {
+                lane[i] = reg_bound[rr][rc];
+                lane_vid[i] = is_vid[rr][rc];
+                lane_vid_biased[i] = is_vid_biased[rr][rc];
+                lane_vid_half[i] = is_vid_half[rr][rc];
+                lane_frac[i] = is_frac[rr][rc];
+                lane_floor_scaled[i] = is_floor_scaled[rr][rc];
+                lane_rcp_w[i] = rcp_w_reg[rr][rc];
+                lane_div_w[i] = div_w_reg[rr][rc];
+                lane_rib[i] = rib_reg[rr][rc];
+                lane_rib_mul_y[i] = rib_mul_y_reg[rr][rc];
+                lane_rib_base[i] = rib_base_reg[rr][rc];
+                lane_neg_cap[i] = neg_cap_reg[rr][rc];
+                lane_wrap_sub[i] = wrap_sub_reg[rr][rc];
+                lane_wrap_sub_src[i] = wrap_sub_src[rr][rc];
+                lane_wrap_ge[i] = wrap_ge_reg[rr][rc];
+                lane_wrap_ge_src[i] = wrap_ge_src[rr][rc];
+                lane_wrapped_mod[i] = wrapped_mod_reg[rr][rc];
+              }
             }
           }
         }
@@ -2159,8 +2411,20 @@ void AnalyzeVFetchIndexBoundsFromHlsl(const std::string& hlsl, uint32_t slot_cou
           reg_bound[dst_reg][dc] = lane[i];
           is_vid[dst_reg][dc] = lane_vid[i];
           is_vid_biased[dst_reg][dc] = lane_vid_biased[i];
+          is_vid_half[dst_reg][dc] = lane_vid_half[i];
           is_frac[dst_reg][dc] = lane_frac[i];
           is_floor_scaled[dst_reg][dc] = lane_floor_scaled[i];
+          rcp_w_reg[dst_reg][dc] = lane_rcp_w[i];
+          div_w_reg[dst_reg][dc] = lane_div_w[i];
+          rib_reg[dst_reg][dc] = lane_rib[i];
+          rib_mul_y_reg[dst_reg][dc] = lane_rib_mul_y[i];
+          rib_base_reg[dst_reg][dc] = lane_rib_base[i];
+          neg_cap_reg[dst_reg][dc] = lane_neg_cap[i];
+          wrap_sub_reg[dst_reg][dc] = lane_wrap_sub[i];
+          wrap_sub_src[dst_reg][dc] = lane_wrap_sub_src[i];
+          wrap_ge_reg[dst_reg][dc] = lane_wrap_ge[i];
+          wrap_ge_src[dst_reg][dc] = lane_wrap_ge_src[i];
+          wrapped_mod_reg[dst_reg][dc] = lane_wrapped_mod[i];
         }
       }
     }
@@ -2222,7 +2486,7 @@ void WriteShaderMeta(const std::filesystem::path& dxil_path, uint32_t max_const_
   std::ofstream mofs(meta_path, std::ios::binary | std::ios::trunc);
   if (mofs.is_open()) {
     const uint32_t count = static_cast<uint32_t>(std::min<size_t>(bounds.size(), 16u));
-    const uint32_t words[3] = {kShaderMetaMagicV5, max_const_bytes, count};
+    const uint32_t words[3] = {kShaderMetaMagicV6, max_const_bytes, count};
     mofs.write(reinterpret_cast<const char*>(words), sizeof(words));
     if (count > 0) {
       mofs.write(reinterpret_cast<const char*>(bounds.data()), count * sizeof(VFetchIndexBound));
@@ -2241,12 +2505,13 @@ bool ReadShaderMeta(const std::filesystem::path& dxil_path, uint32_t& out_max_co
   if (!mifs.read(reinterpret_cast<char*>(words), sizeof(words))) return false;
   if (words[1] < 256u || words[1] > 4096u || (words[1] & 255u) != 0u) return false;
   if (words[0] == kShaderMetaMagic || words[0] == kShaderMetaMagicV2 ||
-      words[0] == kShaderMetaMagicV3 || words[0] == kShaderMetaMagicV4) {
+      words[0] == kShaderMetaMagicV3 || words[0] == kShaderMetaMagicV4 ||
+      words[0] == kShaderMetaMagicV5) {
     if (expect_vfetch_bounds) return false;  // Upgrade vfetch .meta once from cached .hlsl
     out_max_const_bytes = words[1];
     return true;
   }
-  if (words[0] != kShaderMetaMagicV5) return false;
+  if (words[0] != kShaderMetaMagicV6) return false;
   uint32_t count = 0;
   if (!mifs.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
   if (count > 16u) return false;

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "cd2_log.h"
+#include "custom_agent/custom_agent_p2p.h"
 #include <rex/kernel/heap.h>
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/object_table.h>
@@ -33,6 +34,7 @@
 extern "C" {
 REX_FUNC(__imp__XMsgStartIORequest);
 REX_FUNC(__imp__NetDll_recvfrom);
+REX_FUNC(__imp__NetDll_sendto);
 REX_FUNC(__imp__NetDll_WSAGetLastError);
 }
 
@@ -138,7 +140,66 @@ std::deque<PendingRecv> g_pending;
 uint64_t g_next_pending_id = 1;
 bool g_poll_started = false;
 
+std::mutex g_p2p_send_mtx;
+uint32_t g_p2p_send_buf = 0;
+uint32_t g_p2p_addr_buf = 0;
+bool g_p2p_send_cb_installed = false;
+
+bool SendCd2aViaLiveless(uint32_t sock, uint32_t addr_token, uint16_t port, const uint8_t* data,
+                         uint32_t len) {
+  constexpr uint32_t kMaxDgram = 1400u;
+  if (!sock || !addr_token || !port || !data || len == 0u || len > kMaxDgram) return false;
+  auto* rt = REX_RUNTIME();
+  if (!rt) return false;
+  uint8_t* base = rt->GetMembase().GetBase();
+  std::lock_guard<std::mutex> lock(g_p2p_send_mtx);
+  if (!g_p2p_send_buf) g_p2p_send_buf = rt->GetGuestHeap().SystemHeapAlloc(kMaxDgram);
+  if (!g_p2p_addr_buf) g_p2p_addr_buf = rt->GetGuestHeap().SystemHeapAlloc(16u);
+  if (!g_p2p_send_buf || !g_p2p_addr_buf) return false;
+
+  uint8_t* dst = GuestAt(g_p2p_send_buf);
+  uint8_t* sa = GuestAt(g_p2p_addr_buf);
+  if (!dst || !sa) return false;
+  std::memcpy(dst, data, len);
+  std::memset(sa, 0, 16u);
+  sa[1] = 2u;  // AF_INET
+  sa[2] = static_cast<uint8_t>((port >> 8) & 0xFFu);
+  sa[3] = static_cast<uint8_t>(port & 0xFFu);
+  Store32(sa + 4, addr_token);
+
+  PPCContext call{};
+  call.r3.u64 = 1;  // XNCALLER_TITLE
+  call.r4.u64 = sock;
+  call.r5.u64 = g_p2p_send_buf;
+  call.r6.u64 = len;
+  call.r7.u64 = 0;  // flags
+  call.r8.u64 = g_p2p_addr_buf;
+  call.r9.u64 = 16;
+  __imp__NetDll_sendto(call, base);
+  if (call.r3.s32 < 0) {
+    static std::atomic<uint32_t> s_send_fail_logs{0u};
+    if (s_send_fail_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+      PPCContext err_ctx{};
+      __imp__NetDll_WSAGetLastError(err_ctx, base);
+      REXLOG_WARN(
+          "CustomAgentP2P: NetDll_sendto failed sock={} token={:08X} port={} len={} ret={} err={}",
+          sock, addr_token, port, len, call.r3.s32, err_ctx.r3.u32);
+    }
+    return false;
+  }
+  return true;
+}
+
+void EnsureP2pSendCallbackInstalled() {
+  std::lock_guard<std::mutex> lock(g_p2p_send_mtx);
+  if (!g_p2p_send_cb_installed) {
+    g_p2p_send_cb_installed = true;
+    crackdown2::custom_agent::CustomAgentP2P::Instance().SetSendCallback(&SendCd2aViaLiveless);
+  }
+}
+
 // Calls unmodified RexLiveless's NetDll_recvfrom into guest memory.
+// Intercepts "CD2A" custom-agent sync datagrams transparently before the title sees them.
 // Returns bytes received (>= 0), or -1 with *out_err set.
 int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
   auto* rt = REX_RUNTIME();
@@ -146,6 +207,7 @@ int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
     *out_err = kWsaEInval;
     return -1;
   }
+  EnsureP2pSendCallbackInstalled();
   uint8_t* base = rt->GetMembase().GetBase();
   uint32_t total = 0;
   for (const auto& b : op.buffers) {
@@ -168,33 +230,53 @@ int TryRecvFromLiveless(const PendingRecv& op, uint32_t* out_err) {
     recv_buf = heap_buf;
   }
 
-  PPCContext call{};
-  call.r3.u64 = 1;  // XNCALLER_TITLE
-  call.r4.u64 = op.sock;
-  call.r5.u64 = recv_buf;
-  call.r6.u64 = total;
-  call.r7.u64 = 0;  // flags
-  call.r8.u64 = op.from_ptr;
-  call.r9.u64 = op.fromlen_ptr;
-  __imp__NetDll_recvfrom(call, base);
-  const int32_t n = call.r3.s32;
-
+  int32_t n = -1;
   uint32_t err = 0;
-  if (n < 0) {
-    PPCContext err_ctx{};
-    __imp__NetDll_WSAGetLastError(err_ctx, base);
-    err = err_ctx.r3.u32;
-  } else if (n == 0 && op.from_ptr) {
-    // RexLiveless's ReceiveDatagram returns 0 with 0.0.0.0:0 when a duplicate or
-    // self-broadcast datagram was dropped and nothing else is queued; treat as empty.
-    if (const uint8_t* from = GuestAt(op.from_ptr)) {
-      if (Load16(from + 2) == 0 && Load32(from + 4) == 0) {
-        if (heap_buf) rt->GetGuestHeap().SystemHeapFree(heap_buf);
-        *out_err = kWsaEWouldBlock;
-        return -1;
+  for (int iter = 0; iter < 64; ++iter) {
+    PPCContext call{};
+    call.r3.u64 = 1;  // XNCALLER_TITLE
+    call.r4.u64 = op.sock;
+    call.r5.u64 = recv_buf;
+    call.r6.u64 = total;
+    call.r7.u64 = 0;  // flags
+    call.r8.u64 = op.from_ptr;
+    call.r9.u64 = op.fromlen_ptr;
+    __imp__NetDll_recvfrom(call, base);
+    n = call.r3.s32;
+
+    if (n < 0) {
+      PPCContext err_ctx{};
+      __imp__NetDll_WSAGetLastError(err_ctx, base);
+      err = err_ctx.r3.u32;
+      break;
+    }
+    uint32_t from_addr = 0u;
+    uint16_t from_port = 0u;
+    if (op.from_ptr) {
+      if (const uint8_t* from = GuestAt(op.from_ptr)) {
+        from_port = Load16(from + 2);
+        from_addr = Load32(from + 4);
       }
     }
-  } else if (n > 0 && heap_buf) {
+    if (n == 0 && op.from_ptr && from_port == 0u && from_addr == 0u) {
+      if (heap_buf) rt->GetGuestHeap().SystemHeapFree(heap_buf);
+      *out_err = kWsaEWouldBlock;
+      return -1;
+    }
+    if (n >= 8 && recv_buf) {
+      if (const uint8_t* pkt = GuestAt(recv_buf); pkt && std::memcmp(pkt, "CD2A", 4) == 0) {
+        crackdown2::custom_agent::CustomAgentP2P::Instance().HandleIncomingDatagram(
+            op.sock, from_addr, from_port, pkt, static_cast<uint32_t>(n));
+        continue;
+      }
+    }
+    if (n > 0 && from_addr != 0u && from_port != 0u) {
+      crackdown2::custom_agent::CustomAgentP2P::Instance().NotePeerEndpoint(op.sock, from_addr,
+                                                                            from_port);
+    }
+    break;
+  }
+  if (n > 0 && heap_buf) {
     const uint8_t* src = GuestAt(heap_buf);
     uint32_t at = 0;
     for (const auto& b : op.buffers) {
@@ -582,10 +664,23 @@ REX_HOOK_RAW(sub_82955050) {
   __imp__sub_82955050(ctx, base);
 }
 
+// sub_82B82F28: Crackdown 2's XDK sendto(s, buf, len, flags, to, tolen).
+REX_HOOK_RAW(sub_82B82F28) {
+  EnsureP2pSendCallbackInstalled();
+  if (const uint8_t* to = GuestAt(ctx.r7.u32)) {
+    const uint16_t to_port = Load16(to + 2);
+    const uint32_t to_addr = Load32(to + 4);
+    crackdown2::custom_agent::CustomAgentP2P::Instance().NotePeerEndpoint(ctx.r3.u32, to_addr,
+                                                                          to_port);
+  }
+  __imp__sub_82B82F28(ctx, base);
+}
+
 // sub_82B82D90: Crackdown 2's XDK closesocket(s)
 REX_HOOK_RAW(sub_82B82D90) {
   t_wsa_override_error = 0;
   const uint32_t sock = ctx.r3.u32;
+  crackdown2::custom_agent::CustomAgentP2P::Instance().OnSocketClosed(sock);
   {
     std::lock_guard lock(g_pending_mutex);
     for (auto it = g_pending.begin(); it != g_pending.end();) {

@@ -448,6 +448,9 @@ class NativeD3DDevice {
                           uint32_t vertex_count);
   void DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t prim_type, int32_t base_vertex,
                                  uint32_t start_index, uint32_t index_count);
+  void DrawCustomAgentLocked(uint32_t owner_obj, uint32_t bundle_id, uint32_t pass,
+                             uint32_t armor_lv, uint32_t tint_argb, const float world[16],
+                             const float* bone_pal, uint32_t bone_count);
   void ClearLocked(uint32_t device_addr, uint32_t count, uint32_t rects_addr, uint32_t flags,
                    uint32_t color, float z, uint32_t stencil);
   void ClearFLocked(uint32_t device_addr, uint32_t flags, uint32_t rect_addr, uint32_t color_addr,
@@ -1346,7 +1349,7 @@ class NativeD3DDevice {
   void PublishDynamicPhysAddr(uint32_t addr);
   bool IsDynamicPhysAddr(uint32_t addr) const;
   struct GuestStreamBound {
-    uint8_t mode = 0;         // 0=full, 1=direct, 2=scaled, 3=const_bounded, 4=unused
+    uint8_t mode = 0;         // 0=full, 1=direct, 2=scaled, 3=const_bounded, 4=unused, 5=ribbon_ring
     uint8_t bound_flags = 0;  // mode 2: bit0=has_const_scale; mode 3: bit0=lit_a, bit1=lit_b
     uint8_t const_comp = 0;
     uint8_t bias_comp = 0;

@@ -1421,8 +1421,28 @@ void D3D12Backend::WorkerBeginFrame(uint32_t slot) {
   upload_cmd_open_ = false;
   upload_dirty_arenas_.clear();
   upload_dirty_textures_.clear();
-  f.allocator->Reset();
-  cmd_list_->Reset(f.allocator.Get(), nullptr);
+  const HRESULT alloc_hr = f.allocator->Reset();
+  if (FAILED(alloc_hr)) {
+    static int s_alloc_err = 0;
+    if (s_alloc_err < 5) {
+      ++s_alloc_err;
+      REXLOG_ERROR("D3D12Backend: allocator->Reset() failed slot={} hr=0x{:08X}", slot,
+                   static_cast<uint32_t>(alloc_hr));
+    }
+    worker_frame_open_ = false;
+    return;
+  }
+  const HRESULT cl_hr = cmd_list_->Reset(f.allocator.Get(), nullptr);
+  if (FAILED(cl_hr)) {
+    static int s_reset_err = 0;
+    if (s_reset_err < 5) {
+      ++s_reset_err;
+      REXLOG_ERROR("D3D12Backend: cmd_list_->Reset() failed slot={} hr=0x{:08X}", slot,
+                   static_cast<uint32_t>(cl_hr));
+    }
+    worker_frame_open_ = false;
+    return;
+  }
 
   bound_heaps_valid_ = false;
   WorkerSetDescriptorHeapsIfChanged();
@@ -1437,6 +1457,7 @@ void D3D12Backend::WorkerBeginFrame(uint32_t slot) {
   }
   TransitionResource(backbuffers_[worker_backbuffer_index_].Get(), D3D12_RESOURCE_STATE_PRESENT,
                      D3D12_RESOURCE_STATE_RENDER_TARGET);
+  worker_frame_number_.fetch_add(1u, std::memory_order_release);
   worker_frame_open_ = true;
 }
 
@@ -1780,7 +1801,9 @@ void D3D12Backend::WorkerEndFrameAndPresent(uint32_t /*slot*/, uint64_t guest_se
     static int s_close_err = 0;
     if (s_close_err < 5) {
       ++s_close_err;
-      REXLOG_ERROR("D3D12Backend: cmd_list_->Close() failed 0x{:08X}", static_cast<uint32_t>(close_hr));
+      const HRESULT dev_hr = device_ ? device_->GetDeviceRemovedReason() : S_OK;
+      REXLOG_ERROR("D3D12Backend: cmd_list_->Close() failed 0x{:08X} (dev_reason=0x{:08X})",
+                   static_cast<uint32_t>(close_hr), static_cast<uint32_t>(dev_hr));
     }
   }
   bool submit_upload_list = false;

@@ -206,6 +206,9 @@ class D3D12Backend {
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   uint32_t frame_index() const { return frame_index_; }
+  uint64_t worker_frame_number() const {
+    return worker_frame_number_.load(std::memory_order_acquire);
+  }
   uint32_t active_frame_slot() const;
   bool frame_open() const { return IsOnReplayWorker() ? worker_frame_open_ : frame_open_; }
   uint64_t pending_fence_value() const {
@@ -335,6 +338,7 @@ class D3D12Backend {
   std::array<FrameContext, kFrameCount> frames_{};
   std::array<ComPtr<ID3D12Resource>, kFrameCount> backbuffers_{};
   uint32_t frame_index_ = 0;
+  std::atomic<uint64_t> worker_frame_number_{0};
   uint32_t backbuffer_index_ = 0;
   bool frame_open_ = false;
   bool bound_heaps_valid_ = false;

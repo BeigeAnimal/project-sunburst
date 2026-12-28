@@ -29,6 +29,8 @@ bool IsSimGameClockEnabled();
 float GetSimStepScale();
 // Polls in-flight guest XContent save tasks and triggers clean App::RequestShutdown once flushed.
 void TickPendingCleanShutdown(PPCContext& ctx, uint8_t* base);
+// Requests saving active guest state before exiting (returns true if WM_CLOSE was deferred).
+bool TryDeferCloseForSave();
 // Tracks raw physical controller button masks (before KB&M merge) across pads 0..3.
 void NotifyRawPadButtons(uint32_t user, uint16_t btns);
 uint16_t GetAnyRawPadButtons();

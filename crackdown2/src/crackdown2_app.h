@@ -23,6 +23,8 @@
 #include "ap/bridge.h"
 #include "cd2_log.h"
 #include "cd2_settings.h"
+#include "custom_agent/custom_agent_p2p.h"
+#include "custom_agent/custom_agent_registry.h"
 #include "host_tuning.h"
 #include "kbm_input.h"
 #include "mouse_menu.h"
@@ -76,11 +78,29 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
         w = static_cast<uint32_t>(rc.right - rc.left);
         h = static_cast<uint32_t>(rc.bottom - rc.top);
       }
+      if (hwnd) {
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        if (HICON icon_big = static_cast<HICON>(
+                LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                           GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR))) {
+          SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_big));
+        }
+        if (HICON icon_sm = static_cast<HICON>(
+                LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                           GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR))) {
+          SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_sm));
+        }
+        // Intercept WM_CLOSE (Alt+F4 and window close button) so active gameplay saves first.
+        subclassed_hwnd_ = hwnd;
+        orig_wndproc_ = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&CloseInterceptWndProc)));
+      }
       backend.SetPendingWindow(hwnd, w, h);
     }
 
     rexglue_guide::ConfigureFonts(&ui.GetFonts());
     rexglue_guide::AddCredit("Pacific City Recompiled", "Project Sunburst");
+    ui.AddDialog(crackdown2::custom_agent::CustomAgentRegistry::Instance().CreateAgentSetupDialog());
     rexglue_guide::Install(ui, {
         .title_name = "Crackdown 2",
         .data_dir = REX_PATHS().user_root.Get() / "guide",
@@ -242,6 +262,8 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
     crackdown2::renderer::ShaderCache::Instance().Initialize(separate_cache ? cache_root : user_root);
     crackdown2::renderer::NativeD3DDevice::Instance().LoadGraphicsSettings(user_root);
     crackdown2::KbmInput::Instance().LoadSettings(user_root);
+    crackdown2::custom_agent::CustomAgentRegistry::Instance().Initialize(
+        user_root, rex::platform::GetExecutableFolder());
 
     uint8_t* vbase = title.GetMembase().GetBase();
     if (vbase) {
@@ -261,6 +283,7 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
   }
 
   void OnStop() override {
+    crackdown2::custom_agent::CustomAgentP2P::Instance().Shutdown();
     crackdown2::PromptGlyphs::Instance().Shutdown();
     crackdown2::MouseMenu::Instance().Shutdown();
     crackdown2::KbmInput::Instance().Shutdown();
@@ -272,6 +295,11 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
   }
 
   void OnShutdown() override {
+    if (subclassed_hwnd_ && orig_wndproc_ && IsWindow(subclassed_hwnd_)) {
+      SetWindowLongPtrW(subclassed_hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_wndproc_));
+    }
+    subclassed_hwnd_ = nullptr;
+    orig_wndproc_ = nullptr;
     rexglue_guide::Shutdown();
     event_guard_.Reset();
     auto& backend = crackdown2::renderer::D3D12Backend::Instance();
@@ -315,6 +343,17 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
       default:
         break;
     }
+  }
+
+  static inline WNDPROC orig_wndproc_ = nullptr;
+  HWND subclassed_hwnd_ = nullptr;
+
+  static LRESULT CALLBACK CloseInterceptWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE && crackdown2::TryDeferCloseForSave()) {
+      return 0;
+    }
+    return orig_wndproc_ ? CallWindowProcW(orig_wndproc_, hwnd, msg, wp, lp)
+                         : DefWindowProcW(hwnd, msg, wp, lp);
   }
 
   std::unique_ptr<crackdown2::renderer::D3D12ImmediateDrawer> overlay_renderer_;

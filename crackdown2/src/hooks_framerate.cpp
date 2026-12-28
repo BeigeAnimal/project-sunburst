@@ -48,6 +48,7 @@
 
 #include "cd2_log.h"
 #include "cd2_settings.h"
+#include "host_tuning.h"
 #include "kbm_input.h"
 
 namespace {
@@ -159,6 +160,7 @@ REX_HOOK_RAW(sub_82915C70) {
   // hook runs on the render thread, where calling the skill setter crashed, run crackdown2_004).
   crackdown2::ap::OnFrame(ctx, base);
   crackdown2::ap::ProbeUpdate(ctx, base);
+  crackdown2::TickPendingCleanShutdown(ctx, base);
 }
 
 // Step query: returns the step in f1.

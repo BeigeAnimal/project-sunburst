@@ -19,6 +19,7 @@
 #include <xxh_x86dispatch.h>
 
 #include "cd2_log.h"
+#include "custom_agent/custom_agent_renderer.h"
 #include "prompt_glyphs.h"
 #include "renderer/d3d12_immediate_drawer.h"
 #include <rex/gpu/graphics_system.h>
@@ -6140,6 +6141,20 @@ void NativeD3DDevice::BindProgrammableVFetch(ReplayCmdList* cmd,
               eff_max = std::min(min_vtx_span, bound_span);
             }
             eff_min = 0u;
+          } else if (bd.mode == 5u) {
+            const float vpr = ReadVsConstFloat(bd.const_reg, 3u);
+            const float rcap = ReadVsConstFloat(bd.const_reg, 1u);
+            if (std::isfinite(vpr) && std::isfinite(rcap) && vpr >= 1.0f && rcap >= 1.0f) {
+              const uint32_t max_ribbon = static_cast<uint32_t>(std::floor(
+                  (static_cast<double>(min_vtx_span - 1u) + 0.5) / static_cast<double>(vpr)));
+              const double max_verts_d =
+                  static_cast<double>(max_ribbon + 1u) * static_cast<double>(rcap);
+              if (std::isfinite(max_verts_d) && max_verts_d >= 1.0 && max_verts_d <= 65536.0) {
+                eff_max = std::max(min_vtx_span,
+                                   static_cast<uint32_t>(std::ceil(max_verts_d)) + 2u);
+              }
+            }
+            eff_min = 0u;
           }
         }
         if (eff_max > max_span[ms.stream]) max_span[ms.stream] = eff_max;
@@ -6862,6 +6877,20 @@ void NativeD3DDevice::DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t p
                                                 uint32_t index_count) {
   OpGuard og(last_op_, in_op_, "DrawIndexedVertices");
   if (index_count == 0 || !guest_base_) return;
+  if (!worker_cdev_active_) {
+    auto& custom_agent = crackdown2::custom_agent::CustomAgentRenderer::Instance();
+    if (custom_agent.IsGuestDrawActive()) {
+      uint32_t ca_owner = 0, ca_bid = 0, ca_pass = 0, ca_lv = 0, ca_tint = 0xFFFFFFFFu, ca_bones = 0;
+      float ca_world[16]{};
+      float ca_pal[crackdown2::custom_agent::kCanonicalBoneCount * 12]{};
+      if (custom_agent.ConsumeGuestDrawOnce(ca_owner, ca_bid, ca_pass, ca_lv, ca_tint, ca_world,
+                                            ca_pal, ca_bones)) {
+        DrawCustomAgentLocked(ca_owner, ca_bid, ca_pass, ca_lv, ca_tint, ca_world, ca_pal,
+                              ca_bones);
+      }
+      return;
+    }
+  }
   if (!worker_cdev_active_ && device_guest_addr_) {
     uint32_t live_ib = ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kIndexBuffer);
     if (live_ib) index_buffer_ = live_ib;
@@ -10641,6 +10670,32 @@ bool NativeD3DDevice::ComputeGuestVFetchStreamSlice(const GuestStreamBound& b, u
     out_cnt = span_in;
     return true;
   }
+  if (b.mode == 5u) {
+    auto ReadConstF = [&](uint16_t reg, uint8_t comp) -> float {
+      if (!dev_addr || !guest_base || reg >= 256u || comp >= 4u) return -1.0f;
+      const uint32_t raw =
+          ReadBE32(guest_base, dev_addr + CDeviceOffset::kVsConstants + reg * 16u + comp * 4u);
+      float v = 0.0f;
+      std::memcpy(&v, &raw, 4);
+      return v;
+    };
+    const float vpr = ReadConstF(b.const_reg, 3u);
+    const float rcap = ReadConstF(b.const_reg, 1u);
+    if (std::isfinite(vpr) && std::isfinite(rcap) && vpr >= 1.0f && rcap >= 1.0f && span_in > 0u) {
+      const uint32_t max_ribbon = static_cast<uint32_t>(std::floor(
+          (static_cast<double>(span_in - 1u) + 0.5) / static_cast<double>(vpr)));
+      const double max_verts_d =
+          static_cast<double>(max_ribbon + 1u) * static_cast<double>(rcap);
+      if (std::isfinite(max_verts_d) && max_verts_d >= 1.0 && max_verts_d <= 65536.0) {
+        out_fv = 0u;
+        out_cnt = std::max(span_in, static_cast<uint32_t>(std::ceil(max_verts_d)) + 2u);
+        return true;
+      }
+    }
+    out_fv = 0u;
+    out_cnt = span_in;
+    return true;
+  }
   out_fv = 0u;
   out_cnt = span_in;
   return true;
@@ -10688,6 +10743,9 @@ void NativeD3DDevice::PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr,
     float s_max_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool all_m3[4] = {true, true, true, true};
     bool all_m3_lit[4] = {true, true, true, true};
+    bool all_m5[4] = {true, true, true, true};
+    bool s_m5_has[4]{};
+    uint16_t s_m5_creg[4]{};
     float s_m3_max_sum[4]{};
     bool s_m3_first[4] = {true, true, true, true};
     uint8_t s_m3_flags[4]{};
@@ -10715,22 +10773,36 @@ void NativeD3DDevice::PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr,
         all_direct[s] = false;
         all_scale[s] = false;
         all_m3[s] = false;
+        all_m5[s] = false;
         continue;
       }
       const auto& bd = vs.vfetch_bounds[si];
-      if (bd.mode == 4u) {
+      if (bd.mode == 5u && bd.const_reg < 256u) {
+        all_direct[s] = false;
+        all_scale[s] = false;
+        all_m3[s] = false;
+        if (!s_m5_has[s]) {
+          s_m5_has[s] = true;
+          s_m5_creg[s] = bd.const_reg;
+        } else if (s_m5_creg[s] != bd.const_reg) {
+          all_m5[s] = false;
+        }
+      } else if (bd.mode == 4u) {
+        all_m5[s] = false;
         s_min_s[s] = std::min(s_min_s[s], 1.0f);
         s_max_s[s] = std::max(s_max_s[s], 1.0f);
         all_m3[s] = false;
       } else if (bd.mode == 1u && std::isfinite(bd.literal_scale) && bd.literal_scale > 0.0f &&
                  bd.literal_scale <= 1.0f) {
         all_direct[s] = false;
+        all_m5[s] = false;
         s_min_s[s] = std::min(s_min_s[s], bd.literal_scale);
         s_max_s[s] = std::max(s_max_s[s], bd.literal_scale);
         all_m3[s] = false;
       } else if (bd.mode == 2u && bd.const_reg < 256u && bd.const_comp < 4u) {
         all_direct[s] = false;
         all_m3[s] = false;
+        all_m5[s] = false;
         if (!has_const[s]) {
           has_const[s] = true;
           s_creg[s] = bd.const_reg;
@@ -10741,6 +10813,7 @@ void NativeD3DDevice::PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr,
       } else if (bd.mode == 3u) {
         all_direct[s] = false;
         all_scale[s] = false;
+        all_m5[s] = false;
         const bool lit_a = (bd.bound_flags & 1u) != 0u;
         const bool lit_b = (bd.bound_flags & 2u) != 0u;
         if (lit_a && (!std::isfinite(bd.literal_scale) || bd.literal_scale < 0.0f)) {
@@ -10774,6 +10847,7 @@ void NativeD3DDevice::PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr,
         all_direct[s] = false;
         all_scale[s] = false;
         all_m3[s] = false;
+        all_m5[s] = false;
       }
     }
 
@@ -10805,6 +10879,9 @@ void NativeD3DDevice::PublishVsVFetchInfo(uint32_t vs_addr, uint32_t decl_addr,
         st[s].bias_comp = s_m3_bcomp[s];
         st[s].min_scale = s_m3_lita[s];
         st[s].max_scale = s_m3_litb[s];
+      } else if (all_m5[s] && s_m5_has[s]) {
+        st[s].mode = 5u;
+        st[s].const_reg = s_m5_creg[s];
       } else {
         st[s].mode = 0u;
         any_sm0 = true;
@@ -11210,6 +11287,9 @@ void NativeD3DDevice::SnapshotGuestDrawVertices(uint32_t device_addr, uint32_t p
 
     const uint32_t base_off = sb.offset + first_v * sb.stride;
     uint64_t need64 = static_cast<uint64_t>(count_v) * sb.stride;
+    if (!vs_info.valid || (vs_info.prog_vfetch && vs_info.stream[s].mode == 0u)) {
+      need64 = std::max<uint64_t>(need64, 4096ull);
+    }
     uint64_t avail = (total_bytes > base_off) ? static_cast<uint64_t>(total_bytes - base_off) : need64;
     if (!known_virt) {
       const uint32_t phys_off = (data_addr + base_off) & 0x1FFFFFFFu;
@@ -11270,10 +11350,163 @@ void NativeD3DDevice::SnapshotGuestDrawVertices(uint32_t device_addr, uint32_t p
   backend.cmd_ring().Push(CmdOp::kDevDraw, p);
 }
 
+void NativeD3DDevice::DrawCustomAgentLocked(uint32_t owner_obj, uint32_t bundle_id,
+                                            uint32_t pass, uint32_t armor_lv,
+                                            uint32_t tint_argb, const float world[16],
+                                            const float* bone_pal, uint32_t bone_count) {
+  auto& backend = D3D12Backend::Instance();
+  if (!backend.IsInitialized() || !backend.frame_open()) return;
+  ID3D12GraphicsCommandList* cmd = backend.cmd_list();
+  if (!cmd) return;
+
+  const uint8_t* dp = ActiveCDevicePtr();
+  if (!dp) return;
+
+  GuestSurface* rt_surfs[4]{};
+  GuestSurface* packed_rts[4]{};
+  uint32_t num_rts = 0u;
+  crackdown2::custom_agent::CustomAgentDrawParams params{};
+  params.owner_obj = owner_obj;
+  params.bundle_id = bundle_id;
+  params.pass = pass;
+  params.armor_lv = armor_lv;
+  params.tint_argb = tint_argb;
+  std::memcpy(params.world, world, 16u * sizeof(float));
+  params.bone_pal = bone_pal;
+  params.bone_count = bone_count;
+
+  for (uint32_t i = 0; i < 4u; ++i) {
+    if (render_targets_[i]) {
+      rt_surfs[i] = GetOrDiscoverSurface(render_targets_[i], false);
+      if (rt_surfs[i] && rt_surfs[i]->resource && rt_surfs[i]->rtv.cpu.ptr) {
+        packed_rts[num_rts] = rt_surfs[i];
+        params.rtv_formats[num_rts] = rt_surfs[i]->res_format;
+        ++num_rts;
+      }
+    }
+  }
+  GuestSurface* ds_surf = depth_stencil_ ? GetOrDiscoverSurface(depth_stencil_, true) : nullptr;
+  DXGI_FORMAT dsv_fmt =
+      (ds_surf && ds_surf->resource && ds_surf->dsv.cpu.ptr) ? ds_surf->dxgi_format
+                                                             : DXGI_FORMAT_UNKNOWN;
+  if (num_rts > 0u && dsv_fmt != DXGI_FORMAT_UNKNOWN) {
+    const uint32_t rt_pw = packed_rts[0]->phys_width ? packed_rts[0]->phys_width : packed_rts[0]->width;
+    const uint32_t rt_ph = packed_rts[0]->phys_height ? packed_rts[0]->phys_height : packed_rts[0]->height;
+    const uint32_t ds_pw = ds_surf->phys_width ? ds_surf->phys_width : ds_surf->width;
+    const uint32_t ds_ph = ds_surf->phys_height ? ds_surf->phys_height : ds_surf->height;
+    if (ds_pw != rt_pw || ds_ph != rt_ph) {
+      dsv_fmt = DXGI_FORMAT_UNKNOWN;
+    }
+  }
+
+  if (num_rts == 0u && dsv_fmt == DXGI_FORMAT_UNKNOWN) {
+    params.num_rts = 1u;
+    params.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    params.dsv_format = DXGI_FORMAT_UNKNOWN;
+    params.is_shadow_cast = false;
+  } else {
+    params.num_rts = num_rts;
+    params.dsv_format = dsv_fmt;
+    params.is_shadow_cast = (num_rts == 0u && dsv_fmt != DXGI_FORMAT_UNKNOWN);
+  }
+
+  const uint8_t* vp_ptr = dp + CDeviceOffset::kVsConstants + 12u * 16u;
+  for (uint32_t k = 0; k < 16u; ++k) {
+    uint32_t raw = 0;
+    std::memcpy(&raw, vp_ptr + k * 4u, 4u);
+    raw = BSwap32(raw);
+    std::memcpy(&params.view_proj[k], &raw, 4u);
+  }
+
+  uint32_t raw_dc = 0u, raw_vte = 0u;
+  std::memcpy(&raw_dc, dp + CDeviceOffset::kRbDepthControl, 4u);
+  std::memcpy(&raw_vte, dp + CDeviceOffset::kPaClVteCntl, 4u);
+  const uint32_t dc = BSwap32(raw_dc);
+  const bool has_dsv = (params.dsv_format != DXGI_FORMAT_UNKNOWN);
+  params.z_enable = has_dsv && ((dc & 2u) != 0u);
+  params.z_write = has_dsv && ((dc & 4u) != 0u);
+  const uint32_t zf_raw = (dc >> 4u) & 7u;
+  params.z_func = static_cast<D3D12_COMPARISON_FUNC>(std::clamp(zf_raw + 1u, 1u, 8u));
+
+  const bool viewport_disabled = ((BSwap32(raw_vte) & 1u) == 0u);
+  if (!viewport_disabled && !params.is_shadow_cast && !cur_frame_aa_applied_ &&
+      dlaa_jitter_active_ && num_rts > 0u && packed_rts[0]->width == guest_width_ &&
+      packed_rts[0]->height == guest_height_) {
+    const float sx = packed_rts[0]->scaled ? packed_rts[0]->scale_x : 1.0f;
+    const float sy = packed_rts[0]->scaled ? packed_rts[0]->scale_y : 1.0f;
+    const float vp_w = std::max(
+        1e-3f, (viewport_.width > 0.0f ? viewport_.width
+                                       : static_cast<float>(std::max(packed_rts[0]->width, 1u))) * sx);
+    const float vp_h = std::max(
+        1e-3f, (viewport_.height > 0.0f ? viewport_.height
+                                        : static_cast<float>(std::max(packed_rts[0]->height, 1u))) * sy);
+    params.jitter_ndc_x = (dlaa_jitter_x_ * 2.0f) / vp_w;
+    params.jitter_ndc_y = (-dlaa_jitter_y_ * 2.0f) / vp_h;
+  }
+
+  BindRenderTargetsAndViewport(rt_surfs, ds_surf, viewport_disabled, dp);
+  crackdown2::custom_agent::CustomAgentRenderer::Instance().DrawOnCommandList(cmd, params);
+
+  xenos_root_bound_ = false;
+  xenos_ia_bound_ = false;
+  rt_state_valid_ = false;
+  last_pso_ = nullptr;
+  last_topo_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  last_bound_vs_cb_ = 0;
+  last_bound_ps_cb_ = 0;
+  last_bound_sh_cb_ = 0;
+  last_vf_cb_ = 0;
+  last_vf_srv_.fill(0);
+  last_ibv_ = {};
+  last_vbv_.fill({});
+}
+
 void NativeD3DDevice::SnapshotGuestDrawIndexedVertices(uint32_t device_addr, uint32_t prim_type,
                                                        int32_t base_vertex, uint32_t start_index,
                                                        uint32_t index_count) {
   if (index_count == 0u || !guest_base_) return;
+  auto& custom_agent = crackdown2::custom_agent::CustomAgentRenderer::Instance();
+  if (custom_agent.IsGuestDrawActive()) {
+    uint32_t ca_owner = 0, ca_bid = 0, ca_pass = 0, ca_lv = 0, ca_tint = 0xFFFFFFFFu, ca_bones = 0;
+    float ca_world[16]{};
+    float ca_pal[crackdown2::custom_agent::kCanonicalBoneCount * 12]{};
+    if (custom_agent.ConsumeGuestDrawOnce(ca_owner, ca_bid, ca_pass, ca_lv, ca_tint, ca_world,
+                                          ca_pal, ca_bones)) {
+      auto& backend = D3D12Backend::Instance();
+      if (!backend.BeginFrame()) return;
+      constexpr uint32_t kPayloadFloats = 16u + crackdown2::custom_agent::kCanonicalBoneCount * 12u;
+      constexpr uint32_t kPayloadBytes = kPayloadFloats * sizeof(float);
+      float packed[kPayloadFloats]{};
+      std::memcpy(packed, ca_world, 16u * sizeof(float));
+      std::memcpy(packed + 16u, ca_pal,
+                  crackdown2::custom_agent::kCanonicalBoneCount * 12u * sizeof(float));
+      uint64_t pos = 0;
+      if (dyn_ring_.AllocateAndCopy(reinterpret_cast<const uint8_t*>(packed), kPayloadBytes,
+                                    backend.cmd_ring(), pos)) {
+        SyncAndPushGuestState(true, true, 0u);
+        CmdDevCustomAgentDraw p{};
+        p.owner_obj = ca_owner;
+        p.bundle_id = ca_bid;
+        p.pass = ca_pass;
+        p.armor_lv = ca_lv;
+        p.tint_argb = ca_tint;
+        p.bone_count = ca_bones;
+        p.dyn_pos = pos;
+        p.dyn_bytes = kPayloadBytes;
+        p.dyn_end_pos = dyn_ring_.write_pos();
+        backend.cmd_ring().Push(CmdOp::kDevCustomAgentDraw, p);
+      } else {
+        backend.DrainRenderThread();
+        std::lock_guard<std::mutex> lock(mutex_);
+        worker_cdev_active_ = false;
+        DrawCustomAgentLocked(ca_owner, ca_bid, ca_pass, ca_lv, ca_tint, ca_world, ca_pal,
+                              ca_bones);
+        backend.cmd_ring().PushEmpty(CmdOp::kDevSyncReset);
+        HandleGuestSyncReset();
+      }
+    }
+    return;
+  }
   uint32_t live_ib =
       device_guest_addr_ ? ReadBE32(guest_base_, device_guest_addr_ + CDeviceOffset::kIndexBuffer) : 0u;
   if (!live_ib) live_ib = guest_index_buffer_;
@@ -11435,7 +11668,10 @@ void NativeD3DDevice::SnapshotGuestDrawIndexedVertices(uint32_t device_addr, uin
         cnt = dyn_vtx_count;
       }
       const uint32_t base_off = sb.offset + fv * sb.stride;
-      const uint64_t need64 = static_cast<uint64_t>(cnt) * sb.stride;
+      uint64_t need64 = static_cast<uint64_t>(cnt) * sb.stride;
+      if (!vs_info.valid || (vs_info.prog_vfetch && vs_info.stream[s].mode == 0u)) {
+        need64 = std::max<uint64_t>(need64, 4096ull);
+      }
       uint64_t avail = (vb_total[s] > base_off) ? static_cast<uint64_t>(vb_total[s] - base_off) : need64;
       if (!vb_known_virt[s]) {
         const uint32_t phys_off = (vb_data[s] + base_off) & 0x1FFFFFFFu;
@@ -12205,6 +12441,19 @@ void NativeD3DDevice::ExecuteWorkerPacket(const CmdPacketHeader& hdr, const uint
       CmdDevQueryIssue p{};
       std::memcpy(&p, payload, sizeof(p));
       QueryIssueWorkerLocked(p.query_addr, p.flags);
+      return;
+    }
+    case CmdOp::kDevCustomAgentDraw: {
+      CmdDevCustomAgentDraw p{};
+      std::memcpy(&p, payload, sizeof(p));
+      const float* packed = reinterpret_cast<const float*>(dyn_ring_.PtrAt(p.dyn_pos));
+      constexpr uint32_t kMinBytes =
+          (16u + crackdown2::custom_agent::kCanonicalBoneCount * 12u) * sizeof(float);
+      if (p.dyn_bytes >= kMinBytes) {
+        DrawCustomAgentLocked(p.owner_obj, p.bundle_id, p.pass, p.armor_lv, p.tint_argb, packed,
+                              packed + 16u, p.bone_count);
+      }
+      dyn_ring_.ConsumeUpTo(p.dyn_end_pos);
       return;
     }
     case CmdOp::kDevSyncReset: {

@@ -97,6 +97,7 @@ enum class CmdOp : uint16_t {
   kDevInvalidateTex,
   kDevInvalidateBuf,
   kDevQueryIssue,
+  kDevCustomAgentDraw,
   kDevSyncReset,
 };
 
@@ -525,6 +526,18 @@ struct CmdDevInvalidateBuf {
 struct CmdDevQueryIssue {
   uint32_t query_addr;
   uint32_t flags;
+};
+
+struct CmdDevCustomAgentDraw {
+  uint32_t owner_obj;
+  uint32_t bundle_id;
+  uint32_t pass;
+  uint32_t armor_lv;
+  uint32_t tint_argb;
+  uint32_t bone_count;
+  uint64_t dyn_pos;
+  uint32_t dyn_bytes;
+  uint64_t dyn_end_pos;
 };
 
 // Multi-producer, single-consumer command ring for D3D12 command replay.

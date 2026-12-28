@@ -26,6 +26,12 @@ set(CRACKDOWN2_SOURCES
     src/hooks_live.cpp
     src/hooks_graphics_menu.cpp
     src/hooks_kttc.cpp
+    src/hooks_custom_agent.cpp
+    src/custom_agent/avatar_cache_crypto.cpp
+    src/custom_agent/cd2agent_bundle.cpp
+    src/custom_agent/custom_agent_p2p.cpp
+    src/custom_agent/custom_agent_registry.cpp
+    src/custom_agent/custom_agent_renderer.cpp
     src/renderer/d3d12_backend.cpp
     src/renderer/d3d12_immediate_drawer.cpp
     src/renderer/shader_cache.cpp
@@ -42,7 +48,8 @@ set(CRACKDOWN2_SOURCES
 )
 
 if(WIN32)
-    add_executable(crackdown2 WIN32 ${CRACKDOWN2_SOURCES})
+    enable_language(RC)
+    add_executable(crackdown2 WIN32 ${CRACKDOWN2_SOURCES} src/crackdown2.rc)
 else()
     add_executable(crackdown2 ${CRACKDOWN2_SOURCES})
 endif()
@@ -111,7 +118,8 @@ endif()
 
 target_link_libraries(crackdown2 PRIVATE xenos_recomp_lib)
 if(WIN32)
-    target_link_libraries(crackdown2 PRIVATE d3d12 dxgi dxguid comctl32 windowscodecs ole32)
+    target_include_directories(crackdown2 PRIVATE "${XENOS_RECOMP_ROOT}/thirdparty/smol-v/testing/external/miniz")
+    target_link_libraries(crackdown2 PRIVATE d3d12 dxgi dxguid comctl32 windowscodecs ole32 bcrypt crypt32)
     # NVIDIA DLSS / DLAA (NGX SDK)
     set(DLSS_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/DLSS")
     if(EXISTS "${DLSS_SDK_ROOT}/include/nvsdk_ngx.h")
