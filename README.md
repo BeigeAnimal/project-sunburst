@@ -1,9 +1,9 @@
-WIP: NOT EVERYTHING HERE IS ACCURATE
 # Project Sunburst
 
 An unofficial native Windows PC (x64) version of **Crackdown 2** (Xbox 360, 2010), built by static recompilation.
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://discord.gg/NTYJsw4YtG"><img alt="Join our Discord" src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="48"></a>
 
 ## 1. Overview
 
@@ -95,8 +95,6 @@ All recompilation addresses target the **Title Update 0.0.5.1** patched binary (
    The compiled binary is written to:
    `crackdown2/out/build/win-amd64-release/ProjectSunburst-Game.exe`
 
-   
-
 ## 5. Setup & Running
 
 ### Option A: Using the Standalone Release Package & Launcher (Recommended)
@@ -144,11 +142,9 @@ Writable data (saves, `graphics.ini`, `kbm_settings.ini`, and shader cache) defa
 ### Known Issues
 
 - **Visual edge cases:** Minor shading differences vs. Xbox 360 hardware remain in some areas (e.g., certain ledge shadows and distant shadow cascade transitions).
-- **Keyboard & Mouse button prompts:** Kenney CC0 outline prompts are in progress; some HUD/menu/world contexts still show Xbox bumper/face button icons (`LB`/`RB`, `X`/`Y`/`B`).
 
 ### Roadmap
 
-- Finish native Keyboard & Mouse button prompt replacement and alignment across all HUD, menu, and world contexts.
 - Continued visual parity fixes and CPU/GPU performance optimizations.
 
 ---
