@@ -142,6 +142,7 @@ Writable data (saves, `graphics.ini`, `kbm_settings.ini`, and shader cache) defa
 ### Known Issues
 
 - **Visual edge cases:** Minor shading differences vs. Xbox 360 hardware remain in some areas (e.g., certain ledge shadows and distant shadow cascade transitions).
+- **More High FPS Bugs:** Numerous known and unknown bugs, such as sped up NPCs, opening issues are more than welcomed.
 
 ### Roadmap
 
