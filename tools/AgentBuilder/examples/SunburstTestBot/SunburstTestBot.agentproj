@@ -1,0 +1,333 @@
+{
+  "format": "agentbuilder_project_v1",
+  "uuid": "40c3be99-98da-5c82-a131-dcb5f3d5c605",
+  "display_name": "Sunburst Test Bot (Mixed)",
+  "author": "Synthetic Procedural Test",
+  "version": "1.0.0",
+  "description": "Example project generated from the synthetic test bot (mixed mesh-swap + morph evolution, Mask R tinting, normal map, and emissive trim).",
+  "fallback_head_id": 0,
+  "fallback_color_id": 0,
+  "fallback_argb": "FF273B61",
+  "inherit_game_scale": true,
+  "scale_override": 1.0,
+  "import_scale": 1.0,
+  "import_yaw_deg": 0.0,
+  "import_offset": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "preserve_proportions": true,
+  "retarget_arms_to_champ1": false,
+  "retarget_legs_to_champ1": false,
+  "retarget_limb_lengths": false,
+  "retarget_spine_length": false,
+  "align_spine_length_scale": 1.0,
+  "align_arm_spread_deg": 0.0,
+  "align_arm_pitch_deg": 0.0,
+  "align_leg_spread_deg": 0.0,
+  "align_leg_pitch_deg": 0.0,
+  "align_knee_bend_deg": 0.0,
+  "align_foot_yaw_deg": 0.0,
+  "evolution_mode": 2,
+  "morph_transition_sec": 0.35,
+  "tex_max_dim": 256,
+  "tex_quality": 1,
+  "allow_p2p_share": true,
+  "include_unused_morphs": false,
+  "thumbnail_path": "",
+  "sources": [
+    {
+      "path": "body_light.fbx",
+      "fold_twist_bones": false,
+      "fold_fingers_to_hand": false,
+      "protect_root_and_prop": false,
+      "bone_map": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53
+      ]
+    },
+    {
+      "path": "body_heavy.fbx",
+      "fold_twist_bones": false,
+      "fold_fingers_to_hand": false,
+      "protect_root_and_prop": false,
+      "bone_map": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "id": "suit_mat",
+      "display_name": "suit_mat",
+      "albedo_path": "textures/suit_albedo.png",
+      "normal_path": "textures/suit_normal.png",
+      "mask_path": "textures/suit_mask.png",
+      "emissive_path": "",
+      "alpha_is_transparency": false,
+      "invert_alpha": false,
+      "alpha_mode": 0,
+      "alpha_cutoff": 0.5,
+      "alpha_scale": 1.0,
+      "double_sided": false,
+      "emissive_intensity": 0.0,
+      "emissive_tint_with_agent": false,
+      "tint_policy": 1,
+      "flip_normal_y": false,
+      "shading_mode": 0,
+      "shadow_color": [
+        0.68,
+        0.62,
+        0.74
+      ],
+      "shadow_threshold": 0.5,
+      "shadow_softness": 0.08,
+      "rim_color": [
+        0.95,
+        0.96,
+        1.0
+      ],
+      "rim_strength": 0.05,
+      "rim_power": 4.0,
+      "spec_strength": 0.01,
+      "spec_smoothness": 0.5,
+      "outline_enable": false,
+      "outline_width": 0.0025,
+      "outline_color": [
+        0.12,
+        0.1,
+        0.14
+      ]
+    },
+    {
+      "id": "visor_mat",
+      "display_name": "visor_mat",
+      "albedo_path": "textures/suit_emis.png",
+      "normal_path": "",
+      "mask_path": "",
+      "emissive_path": "textures/suit_emis.png",
+      "alpha_is_transparency": false,
+      "invert_alpha": false,
+      "alpha_mode": 0,
+      "alpha_cutoff": 0.5,
+      "alpha_scale": 1.0,
+      "double_sided": false,
+      "emissive_intensity": 1.6,
+      "emissive_tint_with_agent": false,
+      "tint_policy": 0,
+      "flip_normal_y": false,
+      "shading_mode": 0,
+      "shadow_color": [
+        0.68,
+        0.62,
+        0.74
+      ],
+      "shadow_threshold": 0.5,
+      "shadow_softness": 0.08,
+      "rim_color": [
+        0.95,
+        0.96,
+        1.0
+      ],
+      "rim_strength": 0.05,
+      "rim_power": 4.0,
+      "spec_strength": 0.01,
+      "spec_smoothness": 0.5,
+      "outline_enable": false,
+      "outline_width": 0.0025,
+      "outline_color": [
+        0.12,
+        0.1,
+        0.14
+      ]
+    }
+  ],
+  "levels": [
+    {
+      "tier": 1,
+      "parts": [
+        {
+          "source_idx": 0,
+          "mesh_idx": 0,
+          "slot": "body",
+          "visible": true,
+          "morph_weights": []
+        }
+      ]
+    },
+    {
+      "tier": 2,
+      "parts": [
+        {
+          "source_idx": 0,
+          "mesh_idx": 0,
+          "slot": "body",
+          "visible": true,
+          "morph_weights": [
+            {
+              "target_id": 0,
+              "weight": 1.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tier": 3,
+      "parts": [
+        {
+          "source_idx": 1,
+          "mesh_idx": 0,
+          "slot": "body",
+          "visible": true,
+          "morph_weights": []
+        }
+      ]
+    },
+    {
+      "tier": 4,
+      "parts": [
+        {
+          "source_idx": 1,
+          "mesh_idx": 0,
+          "slot": "body",
+          "visible": true,
+          "morph_weights": [
+            {
+              "target_id": 0,
+              "weight": 1.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tier": 5,
+      "parts": [
+        {
+          "source_idx": 1,
+          "mesh_idx": 0,
+          "slot": "body",
+          "visible": true,
+          "morph_weights": [
+            {
+              "target_id": 0,
+              "weight": 1.0
+            },
+            {
+              "target_id": 1,
+              "weight": 1.0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "bendy_profiles": []
+}
