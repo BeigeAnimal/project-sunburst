@@ -86,6 +86,10 @@ class KbmInput {
   // Context notifications from guest hooks (lock-free atomics).
   void NotifyGameplayTick(GameplayContext ctx);
   void NotifyMenuActive();
+  void NotifyKttcMenuOpen(bool open);
+  bool IsKttcMenuOpenNow() const;
+  // Returns -1 (Left), +1 (Right), or 0 (none) with initial delay + repeat for KTTC.
+  int32_t PollKttcArrowLR(bool active, bool& out_is_repeat);
   GameplayContext GetGameplayContext() const {
     return static_cast<GameplayContext>(gameplay_ctx_.load(std::memory_order_relaxed));
   }
@@ -263,6 +267,7 @@ class KbmInput {
   // Context tracking (steady_clock milliseconds)
   std::atomic<int64_t> last_gameplay_ms_{0};
   std::atomic<int64_t> last_menu_ms_{0};
+  std::atomic<int64_t> last_kttc_open_ms_{0};
   std::atomic<int64_t> last_direct_mouse_consume_ms_{0};
   std::atomic<int64_t> last_mouse_move_ms_{0};
   std::atomic<uint8_t> gameplay_ctx_{static_cast<uint8_t>(GameplayContext::kOnFoot)};
@@ -298,6 +303,9 @@ class KbmInput {
   bool ctrl_crouch_toggled_on_ = false;
   bool esc_lockout_until_release_ = false;
   bool prev_in_menu_ = true;
+  bool prev_kttc_left_ = false;
+  bool prev_kttc_right_ = false;
+  int64_t kttc_lr_next_repeat_ms_ = 0;
   int64_t wheel_swap_until_ms_ = 0;
 };
 

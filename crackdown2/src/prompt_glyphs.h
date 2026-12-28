@@ -48,7 +48,8 @@ class PromptGlyphs {
   static constexpr uint32_t kGroupWorldPrompts = 4u;
   static constexpr uint32_t kGroupControlsBox = 5u;
   static constexpr uint32_t kGroupPauseTabs = 6u;
-  static constexpr uint32_t kGroupCount = 7u;
+  static constexpr uint32_t kGroupKttc = 7u;
+  static constexpr uint32_t kGroupCount = 8u;
 
   static PromptGlyphs& Instance();
 

@@ -13,6 +13,7 @@
 //       KB&M -> KB&M SETTINGS (Crackdown 3 reference layout & sensitivities)
 //            -> KEY BINDINGS (18 live-rebindable actions + RESET DEFAULTS)
 
+#include "custom_agent/custom_agent_registry.h"
 #include "generated/default/crackdown2_init.h"
 #include "host_tuning.h"
 #include "kbm_input.h"
@@ -90,6 +91,7 @@ constexpr uint32_t kKbmResetBindsMagic = 0x4B424D42u;    // 'KBMB' RESET DEFAULT
 constexpr uint32_t kMouseAimAccelMagic = 0x4B424D43u;    // 'KBMC' MOUSE AIM ACCELERATION (OFF/ON)
 constexpr uint32_t kKbmRawMouseMagic = 0x4B424D44u;      // 'KBMD' RAW MOUSE INPUT (OFF/ON)
 constexpr uint32_t kKbmBindMagicBase = 0x4B424E00u;      // 'KBN\0' + action index (0..17)
+constexpr uint32_t kCustomAgentsDownloadMagic = 0x47414D30u; // 'GAM0' CUSTOM AGENTS (OFF/ON)
 
 constexpr uint32_t kGuestLodScaleAddr = 0x8309CF18u;     // float g_LodDistanceScale (1.0f = vanilla)
 constexpr uint32_t kGuestAspectRatioAddr = 0x830A3124u;  // float g_AspectRatio (16/9 = vanilla)
@@ -102,6 +104,7 @@ enum class Screen28Mode : uint32_t {
   kKbmBindings = 3,
   kControllerSettings = 4,
   kGraphics = 5,
+  kGame = 6,
 };
 
 Screen28Mode g_screen28_mode = Screen28Mode::kDisplay;
@@ -109,8 +112,10 @@ uint32_t g_options_screen_id = 23u;  // Screen 23 = OPTIONS AND SETTINGS (sub_82
 uint32_t g_opt_display_item = 0;
 uint32_t g_opt_graphics_item = 0;
 uint32_t g_opt_controls_item = 0;
+uint32_t g_opt_game_item = 0;
 uint32_t g_display_sel = 0;
 uint32_t g_graphics_sel = 0;
+uint32_t g_game_sel = 0;
 uint32_t g_controls_root_sel = 0;
 uint32_t g_ctrl_settings_sel = 0;
 uint32_t g_kbm_settings_sel = 0;
@@ -196,6 +201,11 @@ struct GuestUiStrings {
   uint32_t graphics_label = 0;
   uint32_t graphics_desc = 0;
   uint32_t graphics_title = 0;
+  uint32_t game_label = 0;
+  uint32_t game_desc = 0;
+  uint32_t game_title = 0;
+  uint32_t custom_agents_labels[2]{};
+  uint32_t custom_agents_desc = 0;
   uint32_t display_mode_labels[3]{};
   uint32_t display_mode_desc = 0;
   uint32_t monitor_labels[crackdown2::renderer::NativeD3DDevice::kMaxMonitorPresets]{};
@@ -292,6 +302,8 @@ struct GuestUiStrings {
   uint32_t save_close_prompt = 0;
   uint32_t save_close_yes = 0;
   uint32_t save_close_no = 0;
+  uint32_t main_menu_exit_label = 0;
+  uint32_t main_menu_exit_desc = 0;
 };
 
 GuestUiStrings& GetGuestUiStrings() {
@@ -339,6 +351,12 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.graphics_label = AllocUtf16BE("GRAPHICS");
   s_strs.graphics_desc = AllocUtf16BE("CHANGE ANTI-ALIASING, DRAW DISTANCE, SHADOWS, AND AO");
   s_strs.graphics_title = AllocUtf16BE("GRAPHICS OPTIONS");
+  s_strs.game_label = AllocUtf16BE("GAME");
+  s_strs.game_desc = AllocUtf16BE("GAMEPLAY AND CUSTOM AGENT SETTINGS");
+  s_strs.game_title = AllocUtf16BE("GAME OPTIONS");
+  s_strs.custom_agents_labels[0] = AllocUtf16BE("CUSTOM AGENTS: OFF");
+  s_strs.custom_agents_labels[1] = AllocUtf16BE("CUSTOM AGENTS: ON");
+  s_strs.custom_agents_desc = AllocUtf16BE("DOWNLOAD OTHER PLAYERS' CUSTOM AGENTS (LOCAL MATCHES STILL LOAD)");
   s_strs.display_mode_labels[0] = AllocUtf16BE("MODE: FULLSCREEN");
   s_strs.display_mode_labels[1] = AllocUtf16BE("MODE: BORDERLESS");
   s_strs.display_mode_labels[2] = AllocUtf16BE("MODE: WINDOWED");
@@ -533,6 +551,8 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.save_close_prompt = AllocUtf16BE("SAVE PROGRESS AND CLOSE THE GAME?");
   s_strs.save_close_yes = AllocUtf16BE("YES");
   s_strs.save_close_no = AllocUtf16BE("NO");
+  s_strs.main_menu_exit_label = AllocUtf16BE("EXIT");
+  s_strs.main_menu_exit_desc = AllocUtf16BE("CLOSE THE GAME TO DESKTOP");
 
   s_strs.ready = true;
   return s_strs;
@@ -760,6 +780,7 @@ uint32_t GetScreen28Title(Screen28Mode mode) {
   const auto& s = GetGuestUiStrings();
   switch (mode) {
     case Screen28Mode::kGraphics: return s.graphics_title;
+    case Screen28Mode::kGame: return s.game_title;
     case Screen28Mode::kControlsRoot: return s.controls_title;
     case Screen28Mode::kControllerSettings: return s.ctrl_settings_title;
     case Screen28Mode::kKbmSettings: return s.kbm_settings_title;
@@ -772,6 +793,7 @@ uint32_t GetScreen28Title(Screen28Mode mode) {
 uint32_t GetSavedSelectionForMode(Screen28Mode mode) {
   switch (mode) {
     case Screen28Mode::kGraphics: return g_graphics_sel;
+    case Screen28Mode::kGame: return g_game_sel;
     case Screen28Mode::kControlsRoot: return g_controls_root_sel;
     case Screen28Mode::kControllerSettings: return g_ctrl_settings_sel;
     case Screen28Mode::kKbmSettings: return g_kbm_settings_sel;
@@ -784,6 +806,7 @@ uint32_t GetSavedSelectionForMode(Screen28Mode mode) {
 void SaveSelectionForMode(Screen28Mode mode, uint32_t sel) {
   switch (mode) {
     case Screen28Mode::kGraphics: g_graphics_sel = sel; break;
+    case Screen28Mode::kGame: g_game_sel = sel; break;
     case Screen28Mode::kControlsRoot: g_controls_root_sel = sel; break;
     case Screen28Mode::kControllerSettings: g_ctrl_settings_sel = sel; break;
     case Screen28Mode::kKbmSettings: g_kbm_settings_sel = sel; break;
@@ -886,6 +909,11 @@ void RebuildScreen28Panel(PPCContext& ctx, uint8_t* base, uint32_t screen, Scree
     CreateCustomMultiOptionItem(ctx, base, panel, s.sharp_labels,
                                 crackdown2::renderer::NativeD3DDevice::kSharpnessPresetCount,
                                 dev.GetSharpnessPreset(), s.sharp_desc, kSharpnessMagic);
+  } else if (mode == Screen28Mode::kGame) {
+    const auto& reg = crackdown2::custom_agent::CustomAgentRegistry::Instance();
+    CreateCustomMultiOptionItem(ctx, base, panel, s.custom_agents_labels, 2u,
+                                reg.IsCustomAgentDownloadEnabled() ? 1u : 0u,
+                                s.custom_agents_desc, kCustomAgentsDownloadMagic);
   } else if (mode == Screen28Mode::kControlsRoot) {
     // Clean 2-entry hub: Controller vs Keyboard & Mouse.
     CreateActionItem(ctx, base, panel, s.controller_label, s.controller_desc, 3u,
@@ -1081,6 +1109,9 @@ void SyncCustomItemsInPanel(uint32_t panel) {
       Store32(item + 12u, dev.GetAnisoPreset());
     } else if (tag == kAoMagic) {
       Store32(item + 12u, dev.GetAoPreset());
+    } else if (tag == kCustomAgentsDownloadMagic) {
+      const auto& reg = crackdown2::custom_agent::CustomAgentRegistry::Instance();
+      Store32(item + 12u, reg.IsCustomAgentDownloadEnabled() ? 1u : 0u);
     } else if (tag == kKbmEnabledMagic) {
       Store32(item + 12u, kbm.IsEnabled() ? 1u : 0u);
     } else if (tag == kKbmMouseSensMagic) {
@@ -1190,6 +1221,9 @@ void ApplyMultiOptionTag(uint32_t tag, uint32_t new_idx) {
              new_idx < crackdown2::renderer::NativeD3DDevice::kAoPresetCount &&
              new_idx != dev.GetAoPreset()) {
     dev.SetAoPreset(new_idx);
+  } else if (tag == kCustomAgentsDownloadMagic && new_idx < 2u) {
+    crackdown2::custom_agent::CustomAgentRegistry::Instance().SetCustomAgentDownloadEnabled(
+        new_idx != 0u);
   } else if (tag == kKbmEnabledMagic && new_idx < 2u) {
     kbm.SetEnabled(new_idx != 0u);
   } else if (tag == kKbmMouseSensMagic && new_idx < crackdown2::KbmInput::kSensitivitySteps) {
@@ -1254,11 +1288,11 @@ uint32_t GetMultiOptionPresetCount(uint32_t tag) {
   if (tag == kShadowDistMagic) return crackdown2::renderer::NativeD3DDevice::kShadowDistPresetCount;
   if (tag == kAnisoMagic) return crackdown2::renderer::NativeD3DDevice::kAnisoPresetCount;
   if (tag == kAoMagic) return crackdown2::renderer::NativeD3DDevice::kAoPresetCount;
-  if (tag == kKbmEnabledMagic || tag == kKbmInvertYMagic || tag == kKbmInvertXMagic ||
-      tag == kKbmAimModeMagic || tag == kKbmCrouchModeMagic || tag == kMouseAimAccelMagic ||
-      tag == kCtrlAimAccelMagic || tag == kKbmRawMouseMagic || tag == kCtrlInvertYMagic ||
-      tag == kCtrlInvertXMagic || tag == kCtrlAimModeMagic || tag == kCtrlCrouchModeMagic ||
-      tag == kAutoCenterMagic) {
+  if (tag == kCustomAgentsDownloadMagic || tag == kKbmEnabledMagic || tag == kKbmInvertYMagic ||
+      tag == kKbmInvertXMagic || tag == kKbmAimModeMagic || tag == kKbmCrouchModeMagic ||
+      tag == kMouseAimAccelMagic || tag == kCtrlAimAccelMagic || tag == kKbmRawMouseMagic ||
+      tag == kCtrlInvertYMagic || tag == kCtrlInvertXMagic || tag == kCtrlAimModeMagic ||
+      tag == kCtrlCrouchModeMagic || tag == kAutoCenterMagic) {
     return 2u;
   }
   if (tag == kCtrlDeadzoneMagic) return crackdown2::KbmInput::kDeadzonePresetCount;
@@ -1307,6 +1341,7 @@ REX_HOOK_RAW(sub_828B66D8) {
   g_opt_display_item = 0;
   g_opt_graphics_item = 0;
   g_opt_controls_item = 0;
+  g_opt_game_item = 0;
   int32_t display_idx = -1;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t item = Load32(items_begin + i * 4u);
@@ -1323,28 +1358,53 @@ REX_HOOK_RAW(sub_828B66D8) {
   }
 
   const auto& s = GetGuestUiStrings();
-  if (s.ready && s.graphics_label && display_idx >= 0) {
+  if (s.ready && ((s.graphics_label && display_idx >= 0) ||
+                  (s.game_label && g_opt_controls_item != 0u))) {
     const uint64_t saved_r3 = ctx.r3.u64;
     const uint64_t saved_r4 = ctx.r4.u64;
     const uint64_t saved_r5 = ctx.r5.u64;
     const uint64_t saved_r6 = ctx.r6.u64;
     const uint64_t saved_lr = ctx.lr;
 
-    g_opt_graphics_item =
-        CreateActionItem(ctx, base, panel, s.graphics_label, s.graphics_desc, 2u, 28u);
-    if (g_opt_graphics_item) {
-      // Move the newly appended GRAPHICS item immediately below DISPLAY.
+    auto move_tail_to = [&](uint32_t insert_at) {
       const uint32_t new_begin = Load32(panel + 44u);
       const uint32_t new_end = Load32(panel + 48u);
       const uint32_t new_count = (new_begin && new_end > new_begin) ? ((new_end - new_begin) >> 2) : 0u;
-      const uint32_t insert_at = static_cast<uint32_t>(display_idx + 1);
       if (new_count > insert_at + 1u) {
         const uint32_t tail = new_count - 1u;
-        const uint32_t gfx_ptr = Load32(new_begin + tail * 4u);
+        const uint32_t item_ptr = Load32(new_begin + tail * 4u);
         for (uint32_t i = tail; i > insert_at; --i) {
           Store32(new_begin + i * 4u, Load32(new_begin + (i - 1u) * 4u));
         }
-        Store32(new_begin + insert_at * 4u, gfx_ptr);
+        Store32(new_begin + insert_at * 4u, item_ptr);
+      }
+    };
+
+    if (s.graphics_label && display_idx >= 0) {
+      g_opt_graphics_item =
+          CreateActionItem(ctx, base, panel, s.graphics_label, s.graphics_desc, 2u, 28u);
+      if (g_opt_graphics_item) {
+        move_tail_to(static_cast<uint32_t>(display_idx + 1));
+      }
+    }
+
+    if (s.game_label && g_opt_controls_item != 0u) {
+      int32_t controls_idx = -1;
+      const uint32_t cur_begin = Load32(panel + 44u);
+      const uint32_t cur_end = Load32(panel + 48u);
+      const uint32_t cur_count = (cur_begin && cur_end > cur_begin) ? ((cur_end - cur_begin) >> 2) : 0u;
+      for (uint32_t i = 0; i < cur_count; ++i) {
+        if (Load32(cur_begin + i * 4u) == g_opt_controls_item) {
+          controls_idx = static_cast<int32_t>(i);
+          break;
+        }
+      }
+      if (controls_idx >= 0) {
+        g_opt_game_item =
+            CreateActionItem(ctx, base, panel, s.game_label, s.game_desc, 2u, 28u);
+        if (g_opt_game_item) {
+          move_tail_to(static_cast<uint32_t>(controls_idx + 1));
+        }
       }
     }
 
@@ -1607,7 +1667,7 @@ REX_HOOK_RAW(sub_828F0CE8) {
   const uint32_t item = Load32(items_begin + static_cast<uint32_t>(sel_idx) * 4u);
   if (!item) return;
 
-  // Screen 23 (OPTIONS AND SETTINGS): determine whether user picked DISPLAY, GRAPHICS, or CONTROLS.
+  // Screen 23 (OPTIONS AND SETTINGS): determine whether user picked DISPLAY, GRAPHICS, CONTROLS, or GAME.
   if (screen_id == g_options_screen_id) {
     if (Load32(screen + 4u) == 7u && Load32(screen + 36u) == 28u) {
       if (item == g_opt_controls_item) {
@@ -1619,6 +1679,9 @@ REX_HOOK_RAW(sub_828F0CE8) {
       } else if (item == g_opt_graphics_item) {
         g_screen28_mode = Screen28Mode::kGraphics;
         g_graphics_sel = 0u;
+      } else if (item == g_opt_game_item) {
+        g_screen28_mode = Screen28Mode::kGame;
+        g_game_sel = 0u;
       } else {
         g_screen28_mode = Screen28Mode::kDisplay;
         g_display_sel = 0u;
@@ -2303,15 +2366,70 @@ REX_HOOK_RAW(sub_8224B5D8) {
 namespace {
 
 constexpr uint32_t kSaveAndCloseMagic = 0x53415643u;  // 'SAVC'
+constexpr uint32_t kMainMenuExitMagic = 0x45584954u;  // 'EXIT'
 constexpr uint32_t kInvalidPopupHandle = 0xFFFFFFFFu;
 constexpr uint32_t kSaveDirtyMaskAddr = 0x83800FBAu;
+constexpr uint32_t kLocalPlayerPtrAddr = 0x83800F88u;
 
 std::atomic<uint32_t> g_save_close_popup_handle{kInvalidPopupHandle};
 std::atomic<bool> g_pending_clean_exit{false};
+std::atomic<bool> g_external_save_close_requested{false};
+std::atomic<int64_t> g_external_close_req_ms{0};
+std::atomic<int64_t> g_guest_main_alive_ms{0};
 std::atomic<int64_t> g_clean_exit_start_ms{0};
 std::atomic<int64_t> g_clean_exit_idle_since_ms{0};
 std::atomic<bool> g_clean_exit_saw_busy{false};
 std::atomic<bool> g_clean_exit_dispatched{false};
+
+struct ScopedSaveExitRegs {
+  PPCContext& ctx;
+  PPCRegister r1, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, ctr;
+  uint64_t lr;
+  PPCXERRegister xer;
+  PPCCRRegister cr0, cr1, cr6, cr7;
+
+  explicit ScopedSaveExitRegs(PPCContext& c)
+      : ctx(c),
+        r1(c.r1),
+        r3(c.r3),
+        r4(c.r4),
+        r5(c.r5),
+        r6(c.r6),
+        r7(c.r7),
+        r8(c.r8),
+        r9(c.r9),
+        r10(c.r10),
+        r11(c.r11),
+        r12(c.r12),
+        ctr(c.ctr),
+        lr(c.lr),
+        xer(c.xer),
+        cr0(c.cr0),
+        cr1(c.cr1),
+        cr6(c.cr6),
+        cr7(c.cr7) {}
+
+  ~ScopedSaveExitRegs() {
+    ctx.r1 = r1;
+    ctx.r3 = r3;
+    ctx.r4 = r4;
+    ctx.r5 = r5;
+    ctx.r6 = r6;
+    ctx.r7 = r7;
+    ctx.r8 = r8;
+    ctx.r9 = r9;
+    ctx.r10 = r10;
+    ctx.r11 = r11;
+    ctx.r12 = r12;
+    ctx.ctr = ctr;
+    ctx.lr = lr;
+    ctx.xer = xer;
+    ctx.cr0 = cr0;
+    ctx.cr1 = cr1;
+    ctx.cr6 = cr6;
+    ctx.cr7 = cr7;
+  }
+};
 
 int64_t SteadyNowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2319,22 +2437,36 @@ int64_t SteadyNowMs() {
       .count();
 }
 
-void BeginSaveAndClose(PPCContext& ctx, uint8_t* base) {
-  if (g_pending_clean_exit.load(std::memory_order_acquire)) return;
+void BeginSaveAndClose(PPCContext& ctx, uint8_t* base, bool exit_immediately_if_nothing = false) {
+  if (g_pending_clean_exit.load(std::memory_order_acquire) ||
+      g_clean_exit_dispatched.load(std::memory_order_acquire)) {
+    return;
+  }
 
-  const uint64_t saved_r3 = ctx.r3.u64;
-  const uint64_t saved_r4 = ctx.r4.u64;
-  const uint64_t saved_lr = ctx.lr;
+  ScopedSaveExitRegs guard(ctx);
 
-  ctx.r3.u64 = 0u;
-  sub_827677B0(ctx, base);
-  const bool can_save0 = (ctx.r3.u32 & 0xFFu) != 0u;
+  const uint32_t player = Load32(kLocalPlayerPtrAddr);
+  bool can_save0 = false;
+  if (player != 0u) {
+    ctx.r3.u64 = 0u;
+    sub_827677B0(ctx, base);
+    can_save0 = (ctx.r3.u32 & 0xFFu) != 0u;
+  }
+  const uint8_t dirty = Load8(kSaveDirtyMaskAddr);
+  const bool need_save = can_save0 || ((dirty & 0x7u) != 0u);
+
+  if (exit_immediately_if_nothing && !need_save) {
+    g_clean_exit_dispatched.store(true, std::memory_order_release);
+    REXLOG_INFO("SaveAndClose: no active world or dirty save slots, exiting immediately");
+    rex::app::RequestShutdown(0);
+    return;
+  }
+
   if (can_save0) {
     ctx.r3.u64 = 0u;
     ctx.r4.u64 = 1u;
     sub_82767CA0(ctx, base);
   }
-  const uint8_t dirty = Load8(kSaveDirtyMaskAddr);
   if (dirty & 0x2u) {
     ctx.r3.u64 = 1u;
     ctx.r4.u64 = 1u;
@@ -2346,30 +2478,59 @@ void BeginSaveAndClose(PPCContext& ctx, uint8_t* base) {
     sub_82767CA0(ctx, base);
   }
 
-  ctx.r3.u64 = saved_r3;
-  ctx.r4.u64 = saved_r4;
-  ctx.lr = saved_lr;
-
   g_clean_exit_start_ms.store(SteadyNowMs(), std::memory_order_release);
   g_clean_exit_idle_since_ms.store(0, std::memory_order_release);
   g_clean_exit_saw_busy.store(false, std::memory_order_release);
   g_clean_exit_dispatched.store(false, std::memory_order_release);
   g_pending_clean_exit.store(true, std::memory_order_release);
-  REXLOG_INFO("SaveAndClose: save requested (can_save0={}, dirty=0x{:02X})",
-              can_save0 ? 1 : 0, dirty);
+  REXLOG_INFO("SaveAndClose: save requested (player={:08X}, can_save0={}, dirty=0x{:02X})",
+              player, can_save0 ? 1 : 0, dirty);
 }
 
 }  // namespace
 
 namespace crackdown2 {
+bool TryDeferCloseForSave() {
+  if (g_clean_exit_dispatched.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const int64_t now = SteadyNowMs();
+  const int64_t alive = g_guest_main_alive_ms.load(std::memory_order_acquire);
+  if (alive == 0 || (now - alive) > 2500) {
+    return false;  // Still starting up or guest main loop is unresponsive.
+  }
+  int64_t req_ms = g_external_close_req_ms.load(std::memory_order_acquire);
+  if (req_ms == 0) {
+    g_external_close_req_ms.store(now, std::memory_order_release);
+    req_ms = now;
+    g_external_save_close_requested.store(true, std::memory_order_release);
+    REXLOG_INFO("SaveAndClose: window close / Alt+F4 deferred to save game before exiting");
+  } else if ((now - req_ms) >= 6000) {
+    REXLOG_WARN("SaveAndClose: deferred close timed out after {}ms, allowing immediate close",
+                now - req_ms);
+    return false;
+  }
+  return true;
+}
+
 void TickPendingCleanShutdown(PPCContext& ctx, uint8_t* base) {
-  if (!g_pending_clean_exit.load(std::memory_order_acquire) ||
-      g_clean_exit_dispatched.load(std::memory_order_acquire)) {
+  const int64_t now = SteadyNowMs();
+  g_guest_main_alive_ms.store(now, std::memory_order_release);
+
+  if (g_clean_exit_dispatched.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (g_external_save_close_requested.exchange(false, std::memory_order_acq_rel)) {
+    BeginSaveAndClose(ctx, base, /*exit_immediately_if_nothing=*/true);
+    if (g_clean_exit_dispatched.load(std::memory_order_acquire)) {
+      return;
+    }
+  }
+  if (!g_pending_clean_exit.load(std::memory_order_acquire)) {
     return;
   }
 
-  const uint64_t saved_r3 = ctx.r3.u64;
-  const uint64_t saved_lr = ctx.lr;
+  ScopedSaveExitRegs guard(ctx);
   bool any_busy = false;
   for (uint32_t slot = 0u; slot < 3u; ++slot) {
     ctx.r3.u64 = slot;
@@ -2379,13 +2540,10 @@ void TickPendingCleanShutdown(PPCContext& ctx, uint8_t* base) {
       break;
     }
   }
-  ctx.r3.u64 = saved_r3;
-  ctx.lr = saved_lr;
 
   const uint8_t dirty = Load8(kSaveDirtyMaskAddr);
   if (dirty & 0x7u) any_busy = true;
 
-  const int64_t now = SteadyNowMs();
   const int64_t start = g_clean_exit_start_ms.load(std::memory_order_acquire);
   if (any_busy) {
     g_clean_exit_saw_busy.store(true, std::memory_order_release);
@@ -2517,4 +2675,119 @@ REX_HOOK_RAW(sub_828C8A30) {
     return;
   }
   __imp__sub_828C8A30(ctx, base);
+}
+
+// sub_828AAAC8(main_menu_screen): Main Menu item builder.
+// Append an "EXIT" action directly underneath "OPTIONS" (using column 0 and native panel layout).
+REX_HOOK_RAW(sub_828AAAC8) {
+  const uint32_t screen = ctx.r3.u32;
+  __imp__sub_828AAAC8(ctx, base);
+
+  if (!screen) return;
+  const uint32_t panels_begin = Load32(screen + 48u);
+  const uint32_t panels_end = Load32(screen + 52u);
+  const uint32_t panel = (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+  if (!panel) return;
+
+  const auto& s = GetGuestUiStrings();
+  if (!s.ready || !s.main_menu_exit_label) return;
+
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_r4 = ctx.r4.u64;
+  const uint64_t saved_r5 = ctx.r5.u64;
+  const uint64_t saved_r6 = ctx.r6.u64;
+  const uint64_t saved_lr = ctx.lr;
+
+  const uint32_t exit_item =
+      CreateActionItem(ctx, base, panel, s.main_menu_exit_label, s.main_menu_exit_desc, 3u,
+                       kMainMenuExitMagic, /*use_col0=*/true);
+  if (exit_item) {
+    const uint32_t new_begin = Load32(panel + 44u);
+    const uint32_t new_end = Load32(panel + 48u);
+    if (new_begin && new_end > new_begin) {
+      const uint32_t new_count = (new_end - new_begin) >> 2;
+      Store32(exit_item + 4u, new_count - 1u);
+    }
+  }
+  if (Load32(screen + 64u) != 0u) {
+    ctx.r3.u64 = screen;
+    ctx.r4.u64 = panel;
+    sub_828F18B8(ctx, base);
+  }
+
+  ctx.r3.u64 = saved_r3;
+  ctx.r4.u64 = saved_r4;
+  ctx.r5.u64 = saved_r5;
+  ctx.r6.u64 = saved_r6;
+  ctx.lr = saved_lr;
+}
+
+// sub_828AB118(main_menu_screen, action_id, panel_idx, item_idx): Main Menu action dispatcher.
+REX_HOOK_RAW(sub_828AB118) {
+  const uint32_t screen = ctx.r3.u32;
+  const uint32_t action_id = ctx.r4.u32;
+  const uint32_t item_idx = ctx.r6.u32;
+
+  if (screen && action_id == 0u) {
+    const uint32_t panels_begin = Load32(screen + 48u);
+    const uint32_t panels_end = Load32(screen + 52u);
+    const uint32_t panel = (panels_begin && panels_end > panels_begin) ? Load32(panels_begin) : 0u;
+    if (panel) {
+      const uint32_t items_begin = Load32(panel + 44u);
+      const uint32_t items_end = Load32(panel + 48u);
+      const uint32_t count =
+          (items_begin && items_end > items_begin) ? ((items_end - items_begin) >> 2) : 0u;
+      if (item_idx < count) {
+        const uint32_t item = Load32(items_begin + item_idx * 4u);
+        if (item && Load32(item + 36u) == 3u && Load32(item + 40u) == kMainMenuExitMagic) {
+          if (!g_clean_exit_dispatched.exchange(true, std::memory_order_acq_rel)) {
+            REXLOG_INFO("MainMenu: EXIT selected; requesting clean shutdown");
+            rex::app::RequestShutdown(0);
+          }
+          ctx.r3.u64 = 0u;
+          return;
+        }
+      }
+    }
+  }
+  __imp__sub_828AB118(ctx, base);
+}
+
+// Temporary diagnostic: inspect GFile returned by Scaleform's opener for FeMenuD so we can
+// patch item6/itemTip6 into the SWF in RAM cleanly without modifying ui.pack.
+REX_HOOK_RAW(sub_82DEFD10) {
+  const uint32_t url_ea = ctx.r4.u32;
+  char url[160]{};
+  if (base && url_ea >= 0x00010000u && url_ea < 0xF0000000u) {
+    for (size_t i = 0; i + 1 < sizeof(url); ++i) {
+      const char c = static_cast<char>(base[url_ea + i]);
+      if (!c) break;
+      url[i] = c;
+    }
+  }
+  __imp__sub_82DEFD10(ctx, base);
+  const uint32_t gf = ctx.r3.u32;
+  static uint32_t s_log_n = 0;
+  if (base && gf >= 0x00010000u && gf < 0xF0000000u && s_log_n < 24u) {
+    std::string lower(url);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+      return static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+    });
+    if (lower.find("menu") != std::string::npos || lower.find("fe") != std::string::npos) {
+      ++s_log_n;
+      const uint32_t vt = Load32(gf);
+      REXLOG_INFO(
+          "GFxOpen: url='{}' gf={:08X} vt={:08X} "
+          "v=[{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X}] "
+          "f=[{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X},{:08X}]",
+          url, gf, vt,
+          vt ? Load32(vt + 0) : 0u, vt ? Load32(vt + 4) : 0u, vt ? Load32(vt + 8) : 0u,
+          vt ? Load32(vt + 12) : 0u, vt ? Load32(vt + 16) : 0u, vt ? Load32(vt + 20) : 0u,
+          vt ? Load32(vt + 24) : 0u, vt ? Load32(vt + 28) : 0u, vt ? Load32(vt + 32) : 0u,
+          vt ? Load32(vt + 36) : 0u, vt ? Load32(vt + 40) : 0u, vt ? Load32(vt + 44) : 0u,
+          vt ? Load32(vt + 48) : 0u, vt ? Load32(vt + 52) : 0u, vt ? Load32(vt + 56) : 0u,
+          Load32(gf + 0), Load32(gf + 4), Load32(gf + 8), Load32(gf + 12),
+          Load32(gf + 16), Load32(gf + 20), Load32(gf + 24), Load32(gf + 28));
+    }
+  }
 }

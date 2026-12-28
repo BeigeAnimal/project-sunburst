@@ -931,6 +931,15 @@ std::atomic<int32_t> g_ctrl_box_vp_y{0};
 std::atomic<int32_t> g_ctrl_box_vp_w{1280};
 std::atomic<int32_t> g_ctrl_box_vp_h{720};
 std::atomic<int64_t> g_ctrl_box_last_render_ms{0};
+
+std::atomic<uint32_t> g_kttc_obj{0};
+std::atomic<uint32_t> g_kttc_mv{0};
+std::atomic<int32_t> g_kttc_vp_x{0};
+std::atomic<int32_t> g_kttc_vp_y{0};
+std::atomic<int32_t> g_kttc_page{-1};
+std::atomic<int32_t> g_kttc_hidden{1};
+std::atomic<bool> g_kttc_bck_hidden{false};
+std::atomic<bool> g_kttc_y_hidden{false};
 std::atomic<uint8_t> g_ctrl_box_ctx{static_cast<uint8_t>(GameplayContext::kOnFoot)};
 thread_local bool g_in_host_gfx_call = false;
 }  // namespace
@@ -1676,6 +1685,20 @@ void MouseMenu::OnCMenuScreenPreUpdate(PPCContext& ctx, uint8_t* base, uint32_t 
     m.rmb_consumed = true;
     out_inject_buttons |= kBtnB;
   }
+}
+
+void MouseMenu::NotifyKttcMovie(uint32_t hud_obj, uint32_t mv, int32_t page, int32_t hidden_flag) {
+  const uint32_t prev_mv = g_kttc_mv.exchange(mv, std::memory_order_relaxed);
+  if (prev_mv != mv) {
+    g_kttc_vp_x.store(0, std::memory_order_relaxed);
+    g_kttc_vp_y.store(0, std::memory_order_relaxed);
+    g_kttc_bck_hidden.store(false, std::memory_order_relaxed);
+    g_kttc_y_hidden.store(false, std::memory_order_relaxed);
+    PromptGlyphs::Instance().ClearGroup(PromptGlyphs::kGroupKttc);
+  }
+  g_kttc_obj.store(hud_obj, std::memory_order_relaxed);
+  g_kttc_page.store(page, std::memory_order_relaxed);
+  g_kttc_hidden.store(hidden_flag, std::memory_order_relaxed);
 }
 
 void MouseMenu::OnPauseScreenPreUpdate(PPCContext& ctx, uint8_t* base,
@@ -2631,6 +2654,158 @@ REX_HOOK_RAW(sub_822EF5F0) {
       if (mv == crackdown2::g_tracked_social_mv.load(std::memory_order_relaxed)) {
         crackdown2::g_social_last_draw_ms.store(now_ms, std::memory_order_relaxed);
       }
+      if (mv == crackdown2::g_kttc_mv.load(std::memory_order_relaxed)) {
+        const bool kbm =
+            crackdown2::PromptGlyphs::Instance().IsKbmActive() && !rexglue_guide::IsOpen();
+        const int32_t page = crackdown2::g_kttc_page.load(std::memory_order_relaxed);
+        const int32_t hidden = crackdown2::g_kttc_hidden.load(std::memory_order_relaxed);
+        const uint32_t vtable = TraceLoad32(base, mv);
+        const bool can_query = (vtable != 0u && TraceValidGuest(vtable + 64u) &&
+                                TraceValidGuest(vtable + 68u));
+        if (kbm && can_query) {
+          TraceScopedRegs reg_guard(ctx);
+          crackdown2::ScopedHostGfxFlag host_guard;
+
+          // Query visibility, alpha, and transforms BEFORE hiding the native buttons so
+          // Scaleform always returns live animated positions. (Do NOT read ctx.r3.u32 + 320:
+          // CHudMovie is only 276 bytes.)
+          double root_alpha = 100.0, main_alpha = 100.0, dummy_num = 0.0;
+          bool root_vis = true, main_vis = true, dummy_b = false;
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root._visible", dummy_num, root_vis);
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root._alpha", root_alpha, dummy_b);
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg._visible", dummy_num, main_vis);
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg._alpha", main_alpha, dummy_b);
+
+          const float alpha = std::clamp(
+              static_cast<float>((root_alpha / 100.0) * (main_alpha / 100.0)), 0.0f, 1.0f);
+
+          double main_x = 962.45, main_y = 407.95, main_xs = 100.0, main_ys = 100.0;
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg._x", main_x, dummy_b);
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg._y", main_y, dummy_b);
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg._xscale", main_xs, dummy_b);
+          crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg._yscale", main_ys, dummy_b);
+          const double sx_m = main_xs / 100.0;
+          const double sy_m = main_ys / 100.0;
+          const double vp_x =
+              static_cast<double>(crackdown2::g_kttc_vp_x.load(std::memory_order_relaxed));
+          const double vp_y =
+              static_cast<double>(crackdown2::g_kttc_vp_y.load(std::memory_order_relaxed));
+
+          double bck_x = 210.85, bck_y = 161.20, bck_xs = 100.0, bck_ys = 100.0;
+          const bool have_bck =
+              crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.bckButton._x", bck_x,
+                                         dummy_b) &&
+              crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.bckButton._y", bck_y,
+                                         dummy_b);
+          double btn_x = 17.0, btn_y = 0.0;
+          if (have_bck) {
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.bckButton._xscale", bck_xs,
+                                       dummy_b);
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.bckButton._yscale", bck_ys,
+                                       dummy_b);
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.bckButton.button._x", btn_x,
+                                       dummy_b);
+            crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.bckButton.button._y", btn_y,
+                                       dummy_b);
+            // Track Title._y (always bckButton._y + 0.55 across frames 1..20) because modifying
+            // _visible/_alpha on a tweened clip in Scaleform can freeze its timeline _y.
+            double title_y = 0.0;
+            if (crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.Title._y", title_y,
+                                           dummy_b)) {
+              bck_y = title_y - 0.55;
+            }
+          }
+
+          double y_x = 0.0, y_y = 0.0;
+          const bool have_y =
+              page >= 0 && hidden != 1 &&
+              crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.yButton._x", y_x,
+                                         dummy_b) &&
+              crackdown2::TryGetMovieVar(ctx, base, mv, "_root.main_bg.yButton._y", y_y, dummy_b);
+
+          // Hide native orange Back (<) child sprite (so bckButton's timeline tween keeps running)
+          // and Y button before Scaleform draws this frame.
+          crackdown2::SetMovieBoolVar(ctx, base, mv, "_root.main_bg.bckButton.button._visible",
+                                      false, 0);
+          crackdown2::SetMovieNumberVar(ctx, base, mv, "_root.main_bg.bckButton.button._alpha",
+                                        0.0, 0);
+          crackdown2::SetMovieBoolVar(ctx, base, mv, "_root.main_bg.yButton._visible", false, 0);
+          crackdown2::SetMovieNumberVar(ctx, base, mv, "_root.main_bg.yButton._alpha", 0.0, 0);
+          crackdown2::g_kttc_bck_hidden.store(true, std::memory_order_relaxed);
+          crackdown2::g_kttc_y_hidden.store(true, std::memory_order_relaxed);
+
+          crackdown2::PromptGlyphSubmit subs[2]{};
+          size_t count = 0u;
+          if (root_vis && main_vis && alpha > 0.01f) {
+            if (have_bck) {
+              const auto bind =
+                  crackdown2::KbmInput::Instance().GetBinding(crackdown2::KbmAction::kMapHeli);
+              crackdown2::PromptGlyphSubmit g{};
+              g.filename = crackdown2::PromptGlyphs::FilenameForBinding(bind);
+              g.stage_x = static_cast<float>(
+                  vp_x + main_x + (bck_x + btn_x * (bck_xs / 100.0)) * sx_m);
+              g.stage_y = static_cast<float>(
+                  vp_y + main_y + (bck_y + btn_y * (bck_ys / 100.0)) * sy_m);
+              g.stage_size = 30.0f;
+              g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(0x0020u /*kBtnBack*/);
+              g.alpha = alpha;
+              subs[count++] = g;
+            }
+            if (have_y) {
+              const auto bind = crackdown2::KbmInput::Instance().GetBinding(
+                  crackdown2::KbmAction::kInteractVehicle);
+              crackdown2::PromptGlyphSubmit g{};
+              g.filename = crackdown2::PromptGlyphs::FilenameForBinding(bind);
+              g.stage_x = static_cast<float>(vp_x + main_x + y_x * sx_m);
+              g.stage_y = static_cast<float>(vp_y + main_y + y_y * sy_m);
+              g.stage_size = 26.0f;
+              g.tint_rgba = crackdown2::PromptGlyphs::TintForMenuXboxButton(crackdown2::kBtnY);
+              g.alpha = alpha;
+              subs[count++] = g;
+            }
+          }
+          static bool s_kttc_probe_logged = false;
+          if (!s_kttc_probe_logged && count > 0u) {
+            s_kttc_probe_logged = true;
+            REXLOG_INFO(
+                "PromptGlyphs: KTTC mv={:08X} page={} hidden={} root=({}, {:.1f}) main=({}, {:.1f}) "
+                "main_xy=({:.1f},{:.1f}) bck={} y={} alpha={:.2f} count={}",
+                mv, page, hidden, root_vis ? 1 : 0, root_alpha, main_vis ? 1 : 0, main_alpha,
+                main_x, main_y, have_bck ? 1 : 0, have_y ? 1 : 0, alpha, count);
+          }
+          if (count > 0u) {
+            crackdown2::PromptGlyphs::Instance().SubmitGroup(crackdown2::PromptGlyphs::kGroupKttc,
+                                                             subs, count, 45);
+          } else {
+            crackdown2::PromptGlyphs::Instance().ClearGroup(crackdown2::PromptGlyphs::kGroupKttc);
+          }
+        } else {
+          if (!kbm && can_query) {
+            const bool restore_bck =
+                crackdown2::g_kttc_bck_hidden.exchange(false, std::memory_order_relaxed);
+            const bool restore_y =
+                (page >= 0 && hidden != 1) &&
+                crackdown2::g_kttc_y_hidden.exchange(false, std::memory_order_relaxed);
+            if (restore_bck || restore_y) {
+              TraceScopedRegs reg_guard(ctx);
+              crackdown2::ScopedHostGfxFlag host_guard;
+              if (restore_bck) {
+                crackdown2::SetMovieBoolVar(
+                    ctx, base, mv, "_root.main_bg.bckButton.button._visible", true, 0);
+                crackdown2::SetMovieNumberVar(
+                    ctx, base, mv, "_root.main_bg.bckButton.button._alpha", 100.0, 0);
+              }
+              if (restore_y) {
+                crackdown2::SetMovieBoolVar(ctx, base, mv, "_root.main_bg.yButton._visible", true,
+                                            0);
+                crackdown2::SetMovieNumberVar(ctx, base, mv, "_root.main_bg.yButton._alpha", 100.0,
+                                              0);
+              }
+            }
+          }
+          crackdown2::PromptGlyphs::Instance().ClearGroup(crackdown2::PromptGlyphs::kGroupKttc);
+        }
+      }
       if (mv == crackdown2::g_ctrl_box_mv.load(std::memory_order_relaxed)) {
         crackdown2::g_ctrl_box_last_render_ms.store(now_ms, std::memory_order_relaxed);
         const bool kbm =
@@ -3083,6 +3258,10 @@ REX_HOOK_RAW(sub_828D2440) {
       crackdown2::g_ctrl_box_vp_y.store(vy, std::memory_order_relaxed);
       crackdown2::g_ctrl_box_vp_w.store(vw, std::memory_order_relaxed);
       crackdown2::g_ctrl_box_vp_h.store(vh, std::memory_order_relaxed);
+    }
+    if (obj == crackdown2::g_kttc_obj.load(std::memory_order_relaxed)) {
+      crackdown2::g_kttc_vp_x.store(vx, std::memory_order_relaxed);
+      crackdown2::g_kttc_vp_y.store(vy, std::memory_order_relaxed);
     }
     for (auto& slot : crackdown2::g_world_prompts) {
       if (slot.obj.load(std::memory_order_relaxed) == obj) {

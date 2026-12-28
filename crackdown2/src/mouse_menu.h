@@ -92,6 +92,9 @@ class MouseMenu {
   // Updates Scaleform footer button prompt visibility and submits Kenney KB&M outline glyphs.
   void UpdateFooterPromptGlyphs(PPCContext& ctx, uint8_t* base);
 
+  // Tracks the Keys to the City HUD movie so sub_822EF5F0 can replace its Xbox prompts.
+  void NotifyKttcMovie(uint32_t hud_obj, uint32_t mv, int32_t page, int32_t hidden_flag);
+
   // RAII helper to inject 1-frame rising-edge XINPUT button bits into 0x837C2648 + (slot << 6).
   struct ScopedButtonEdge {
     uint8_t* base = nullptr;

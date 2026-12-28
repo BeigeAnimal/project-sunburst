@@ -506,6 +506,68 @@ void KbmInput::NotifyMenuActive() {
   last_menu_ms_.store(NowMs(), std::memory_order_relaxed);
 }
 
+void KbmInput::NotifyKttcMenuOpen(bool open) {
+  last_kttc_open_ms_.store(open ? NowMs() : 0, std::memory_order_relaxed);
+}
+
+bool KbmInput::IsKttcMenuOpenNow() const {
+  const int64_t t = last_kttc_open_ms_.load(std::memory_order_relaxed);
+  if (t == 0) return false;
+  return (NowMs() - t) <= 120;
+}
+
+int32_t KbmInput::PollKttcArrowLR(bool active, bool& out_is_repeat) {
+  out_is_repeat = false;
+  if (!input_ || !enabled_.load(std::memory_order_relaxed) || rexglue_guide::IsOpen()) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    prev_kttc_left_ = false;
+    prev_kttc_right_ = false;
+    kttc_lr_next_repeat_ms_ = 0;
+    return 0;
+  }
+
+  const bool left_down = input_->IsKeyDown(rex::VirtualKey::kLeft);
+  const bool right_down = input_->IsKeyDown(rex::VirtualKey::kRight);
+  const int64_t now = NowMs();
+
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!active || (left_down == right_down)) {
+    prev_kttc_left_ = left_down;
+    prev_kttc_right_ = right_down;
+    kttc_lr_next_repeat_ms_ = 0;
+    return 0;
+  }
+
+  constexpr int64_t kInitialRepeatMs = 350;
+  constexpr int64_t kRepeatIntervalMs = 100;
+  if (left_down) {
+    if (!prev_kttc_left_) {
+      prev_kttc_left_ = true;
+      prev_kttc_right_ = false;
+      kttc_lr_next_repeat_ms_ = now + kInitialRepeatMs;
+      return -1;
+    }
+    if (kttc_lr_next_repeat_ms_ != 0 && now >= kttc_lr_next_repeat_ms_) {
+      kttc_lr_next_repeat_ms_ = now + kRepeatIntervalMs;
+      out_is_repeat = true;
+      return -1;
+    }
+  } else {
+    if (!prev_kttc_right_) {
+      prev_kttc_right_ = true;
+      prev_kttc_left_ = false;
+      kttc_lr_next_repeat_ms_ = now + kInitialRepeatMs;
+      return 1;
+    }
+    if (kttc_lr_next_repeat_ms_ != 0 && now >= kttc_lr_next_repeat_ms_) {
+      kttc_lr_next_repeat_ms_ = now + kRepeatIntervalMs;
+      out_is_repeat = true;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 bool KbmInput::IsInMenuNow() const {
   if (rexglue_guide::IsOpen()) return true;
   const int64_t now = NowMs();
@@ -1166,11 +1228,16 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
   } else {
     // Active in-world gameplay (On-Foot, Ground Vehicle, or Helicopter/Turret).
     const auto gctx = static_cast<GameplayContext>(gameplay_ctx_.load(std::memory_order_relaxed));
+    const bool kttc_open = IsKttcMenuOpenNow();
+    const bool arrow_up = input_->IsKeyDown(rex::VirtualKey::kUp);
+    const bool arrow_down = input_->IsKeyDown(rex::VirtualKey::kDown);
+    const bool arrow_left = input_->IsKeyDown(rex::VirtualKey::kLeft);
+    const bool arrow_right = input_->IsKeyDown(rex::VirtualKey::kRight);
 
-    const bool fwd = IsActionDown(KbmAction::kMoveForward) || input_->IsKeyDown(rex::VirtualKey::kUp);
-    const bool back = IsActionDown(KbmAction::kMoveBack) || input_->IsKeyDown(rex::VirtualKey::kDown);
-    const bool left = IsActionDown(KbmAction::kMoveLeft) || input_->IsKeyDown(rex::VirtualKey::kLeft);
-    const bool right = IsActionDown(KbmAction::kMoveRight) || input_->IsKeyDown(rex::VirtualKey::kRight);
+    const bool fwd = IsActionDown(KbmAction::kMoveForward) || (!kttc_open && arrow_up);
+    const bool back = IsActionDown(KbmAction::kMoveBack) || (!kttc_open && arrow_down);
+    const bool left = IsActionDown(KbmAction::kMoveLeft) || (!kttc_open && arrow_left);
+    const bool right = IsActionDown(KbmAction::kMoveRight) || (!kttc_open && arrow_right);
     const bool fire = IsActionDown(KbmAction::kFire);
     const bool aim_raw = IsActionDown(KbmAction::kAimLockOn);
     const bool jump = IsActionDown(KbmAction::kJump);
@@ -1299,8 +1366,8 @@ void KbmInput::ApplyToGuestPad(uint8_t* guest_base, uint32_t user, uint32_t stat
     }
 
     // Common in-world actions (available on foot and in vehicles).
-    if (ping) buttons |= kBtnDPadUp;
-    if (cancel_race) buttons |= kBtnDPadDown;
+    if (ping || (kttc_open && arrow_up)) buttons |= kBtnDPadUp;
+    if (cancel_race || (kttc_open && arrow_down)) buttons |= kBtnDPadDown;
     if (map_heli) buttons |= kBtnBack;
     if (pause_down && !esc_lockout_until_release_) {
       buttons |= kBtnStart;
