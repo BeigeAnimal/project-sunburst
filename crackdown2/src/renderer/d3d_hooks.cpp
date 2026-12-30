@@ -363,8 +363,10 @@ void Hook_D3DDevice_Resolve(uint32_t device_addr, uint32_t flags, uint32_t src_r
               dest_slice, clear_color_addr, clear_z, clear_stencil, params_addr);
 }
 
-uint32_t Hook_D3DDevice_CreateQuery(uint32_t device_addr, uint32_t type) {
-  return NativeD3DDevice::Instance().CreateQuery(device_addr, type);
+uint32_t Hook_D3DDevice_CreateQuery(uint32_t device_addr, uint32_t /*num_sub_queries*/) {
+  // LTCG specialized sub_82925E00(device, numSubQueries) — r4 is the sub-query count (1/2/3),
+  // NOT D3DQUERYTYPE; sub_82925E00 unconditionally writes D3DQUERYTYPE_OCCLUSION (9) to query+4.
+  return NativeD3DDevice::Instance().CreateQuery(device_addr, 9u);
 }
 
 uint32_t Hook_D3DQuery_Release(uint32_t query_addr) {
@@ -379,7 +381,9 @@ void Hook_D3DQuery_Issue(uint32_t query_addr, uint32_t flags) {
 
 uint32_t Hook_D3DQuery_GetData(uint32_t query_addr, uint32_t data_addr) {
   // LTCG specialized sub_821EDE10 to 2 arguments (r3=query, r4=pData); r5/r6 are not passed!
-  return NativeD3DDevice::Instance().QueryGetData(query_addr, data_addr, 4u, 0u);
+  // Type-9 occlusion queries unconditionally write 16 bytes [samples, zfail, cpass, samples]
+  // (sub_82662CA0 reads both +0 and +12 into obj+112 and obj+116).
+  return NativeD3DDevice::Instance().QueryGetData(query_addr, data_addr, 16u, 0u);
 }
 
 void Hook_D3DDevice_BeginTiling(uint32_t device_addr, uint32_t flags, uint32_t count,
@@ -1903,6 +1907,18 @@ inline void Mat4AffineMul(const Vec4f a[4], const Vec4f b[4], Vec4f out[4]) {
   }
 }
 
+inline bool IsFlareHostHidden(const uint8_t* base, uint32_t obj, uint32_t view_idx) {
+  const uint32_t parent = ReadBE32(base, obj + 16u);
+  if (parent == 0u || view_idx >= 2u) return false;
+  const uint32_t node = parent + view_idx * 800u;
+  if (base[node + 201u] == 0u) return false;
+  const int8_t lod0 = static_cast<int8_t>(base[node + 204u]);
+  const int8_t lod1 = static_cast<int8_t>(base[node + 205u]);
+  if (lod0 < 0 && lod1 < 0) return true;
+  if (ReadBE32(base, parent + 16u) == 1u && base[node + 216u] == 0u) return true;
+  return false;
+}
+
 inline void ComputeFlareWorldMat(const uint8_t* base, uint32_t obj, uint32_t view_idx,
                                  Vec4f out[4]) {
   Vec4f local[4] = {
@@ -2211,7 +2227,9 @@ REX_HOOK_RAW(sub_827FD3D0) {
     const bool occ_valid = (occ_idx >= 0 && occ_idx < 512);
     const bool is_occ =
         occ_valid && (base[mgr + 17106u + static_cast<uint32_t>(occ_idx) * 12u] != 0u);
-    if (!is_occ && (base[obj + 123u] & 0x01u) && base[def + 100u] != 0u && enabled != 0u) {
+    const bool host_hidden = IsFlareHostHidden(base, obj, view_idx);
+    if (!is_occ && !host_hidden && (base[obj + 123u] & 0x01u) && base[def + 100u] != 0u &&
+        enabled != 0u) {
       base[obj + 123u] |= 0x40u;
       ++draw_count1;
       continue;
@@ -2239,7 +2257,8 @@ REX_HOOK_RAW(sub_827FD3D0) {
     const uint32_t occ_entry = mgr + 17100u + static_cast<uint32_t>(occ_idx) * 12u;
     const bool is_occ = (base[occ_entry + 6u] != 0u);
     const float occ_fade = ReadBEF32(base, occ_entry);
-    if (is_occ && occ_fade >= occ_fade_thr && (base[obj + 123u] & 0x01u) &&
+    const bool host_hidden = IsFlareHostHidden(base, obj, view_idx);
+    if (is_occ && !host_hidden && occ_fade >= occ_fade_thr && (base[obj + 123u] & 0x01u) &&
         base[def + 100u] != 0u && enabled != 0u) {
       base[obj + 123u] |= 0x40u;
       ++draw_count2;
@@ -2471,6 +2490,11 @@ uint32_t Hook_D3DDevice_SetRingBufferParameters(uint32_t /*device_addr*/, uint32
   return 0;  // D3D_OK (no Xenos GPU ring buffer in native D3D12 mode)
 }
 
+void Hook_D3DDevice_SetGammaRamp(uint32_t /*device_addr*/, uint32_t ramp_addr) {
+  auto& dev = NativeD3DDevice::Instance();
+  dev.SetGammaRamp(dev.guest_base(), ramp_addr);
+}
+
 }  // namespace
 }  // namespace crackdown2::renderer
 
@@ -2561,3 +2585,4 @@ REX_HOOK(sub_82925EE8, crackdown2::renderer::Hook_D3DQuery_Release)
 REX_HOOK(sub_82926130, crackdown2::renderer::Hook_D3DQuery_Issue)
 REX_HOOK(sub_821EDE10, crackdown2::renderer::Hook_D3DQuery_GetData)
 REX_HOOK(sub_82926AC8, crackdown2::renderer::Hook_D3DDevice_RunCommandBuffer)
+REX_HOOK(sub_822821E0, crackdown2::renderer::Hook_D3DDevice_SetGammaRamp)

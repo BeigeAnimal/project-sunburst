@@ -273,13 +273,14 @@
       "id": "shadow_distance",
       "label": "Shadow Distance",
       "group": "Graphics",
-      "help": "Scales sun shadow cascade draw distance. Higher Shadow Resolution helps keep distant shadows sharp.",
+      "help": "Scales sun shadow cascade draw distance. Auto matches Draw Distance (up to 4x).",
       "choices": [
-        { "label": "Default (1x)", "set": { "shadow_dist_preset": "0" } },
-        { "label": "1.5x", "set": { "shadow_dist_preset": "1" } },
-        { "label": "2x", "set": { "shadow_dist_preset": "2" } },
-        { "label": "3x", "set": { "shadow_dist_preset": "3" } },
-        { "label": "4x", "set": { "shadow_dist_preset": "4" } }
+        { "label": "Auto", "set": { "shadow_dist_preset": "0" } },
+        { "label": "1x", "set": { "shadow_dist_preset": "1" } },
+        { "label": "1.5x", "set": { "shadow_dist_preset": "2" } },
+        { "label": "2x", "set": { "shadow_dist_preset": "3" } },
+        { "label": "3x", "set": { "shadow_dist_preset": "4" } },
+        { "label": "4x", "set": { "shadow_dist_preset": "5" } }
       ],
       "defaults": { "shadow_dist_preset": "0" }
     },

@@ -23,6 +23,20 @@ set(CRACKDOWN2_SOURCES
     src/hooks_frametime.cpp
     src/hooks_framerate.cpp
     src/hooks_cpu_perf.cpp
+    src/hooks_cpu_perf_wave12.cpp
+    src/hooks_cpu_perf_wave13.cpp
+    src/hooks_cpu_perf_wave14.cpp
+    src/hooks_cpu_perf_wave15.cpp
+    src/hooks_cpu_perf_wave16.cpp
+    src/hooks_cpu_perf_wave17.cpp
+    src/hooks_cpu_perf_wave18.cpp
+    src/hooks_cpu_perf_wave19.cpp
+    src/hooks_cpu_perf_wave20.cpp
+    src/hooks_cpu_perf_wave21.cpp
+    src/hooks_cpu_perf_wave22.cpp
+    src/hooks_cpu_perf_wave23.cpp
+    src/hooks_cpu_perf_wave24.cpp
+    src/hooks_cpu_perf_wave25.cpp
     src/hooks_live.cpp
     src/hooks_graphics_menu.cpp
     src/hooks_kttc.cpp

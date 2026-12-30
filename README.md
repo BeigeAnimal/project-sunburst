@@ -4,6 +4,7 @@ WIP: NOT EVERYTHING HERE IS ACCURATE
 An unofficial native Windows PC (x64) version of **Crackdown 2** (Xbox 360, 2010), built by static recompilation.
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<a href="https://discord.gg/NTYJsw4YtG"><img alt="Join our Discord" src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="48"></a>
 
 ## 1. Overview
 

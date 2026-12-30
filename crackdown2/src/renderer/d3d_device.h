@@ -84,6 +84,14 @@ struct GuestTexture {
   };
   std::array<TileVariant, 2> tile_variants{};
   bool has_tile_variants = false;
+  uint32_t last_res_src_addr = 0;
+  uint64_t last_res_src_gen = 0;
+  uint32_t last_res_src_w = 0;
+  uint32_t last_res_src_h = 0;
+  int32_t last_res_sr[4]{};
+  int32_t last_res_dp[2]{};
+  uint8_t last_res_is_depth = 0;
+  bool last_res_valid = false;
 };
 
 struct GuestSurface {
@@ -102,6 +110,7 @@ struct GuestSurface {
   bool owns_guest_obj = false;
   bool cleared_by_resolve = false;
   float last_clear_z = -1.0f;
+  uint64_t content_gen = 1;
   ComPtr<ID3D12Resource> resource;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   DXGI_FORMAT res_format = DXGI_FORMAT_UNKNOWN;
@@ -120,6 +129,7 @@ struct GuestVertexDecl {
   uint32_t expanded_stride = 0;
   bool has_int_elements = false;
   bool owns_guest_obj = false;
+  uint8_t used_stream_mask = 0xFu;
   uint64_t hash = 0;
   // Precomputed 16-bit pair swap masks (CopySwap32 swaps adjacent 16-bit lanes).
   uint32_t sw_pos = 0;
@@ -263,6 +273,7 @@ class NativeD3DDevice {
   void SetBlendOpAlpha(uint32_t device_addr, uint32_t value);
   void SetSrcBlendAlpha(uint32_t device_addr, uint32_t value);
   void SetDestBlendAlpha(uint32_t device_addr, uint32_t value);
+  void SetGammaRamp(const uint8_t* guest_base, uint32_t ramp_addr);
 
   // Clear, Draw, Resolve, Present, Sync
   void Clear(uint32_t device_addr, uint32_t count, uint32_t rects_addr, uint32_t flags,
@@ -323,8 +334,8 @@ class NativeD3DDevice {
   static constexpr uint32_t kRenderDistancePresetCount = 5;
   // Live shadow resolution presets: 0=DEFAULT (matches internal res), 1=XBOX (1x), 2=2X, 3=3X, 4=4X.
   static constexpr uint32_t kShadowResPresetCount = 5;
-  // Live shadow distance presets: 0=DEFAULT (1x), 1=1.5X, 2=2X, 3=3X, 4=4X.
-  static constexpr uint32_t kShadowDistPresetCount = 5;
+  // Live shadow distance presets: 0=AUTO (matches draw dist up to 4X), 1=1X, 2=1.5X, 3=2X, 4=3X, 5=4X.
+  static constexpr uint32_t kShadowDistPresetCount = 6;
   // Live anisotropic filtering presets: 0=XBOX, 1=2X, 2=4X, 3=8X, 4=16X.
   static constexpr uint32_t kAnisoPresetCount = 5;
   // Live anti-aliasing presets: 0=OFF, 1=FXAA, 2=SMAA, 3=DLAA (NVIDIA RTX DLAA), 4=FSRAA,
@@ -422,6 +433,7 @@ class NativeD3DDevice {
   }
   static const char* GetVsyncPresetName(uint32_t preset);
   void StopBackgroundThreads();
+  void Shutdown();
 
  private:
   NativeD3DDevice() = default;
@@ -443,7 +455,7 @@ class NativeD3DDevice {
                                       uint32_t* out_stencil_ref = nullptr);
   void EnsurePsoLibraryInitialized();
   void StartPsoPrewarmThread();
-  void FlushPsoLibrary();
+  void FlushPsoLibrary(bool sync = false);
   void DrawVerticesLocked(uint32_t device_addr, uint32_t prim_type, uint32_t start_vertex,
                           uint32_t vertex_count);
   void DrawIndexedVerticesLocked(uint32_t device_addr, uint32_t prim_type, int32_t base_vertex,
@@ -477,6 +489,9 @@ class NativeD3DDevice {
                               uint32_t first_vtx = 0);
   bool EnsureBlitPipeline();
   ID3D12PipelineState* GetBlitPso(DXGI_FORMAT rtv_format);
+  bool EnsureGammaBlitPipeline();
+  ID3D12PipelineState* GetBlitGammaPso(DXGI_FORMAT rtv_format);
+  bool EnsureGammaLutUploaded(ReplayCmdList* cmd);
   void BlitSrvToTarget(DescriptorHandle src_srv, D3D12_CPU_DESCRIPTOR_HANDLE dst_rtv,
                        uint32_t dst_w, uint32_t dst_h, DXGI_FORMAT dst_format,
                        uint32_t dst_x = 0, uint32_t dst_y = 0,
@@ -536,7 +551,7 @@ class NativeD3DDevice {
   std::atomic<uint32_t> render_distance_preset_{0};  // 0=DEFAULT, 1=2X, 2=4X, 3=6X, 4=8X
   uint32_t shadow_preset_ = 0;  // 0=DEFAULT, 1=XBOX, 2=2X, 3=3X, 4=4X
   std::atomic<uint32_t> pending_shadow_preset_{0};
-  std::atomic<uint32_t> shadow_dist_preset_{0};  // 0=DEFAULT, 1=1.5X, 2=2X, 3=3X, 4=4X
+  std::atomic<uint32_t> shadow_dist_preset_{0};  // 0=AUTO, 1=1X, 2=1.5X, 3=2X, 4=3X, 5=4X
   std::atomic<uint32_t> aniso_preset_{0};  // 0=XBOX, 1=2X, 2=4X, 3=8X, 4=16X
   float render_scale_x_ = 1.0f;
   float render_scale_y_ = 1.0f;
@@ -554,6 +569,7 @@ class NativeD3DDevice {
   uint32_t resolved_data_addr_min_ = UINT32_MAX;
   uint32_t resolved_data_addr_max_ = 0;
   uint64_t resolve_gen_counter_ = 0;
+  uint64_t surface_write_seq_ = 1;
   uint64_t tex_resolve_seq_ = 0;
   GuestTexture* ResolveTextureAlias(GuestTexture* tex);
   std::unordered_map<uint32_t, GuestSurface> surfaces_;
@@ -598,6 +614,8 @@ class NativeD3DDevice {
   std::mutex pso_cache_mutex_;
   std::mutex pso_manifest_mutex_;
   std::mutex pso_io_mutex_;
+  std::mutex pso_save_thread_mutex_;
+  std::thread pso_save_thread_;
   uint64_t pso_save_gen_ = 0;
   std::vector<PsoManifestEntry> pso_manifest_entries_;
   std::unordered_set<uint64_t> pso_manifest_seen_;
@@ -871,6 +889,12 @@ class NativeD3DDevice {
   static constexpr size_t kHotBufSlots = 4096u;
   std::array<HotBufSlot, kHotBufSlots> hot_ib_cache_{};
   std::array<HotBufSlot, kHotBufSlots> hot_vb_cache_{};
+  struct LastPoolVbSlot {
+    uint32_t data_addr = 0;
+    uint32_t capacity = 0;
+    CachedGpuBuffer* entry = nullptr;
+  };
+  std::array<LastPoolVbSlot, 4> last_pool_vb_{};
   CachedGpuBuffer* LookupStaticIb(uint64_t key) {
     auto& slot = hot_ib_cache_[static_cast<size_t>((key * 11400714819323198485ull) >> 52)];
     if (slot.entry && slot.key == key) return slot.entry;
@@ -947,6 +971,14 @@ class NativeD3DDevice {
   DescriptorHandle default_null_srv_cube_{};
   ComPtr<ID3D12Resource> dummy_zero_vb_;
   D3D12_GPU_VIRTUAL_ADDRESS dummy_zero_vb_addr_ = 0;
+  ComPtr<ID3D12Resource> static_quad_ib_res_;
+  D3D12_GPU_VIRTUAL_ADDRESS static_quad_ib_addr_ = 0;
+  uint32_t static_quad_ib_bytes_ = 0;
+  uint32_t static_quad_ib_cap_quads_ = 0;
+  ComPtr<ID3D12Resource> static_fan_ib_res_;
+  D3D12_GPU_VIRTUAL_ADDRESS static_fan_ib_addr_ = 0;
+  uint32_t static_fan_ib_bytes_ = 0;
+  uint32_t static_fan_ib_cap_verts_ = 0;
   bool defaults_created_ = false;
 
   // Fullscreen blit pipeline for scaling guest front-buffer / RT0 / Resolve targets
@@ -955,6 +987,18 @@ class NativeD3DDevice {
   std::vector<uint8_t> blit_ps_dxil_;
   std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> blit_psos_;
   bool blit_ready_ = false;
+  ComPtr<ID3D12RootSignature> blit_gamma_root_sig_;
+  std::vector<uint8_t> blit_gamma_ps_dxil_;
+  std::unordered_map<uint32_t, ComPtr<ID3D12PipelineState>> blit_gamma_psos_;
+  bool blit_gamma_ready_ = false;
+  std::mutex gamma_mutex_;
+  std::array<uint16_t, 256 * 4> gamma_lut_rgba_{};
+  std::atomic<uint64_t> gamma_gen_{0};
+  std::atomic<bool> gamma_is_identity_{true};
+  uint64_t gamma_uploaded_gen_ = 0;
+  ComPtr<ID3D12Resource> gamma_lut_res_;
+  DescriptorHandle gamma_lut_srv_{};
+  D3D12_RESOURCE_STATES gamma_lut_state_ = D3D12_RESOURCE_STATE_COMMON;
 
   // Live post-process Ambient Occlusion (SSAO / CACAO / HBAO+) & Anti-Aliasing (FXAA / SMAA / DLAA / FSRAA / XeSS AA)
   AOPass ao_pass_;
@@ -981,12 +1025,12 @@ class NativeD3DDevice {
 
   // Per-frame hash-indexed multi-slot constant-buffer deduplication ring caches
   static constexpr uint32_t kVsCbRingSlots = 64u;
-  static constexpr uint32_t kPsCbRingSlots = 64u;
-  static constexpr uint32_t kShCbRingSlots = 64u;
+  static constexpr uint32_t kPsCbRingSlots = 128u;
+  static constexpr uint32_t kShCbRingSlots = 128u;
   static constexpr uint32_t kVfCbRingSlots = 32u;
   std::array<uint8_t, 256> vs_cb_ht_{};
-  std::array<uint8_t, 256> ps_cb_ht_{};
-  std::array<uint8_t, 256> sh_cb_ht_{};
+  std::array<uint8_t, 512> ps_cb_ht_{};
+  std::array<uint8_t, 512> sh_cb_ht_{};
   std::array<uint8_t, 128> vf_cb_ht_{};
   struct VsCbSlot {
     uint64_t frame = UINT64_MAX;
@@ -1023,6 +1067,8 @@ class NativeD3DDevice {
   uint64_t ps_dirty_bits_ = ~0ull;
   alignas(32) uint8_t vs_shadow_le_[256 * 16]{};
   alignas(32) uint8_t ps_shadow_le_[224 * 16]{};
+  std::array<uint64_t, 64> vs_chunk_hash_{};
+  std::array<uint64_t, 56> ps_chunk_hash_{};
   uint64_t vs_last_frame_ = UINT64_MAX;
   uint64_t ps_last_frame_ = UINT64_MAX;
   uint32_t vs_last_need_bytes_ = 0;
@@ -1031,19 +1077,36 @@ class NativeD3DDevice {
   D3D12_GPU_VIRTUAL_ADDRESS ps_last_gpu_addr_ = 0;
   uint32_t last_vs_cb_slot_ = 0;
   uint32_t vs_cb_cursor_ = 0;
+  uint32_t vs_miss_streak_ = 0;
+  uint64_t vs_miss_frame_ = UINT64_MAX;
   uint32_t last_ps_cb_slot_ = 0;
   uint32_t ps_cb_cursor_ = 0;
   uint32_t last_sh_cb_slot_ = 0;
   uint32_t sh_cb_cursor_ = 0;
   uint32_t last_vf_cb_slot_ = 0;
   uint32_t vf_cb_cursor_ = 0;
-  // 1-slot / small hot lookup caches (invalidated on ResourceRelease) to cut per-draw map lookups.
+  // L0 1-slot + L1 64-slot direct-mapped hot lookup caches (invalidated on ResourceRelease).
+  static constexpr size_t kHotShaderSlots = 64u;
+  struct HotShaderSlot {
+    uint32_t addr = 0;
+    GuestShader* ptr = nullptr;
+  };
+  struct HotDeclSlot {
+    uint32_t addr = 0;
+    const GuestVertexDecl* ptr = nullptr;
+  };
+  static size_t HotObjIndex(uint32_t addr) {
+    return static_cast<size_t>((addr * 2654435761u) >> 26) & (kHotShaderSlots - 1u);
+  }
   uint32_t hot_vs_addr_ = 0;
   GuestShader* hot_vs_ptr_ = nullptr;
+  std::array<HotShaderSlot, kHotShaderSlots> hot_vs_table_{};
   uint32_t hot_ps_addr_ = 0;
   GuestShader* hot_ps_ptr_ = nullptr;
+  std::array<HotShaderSlot, kHotShaderSlots> hot_ps_table_{};
   uint32_t hot_decl_addr_ = 0;
   const GuestVertexDecl* hot_decl_ptr_ = nullptr;
+  std::array<HotDeclSlot, kHotShaderSlots> hot_decl_table_{};
   std::array<uint32_t, 5> hot_surf_addr_{};  // 0..3 rotating color RTs, 4 = depth
   std::array<GuestSurface*, 5> hot_surf_ptr_{};
   uint32_t hot_surf_cursor_ = 0;
@@ -1077,7 +1140,8 @@ class NativeD3DDevice {
   ID3D12PipelineState* last_pso_ = nullptr;
   D3D_PRIMITIVE_TOPOLOGY last_topo_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
   uint32_t last_stencil_ref_ = UINT32_MAX;
-  float last_blend_factor_[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+  uint32_t last_blend_factor_bits_[4]{};
+  bool last_blend_factor_valid_ = false;
   D3D12_GPU_VIRTUAL_ADDRESS last_bound_vs_cb_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS last_bound_ps_cb_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS last_bound_sh_cb_ = 0;
@@ -1124,6 +1188,15 @@ class NativeD3DDevice {
     uint32_t sampler_idx = 0;
   };
   std::array<TexSlotCache, 20> tex_slot_cache_{};
+  bool tex_cb_valid_ = false;
+  uint32_t tex_dirty_mask_ = 0xFFFFFu;
+  uint64_t cached_tex_cb_frame_ = UINT64_MAX;
+  uint64_t cached_tex_cb_resolve_gen_ = UINT64_MAX;
+  uint32_t cached_tex_cb_aniso_ = UINT32_MAX;
+  uint32_t cached_tex_cb_pred_mask_ = 0;
+  uint32_t cached_tex_cb_tiling_count_ = 0;
+  uint8_t cached_tex_cb_rt_half_res_ = 0;
+  alignas(32) uint32_t shared_cb_buf_[128]{};
   const GuestShader* last_prepared_vs_ = nullptr;
   const GuestVertexDecl* last_prepared_decl_ = nullptr;
 
@@ -1378,6 +1451,8 @@ class NativeD3DDevice {
                                             uint32_t dev_addr, uint32_t& out_fv,
                                             uint32_t& out_cnt);
   void SyncAndPushGuestState(bool need_regs_and_consts, bool need_streams, uint32_t live_ib);
+  void SyncAndPushGuestStateUnlocked(SpscCmdRing& ring, bool need_regs_and_consts,
+                                     bool need_streams, uint32_t live_ib);
   void ExecuteWorkerPacket(const CmdPacketHeader& hdr, const uint8_t* payload);
   void PublishWorkerStats();
   void ClearWorkerLocked(uint32_t flags, uint32_t color, float z, uint32_t stencil);
@@ -1425,12 +1500,75 @@ class NativeD3DDevice {
   std::unordered_map<uint32_t, std::shared_ptr<GuestQueryResult>> guest_query_results_;
   std::unordered_map<uint32_t, uint32_t> guest_buf_lock_counts_;
   std::unordered_set<uint32_t> guest_pending_unlocks_;
+  alignas(64) std::array<std::atomic<uint64_t>, 8> guest_dyn_bloom_{};
+  mutable std::array<uint32_t, 4> guest_dyn_mru_{};  // guest render thread only
+  mutable uint32_t guest_dyn_mru_pos_ = 0;
   static constexpr size_t kDynPhysSlots = 4096u;
   std::array<std::atomic<uint32_t>, kDynPhysSlots> guest_dyn_phys_{};
   static constexpr size_t kVsProgVfSlots = 1024u;
   std::array<GuestVsVFetchSlot, kVsProgVfSlots> guest_vs_vfetch_slots_{};
+  struct PublishedVfMemo {
+    uint64_t key = 0;
+    uint64_t content_hash = 0;
+  };
+  static constexpr size_t kPublishedVfMemoSlots = 512u;
+  std::array<PublishedVfMemo, kPublishedVfMemoSlots> published_vf_memo_{};
   uint64_t last_published_vf_key_ = 0;
   uint64_t last_published_vf_hash_ = 0;
+  struct GuestIbMinMaxEntry {
+    uint64_t swap_gen = UINT64_MAX;
+    uint32_t ib_data = 0;
+    uint32_t start_index = 0;
+    uint32_t index_count = 0;
+    uint32_t is_32 = 0;
+    uint32_t sample_first = 0;
+    uint32_t sample_mid = 0;
+    uint32_t sample_last = 0;
+    uint32_t min_vtx = 0;
+    uint32_t max_vtx = 0;
+  };
+  static constexpr size_t kGuestIbMinMaxSlots = 1024u;
+  std::array<GuestIbMinMaxEntry, kGuestIbMinMaxSlots> guest_ib_minmax_cache_{};
+  std::atomic<uint32_t> guest_vbs_count_{0};
+  std::atomic<uint32_t> guest_ibs_count_{0};
+  struct GuestBufLookupCacheEntry {
+    std::atomic<uint32_t> seq{0};  // 0=empty, odd=writing, even>0=valid
+    uint32_t addr = 0;
+    uint32_t data = 0;
+    uint32_t size = 0;
+    uint8_t is_virtual = 0;
+    uint8_t is_32bit = 0;
+  };
+  static constexpr size_t kGuestVbLookupSlots = 4096u;
+  static constexpr size_t kGuestIbLookupSlots = 2048u;
+  static size_t GuestVbCacheSlot(uint32_t addr) {
+    return static_cast<size_t>((addr * 2654435761u) >> 20) & (kGuestVbLookupSlots - 1u);
+  }
+  static size_t GuestIbCacheSlot(uint32_t addr) {
+    return static_cast<size_t>((addr * 2654435761u) >> 21) & (kGuestIbLookupSlots - 1u);
+  }
+  static void WriteGuestBufCacheSlot(GuestBufLookupCacheEntry& slot, uint32_t addr, uint32_t data,
+                                     uint32_t size, uint8_t is_virtual, uint8_t is_32bit) {
+    const uint32_t s0 = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s0 + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.addr = addr;
+    slot.data = data;
+    slot.size = size;
+    slot.is_virtual = is_virtual;
+    slot.is_32bit = is_32bit;
+    slot.seq.store(s0 + 2u, std::memory_order_release);
+  }
+  static void InvalidateGuestBufCacheSlot(GuestBufLookupCacheEntry& slot, uint32_t addr) {
+    const uint32_t s0 = slot.seq.load(std::memory_order_relaxed);
+    if (s0 == 0u || slot.addr != addr) return;
+    slot.seq.store(s0 + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.addr = 0u;
+    slot.seq.store(s0 + 2u, std::memory_order_release);
+  }
+  std::array<GuestBufLookupCacheEntry, kGuestVbLookupSlots> guest_vb_lookup_cache_{};
+  std::array<GuestBufLookupCacheEntry, kGuestIbLookupSlots> guest_ib_lookup_cache_{};
   std::mutex dev_reg_mutex_;
   std::deque<PendingDeclReg> pending_decl_regs_;
   std::deque<PendingShaderReg> pending_shader_regs_;

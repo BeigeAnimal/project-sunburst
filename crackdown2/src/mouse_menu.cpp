@@ -4,6 +4,7 @@
 
 #include "generated/default/crackdown2_init.h"
 #include "cd2_log.h"
+#include "custom_agent/custom_agent_registry.h"
 #include "host_tuning.h"
 #include "kbm_input.h"
 #include "prompt_glyphs.h"
@@ -847,6 +848,18 @@ MouseMenu::FrameMouse& MouseMenu::PollFrameMouse() {
 
   const bool lmb = input_->IsButtonDown(rex::MouseButton::kLeft);
   const bool rmb = input_->IsButtonDown(rex::MouseButton::kRight);
+  const bool blocked_by_agent_ui =
+      crackdown2::custom_agent::CustomAgentRegistry::Instance().IsPointBlockedByAgentUi(sx, sy);
+  if (blocked_by_agent_ui) {
+    prev_lmb_down_ = lmb;
+    prev_rmb_down_ = rmb;
+    (void)input_->TakeWheel();
+    if (frame_.moved || lmb || rmb) {
+      hidden_for_controller_.store(false, std::memory_order_relaxed);
+      PromptGlyphs::Instance().SetKbmActive(true);
+    }
+    return frame_;
+  }
   frame_.lmb_down = lmb;
   frame_.lmb_pressed = lmb && !prev_lmb_down_;
   frame_.lmb_released = !lmb && prev_lmb_down_;

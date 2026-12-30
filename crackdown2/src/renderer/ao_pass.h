@@ -60,8 +60,10 @@ class AOPass {
   bool EnsureTargets(uint32_t width, uint32_t height);
 
   bool root_sig_ready_ = false;
+  bool use_half_depth_ = true;
   std::vector<uint8_t> fs_vs_bc_;
   ComPtr<ID3D12RootSignature> root_sig_;
+  ComPtr<ID3D12PipelineState> depth_ds_pso_;
   ComPtr<ID3D12PipelineState> ssao_pso_;
   ComPtr<ID3D12PipelineState> cacao_pso_;
   ComPtr<ID3D12PipelineState> hbao_pso_;
@@ -72,6 +74,12 @@ class AOPass {
   uint32_t cur_height_ = 0;
   uint32_t ao_width_ = 0;
   uint32_t ao_height_ = 0;
+
+  // Half-res pre-linearized depth buffer (R32_FLOAT, 8x smaller than full-res D32S8).
+  ComPtr<ID3D12Resource> ao_depth_;
+  D3D12_RESOURCE_STATES ao_depth_state_ = D3D12_RESOURCE_STATE_COMMON;
+  DescriptorHandle ao_depth_rtv_{};
+  DescriptorHandle ao_depth_srv_{};
 
   // AO intermediate buffers (R8_UNORM, half-res with depth-aware bilateral upsample in composite).
   ComPtr<ID3D12Resource> ao_raw_;

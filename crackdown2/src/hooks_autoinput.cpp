@@ -30,6 +30,7 @@
 
 #include "cd2_log.h"
 #include "cd2_settings.h"
+#include "custom_agent/custom_agent_registry.h"
 #include "host_tuning.h"
 #include "kbm_input.h"
 #include "mouse_menu.h"
@@ -163,6 +164,19 @@ void Apply(PPCContext& ctx, uint8_t* base, uint32_t user, uint32_t state_ea, boo
     }
     // Also ensures pointer lock is released if KB&M was disabled.
     kbm.ApplyToGuestPad(base, user, state_ea, from_gameplay);
+    if (ctx.r3.u32 == 0u && !from_gameplay) {
+      auto& ca_reg = crackdown2::custom_agent::CustomAgentRegistry::Instance();
+      if (ca_reg.IsScreen13Active()) {
+        uint16_t btns = REX_LOAD_U16(state_ea + 4);
+        int16_t lx = static_cast<int16_t>(REX_LOAD_U16(state_ea + 8));
+        int16_t ly = static_cast<int16_t>(REX_LOAD_U16(state_ea + 10));
+        if (ca_reg.FilterScreen13Pad(btns, lx, ly)) {
+          REX_STORE_U16(state_ea + 4, btns);
+          REX_STORE_U16(state_ea + 8, static_cast<uint16_t>(lx));
+          REX_STORE_U16(state_ea + 10, static_cast<uint16_t>(ly));
+        }
+      }
+    }
     if (const uint16_t extra = g_test_buttons.load(std::memory_order_relaxed) | crackdown2::SweepWatchdogButtons()) {
       REX_STORE_U16(state_ea + 4, uint16_t(REX_LOAD_U16(state_ea + 4) | extra));
       ctx.r3.u64 = 0;

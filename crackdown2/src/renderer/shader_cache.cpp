@@ -1063,6 +1063,46 @@ uint32_t FixDenormTexFetches(const uint8_t* shader_data, uint32_t size, std::str
   return fixed;
 }
 
+// Strip invalid empty-swizzle fetch lines emitted by XenosRecomp when all 4 lanes of a vfetch or
+// tfetch destination swizzle are Zero/One/Keep (e.g. `r6. = swapFloats(g_SwappedPositions, iPosition0, 0).;`).
+// Any constant 0.0/1.0 lane writes are emitted separately on following lines by printDstSwizzle01().
+uint32_t StripEmptySwizzleFetches(std::string& hlsl) {
+  if (hlsl.find(". = ") == std::string::npos) return 0;
+  uint32_t stripped = 0;
+  std::string out;
+  out.reserve(hlsl.size());
+  size_t pos = 0;
+  while (pos < hlsl.size()) {
+    const size_t nl = hlsl.find('\n', pos);
+    const size_t line_end = (nl == std::string::npos) ? hlsl.size() : (nl + 1);
+    const std::string_view line(hlsl.data() + pos, line_end - pos);
+    size_t s = 0;
+    while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) ++s;
+    size_t e = line.size();
+    while (e > s && (line[e - 1] == '\n' || line[e - 1] == '\r' || line[e - 1] == ' ' ||
+                     line[e - 1] == '\t')) {
+      --e;
+    }
+    bool match = false;
+    if (e - s >= 7 && line[s] == 'r') {
+      size_t p = s + 1;
+      while (p < e && line[p] >= '0' && line[p] <= '9') ++p;
+      if (p > s + 1 && p + 6 <= e && line.compare(p, 4, ". = ") == 0 &&
+          line.compare(e - 2, 2, ".;") == 0) {
+        match = true;
+      }
+    }
+    if (match) {
+      ++stripped;
+    } else {
+      out.append(line.data(), line.size());
+    }
+    pos = line_end;
+  }
+  if (stripped > 0) hlsl = std::move(out);
+  return stripped;
+}
+
 // Fix Xenos per-constant-slot relative addressing (`const0Relative` vs `const1Relative`) without
 // modifying XenosRecomp. In Xenos ALU microcode, an instruction can read up to two constant slots
 // in `(src1, src2, src3)` order: `const0Relative` controls the 1st constant slot and
@@ -1518,7 +1558,7 @@ void ShaderCache::Initialize(const std::filesystem::path& cache_dir) {
   std::error_code ec;
   std::filesystem::create_directories(cache_dir_, ec);
   // Invalidate stale cached DXIL/HLSL whenever shader translation patches change.
-  static constexpr uint32_t kShaderCacheVersion = 9;
+  static constexpr uint32_t kShaderCacheVersion = 10;
   const auto ver_path = cache_dir_ / "cache_version.txt";
   uint32_t disk_ver = 0;
   {
@@ -3045,6 +3085,11 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
         REXLOG_INFO("ShaderCache: fixed {} denorm texture fetch(es) in {} {:016X}",
                     denorm_fetches, actual_is_pixel ? "PS" : "VS", hash);
       }
+      const uint32_t empty_swz = StripEmptySwizzleFetches(hlsl);
+      if (empty_swz > 0) {
+        REXLOG_INFO("ShaderCache: stripped {} empty-swizzle fetch(es) in {} {:016X}",
+                    empty_swz, actual_is_pixel ? "PS" : "VS", hash);
+      }
 
       // Programmable vertex fetch rewrite for instanced / ring-buffer vertex shaders
       // (where vfetch reads from an ALU-computed register like r2.x or r0.y instead of raw SV_VertexID).
@@ -3531,6 +3576,30 @@ std::shared_ptr<CompiledShader> ShaderCache::CompileXenosShaderImpl(const uint8_
         }
       }
 
+      // Crackdown 2's half-res normal/depth restore PS (c8311aa01a80bbbb_ps) samples the tiled
+      // full-res normal G-buffer (s0) with iTexCoord0.xy and the full-screen depth buffer (s1)
+      // with iTexCoord0.zw. When the engine restores Tile 1 in a single full-tile draw,
+      // iTexCoord0.y is tile-local [0..240/484], whereas sub-rect 64x64 restores pass global
+      // screen_y/484.0. In both paths iTexCoord0.w is exact global screen_y/720.0 (matching s1).
+      // When bit 29 is set (sampling the stitched full-screen base resource), use r0.xw directly
+      // without the 484/720 rescale so Tile 1 never copies Tile 0's sky/building normals.
+      if (actual_is_pixel && hlsl.find("out float oDepth : SV_Depth") != std::string::npos) {
+        const std::string s0_pat =
+            "r1.xyzw = tfetch2D(s0_Texture2DDescriptorIndex, s0_SamplerDescriptorIndex, r0.xy, float2(0, 0)).xyzw;";
+        const std::string s1_pat =
+            "r0.x = tfetch2D(s1_Texture2DDescriptorIndex, s1_SamplerDescriptorIndex, r0.zw, float2(0, 0)).x;";
+        const size_t s0_pos = hlsl.find(s0_pat);
+        if (s0_pos != std::string::npos && hlsl.find(s1_pat, s0_pos) != std::string::npos) {
+          hlsl.replace(
+              s0_pos, s0_pat.size(),
+              "r1.xyzw = tfetch2D(s0_Texture2DDescriptorIndex, "
+              "(s0_SamplerDescriptorIndex & 0xDFFFFFFFu), "
+              "((s0_SamplerDescriptorIndex & 0x20000000u) != 0u) ? r0.xw : r0.xy, "
+              "float2(0, 0)).xyzw;");
+          REXLOG_INFO("ShaderCache: patched stitched Tile 1 normal UV in restore PS {:016X}", hash);
+        }
+      }
+
       // On Xbox 360 2_10_10_10_FLOAT_EDRAM (7e3 unsigned HDR + 2-bit UNORM alpha), RGB is
       // non-negative and alpha is clamped to [0, 1] before blending. On D3D12 R16G16B16A16_FLOAT,
       // unclamped oC0.w > 1.0 makes INV_SRC_ALPHA (1 - src.a) negative and turns bright cores
@@ -3954,15 +4023,33 @@ void ShaderCache::RunStartupPrecompilePrompt(void* parent_hwnd,
   }
 
   // Load previously failed precompile hashes so we don't re-prompt for uncompilable shaders every launch.
+  // Bump kPrecompileSkipHeader when translator fixes make previously skipped shaders compilable,
+  // so existing machines retry them without wiping already-compiled .dxil or PSO caches.
+  static constexpr const char* kPrecompileSkipHeader = "#skip_v1";
   const auto skip_path = cache_dir_.empty() ? std::filesystem::path() : (cache_dir_ / "precompile_skip.txt");
   if (!skip_path.empty()) {
-    std::ifstream sifs(skip_path);
-    std::string line;
-    while (std::getline(sifs, line)) {
-      if (!line.empty()) {
-        try {
-          seen_hashes.insert(std::stoull(line, nullptr, 16));
-        } catch (...) {
+    std::error_code ec;
+    if (std::filesystem::exists(skip_path, ec)) {
+      std::ifstream sifs(skip_path);
+      std::string line;
+      bool valid_ver = false;
+      if (std::getline(sifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        valid_ver = (line == kPrecompileSkipHeader);
+      }
+      if (!valid_ver) {
+        sifs.close();
+        std::filesystem::remove(skip_path, ec);
+        REXLOG_INFO("ShaderCache: cleared stale precompile_skip.txt to retry previously failed shaders");
+      } else {
+        while (std::getline(sifs, line)) {
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (!line.empty()) {
+            try {
+              seen_hashes.insert(std::stoull(line, nullptr, 16));
+            } catch (...) {
+            }
+          }
         }
       }
     }
@@ -4155,8 +4242,12 @@ void ShaderCache::RunStartupPrecompilePrompt(void* parent_hwnd,
     if (w.joinable()) w.join();
   }
   if (!skip_path.empty() && !failed_hashes.empty()) {
+    std::error_code ec;
+    const bool need_hdr = !std::filesystem::exists(skip_path, ec) ||
+                          std::filesystem::file_size(skip_path, ec) == 0u;
     std::ofstream sofs(skip_path, std::ios::app);
     if (sofs.is_open()) {
+      if (need_hdr) sofs << kPrecompileSkipHeader << "\n";
       for (uint64_t fh : failed_hashes) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%016llx\n", static_cast<unsigned long long>(fh));

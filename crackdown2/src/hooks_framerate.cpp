@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -164,9 +165,15 @@ REX_HOOK_RAW(sub_82915C70) {
 }
 
 // Step query: returns the step in f1.
+// Guarded by t_scaled_literal_depth so functions wrapped in ScopedScaleStepLiteral
+// (e.g. sub_822A01E0) never double-scale 0x82114994 inside sub_827671D0.
+namespace {
+thread_local int t_scaled_literal_depth = 0;
+}
 REX_HOOK_RAW(sub_827671D0) {
   __imp__sub_827671D0(ctx, base);
-  if (Sim().game_clock) ctx.f1.f64 = double(float(ctx.f1.f64) * g_step_scale.load(std::memory_order_relaxed));
+  if (Sim().game_clock && t_scaled_literal_depth == 0)
+    ctx.f1.f64 = double(float(ctx.f1.f64) * g_step_scale.load(std::memory_order_relaxed));
 }
 
 // Bits 1, 2, 4-6: a literal 30 Hz step (1/30 or 0.033) just loaded into f.
@@ -318,10 +325,151 @@ REX_HOOK_RAW(sub_8239DD28) {
 namespace {
 constexpr uint32_t kStepLiteralAddr = 0x82114994u;
 constexpr uint32_t kAltStepLiteralAddr = 0x820F91DCu;  // sub_82292300 (`[npc+240] != 1`) sole reader
+constexpr uint32_t kCrowdVelBlendAddr = 0x820EA9B4u;   // sub_82293230 velocity blend 0.10f (not in callees)
+constexpr uint32_t kCrowdFwdBlendAddr = 0x82112710u;   // sub_82293230 facing blend 0.40f (shared w/ speed clamp!)
+constexpr uint32_t kCrowdNudgeAddr = 0x820F02C4u;      // sub_822902E8 forward nudge 0.20f (not in callees)
+constexpr uint32_t kCrowdOneAddr = 0x8208E84Cu;        // 1.0f
+constexpr uint32_t kCrowdZeroAddr = 0x820F7680u;       // 0.0f
+constexpr uint32_t kCrowdMsMulAddr = 0x8213D7C4u;      // sub_825E70E8 speed/time multiplier
+constexpr uint32_t kCrowdU16MaxAddr = 0x820F9044u;     // 65534.0f
+constexpr uint32_t kCrowdU16InvAddr = 0x820F9048u;     // 1/65534.0f
+constexpr uint32_t kCrowdGlobalMgrAddr = 0x83800BC4u;
+constexpr uint32_t kCrowdEdgeMgrAddr = 0x83740D28u;
+constexpr uint32_t kCrowdNpcArrayOffset = 0x240EF8u;
+constexpr uint32_t kCrowdNpcCountOffset = 0x367144u;
+constexpr uint32_t kCrowdUpdateCallLr = 0x82293AA4u;   // return address in sub_82293230 right after bl sub_822902E8
+
 std::mutex g_step_literal_mutex;
 int g_step_literal_refcount = 0;
 uint32_t g_step_literal_orig_bits = 0;
 uint32_t g_alt_step_literal_orig_bits = 0;
+int g_vel_blend_refcount = 0;
+uint32_t g_vel_blend_orig_bits = 0;
+int g_nudge_refcount = 0;
+uint32_t g_nudge_orig_bits = 0;
+
+void EnsureWritableFloat(uint8_t* mem_base, uint32_t addr) {
+#if defined(_WIN32)
+  DWORD old_prot = 0;
+  VirtualProtect(mem_base + addr, sizeof(uint32_t), PAGE_READWRITE, &old_prot);
+#else
+  (void)mem_base;
+  (void)addr;
+#endif
+}
+
+void LogCrowdSteeringLiteralsOnce(uint8_t* base) {
+  if (!DiagHighFps() || !base) return;
+  static bool logged = false;
+  if (logged) return;
+  logged = true;
+  REXLOG_INFO("diag_highfps: crowd steering literals vel_blend={:.6f} fwd_blend={:.6f} nudge={:.6f} ms_mul={:.6f} u16_max={:.2f} u16_inv={:.8f}",
+              std::bit_cast<float>(REX_LOAD_U32(kCrowdVelBlendAddr)),
+              std::bit_cast<float>(REX_LOAD_U32(kCrowdFwdBlendAddr)),
+              std::bit_cast<float>(REX_LOAD_U32(kCrowdNudgeAddr)),
+              std::bit_cast<float>(REX_LOAD_U32(kCrowdMsMulAddr)),
+              std::bit_cast<float>(REX_LOAD_U32(kCrowdU16MaxAddr)),
+              std::bit_cast<float>(REX_LOAD_U32(kCrowdU16InvAddr)));
+}
+
+// Scoped scaling of 0x820EA9B4 (velocity blend decay 1 - (1 - a)^scale) inside sub_82293230.
+struct ScopedScaleVelBlend {
+  uint8_t* base = nullptr;
+  bool entered = false;
+  explicit ScopedScaleVelBlend(uint8_t* mem_base) : base(mem_base) {
+    if (!base || !Fix(1)) return;
+    const float scale = StepScale();
+    if (!(scale > 0.0f && scale < 1.0f)) return;
+    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+    if (g_vel_blend_refcount++ == 0) {
+      static const bool s_writable = [mem_base] { EnsureWritableFloat(mem_base, kCrowdVelBlendAddr); return true; }();
+      (void)s_writable;
+      g_vel_blend_orig_bits = REX_LOAD_U32(kCrowdVelBlendAddr);
+      const float orig = std::bit_cast<float>(g_vel_blend_orig_bits);
+      if (orig > 0.0f && orig < 1.0f) {
+        const float scaled = 1.0f - std::pow(1.0f - orig, scale);
+        REX_STORE_U32(kCrowdVelBlendAddr, std::bit_cast<uint32_t>(scaled));
+      }
+    }
+    entered = true;
+  }
+  ~ScopedScaleVelBlend() {
+    if (!entered) return;
+    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+    if (--g_vel_blend_refcount == 0) {
+      REX_STORE_U32(kCrowdVelBlendAddr, g_vel_blend_orig_bits);
+    }
+  }
+};
+
+// Scoped scaling of 0x820F02C4 (forward waypoint nudge 0.20f * scale) inside sub_822902E8.
+struct ScopedScaleNudge {
+  uint8_t* base = nullptr;
+  bool entered = false;
+  explicit ScopedScaleNudge(uint8_t* mem_base) : base(mem_base) {
+    if (!base || !Fix(1)) return;
+    const float scale = StepScale();
+    if (!(scale > 0.0f && scale < 1.0f)) return;
+    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+    if (g_nudge_refcount++ == 0) {
+      static const bool s_writable = [mem_base] { EnsureWritableFloat(mem_base, kCrowdNudgeAddr); return true; }();
+      (void)s_writable;
+      g_nudge_orig_bits = REX_LOAD_U32(kCrowdNudgeAddr);
+      const float orig = std::bit_cast<float>(g_nudge_orig_bits);
+      REX_STORE_U32(kCrowdNudgeAddr, std::bit_cast<uint32_t>(orig * scale));
+    }
+    entered = true;
+  }
+  ~ScopedScaleNudge() {
+    if (!entered) return;
+    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+    if (--g_nudge_refcount == 0) {
+      REX_STORE_U32(kCrowdNudgeAddr, g_nudge_orig_bits);
+    }
+  }
+};
+
+struct SplineCarryEntry {
+  double carry = 0.0;
+  uint16_t last_cur = 0;
+  bool forward = false;
+};
+std::mutex g_spline_carry_mutex;
+std::unordered_map<uint32_t, SplineCarryEntry> g_spline_carry;
+
+using CrowdPrevFwdMap = std::unordered_map<uint32_t, std::array<float, 3>>;
+thread_local CrowdPrevFwdMap* t_crowd_prev_fwd = nullptr;
+thread_local CrowdPrevFwdMap t_crowd_prev_fwd_storage;
+
+struct ScopedCrowdPrevFwd {
+  CrowdPrevFwdMap* prev_ptr = nullptr;
+  ScopedCrowdPrevFwd(uint8_t* base, bool active) {
+    if (!active || !base) return;
+    t_crowd_prev_fwd_storage.clear();
+    const uint32_t mgr = REX_LOAD_U32(kCrowdGlobalMgrAddr);
+    const uint32_t arr_base = mgr ? REX_LOAD_U32(mgr + 4u) : 0u;
+    const uint32_t count = arr_base ? REX_LOAD_U32(arr_base + kCrowdNpcCountOffset) : 0u;
+    if (arr_base && count > 0u && count <= 8192u) {
+      t_crowd_prev_fwd_storage.reserve(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t npc = REX_LOAD_U32(arr_base + kCrowdNpcArrayOffset + i * 4u);
+        if (!npc || !REX_LOAD_U32(npc + 64u)) continue;
+        std::array<float, 3> fwd{
+            std::bit_cast<float>(REX_LOAD_U32(npc + 32u)),
+            std::bit_cast<float>(REX_LOAD_U32(npc + 36u)),
+            std::bit_cast<float>(REX_LOAD_U32(npc + 40u))};
+        t_crowd_prev_fwd_storage[npc] = fwd;
+      }
+    }
+    prev_ptr = t_crowd_prev_fwd;
+    t_crowd_prev_fwd = &t_crowd_prev_fwd_storage;
+  }
+  ~ScopedCrowdPrevFwd() {
+    if (t_crowd_prev_fwd == &t_crowd_prev_fwd_storage) {
+      t_crowd_prev_fwd = prev_ptr;
+    }
+  }
+};
 
 struct ScopedScaleStepLiteral {
   uint8_t* base = nullptr;
@@ -330,6 +478,7 @@ struct ScopedScaleStepLiteral {
   explicit ScopedScaleStepLiteral(uint8_t* mem_base) : base(mem_base) {
     if (!base || !Fix(1)) return;
     entered = true;
+    ++t_scaled_literal_depth;
     std::lock_guard<std::mutex> lock(g_step_literal_mutex);
     if (g_step_literal_refcount++ == 0) {
 #if defined(_WIN32)
@@ -361,11 +510,14 @@ struct ScopedScaleStepLiteral {
   }
   ~ScopedScaleStepLiteral() {
     if (!entered) return;
-    std::lock_guard<std::mutex> lock(g_step_literal_mutex);
-    if (--g_step_literal_refcount == 0) {
-      REX_STORE_U32(kStepLiteralAddr, g_step_literal_orig_bits);
-      REX_STORE_U32(kAltStepLiteralAddr, g_alt_step_literal_orig_bits);
+    {
+      std::lock_guard<std::mutex> lock(g_step_literal_mutex);
+      if (--g_step_literal_refcount == 0) {
+        REX_STORE_U32(kStepLiteralAddr, g_step_literal_orig_bits);
+        REX_STORE_U32(kAltStepLiteralAddr, g_alt_step_literal_orig_bits);
+      }
     }
+    --t_scaled_literal_depth;
   }
 };
 }  // namespace
@@ -376,11 +528,13 @@ namespace {
 enum DiagFn : int {
   kDiag825E70E8, kDiag825E3CC8, kDiag825E46E0, kDiag82292300, kDiag822902E8, kDiag82293230,
   kDiag82586FF0, kDiag8270A708, kDiag82309E20, kDiag827245A8, kDiag822A01E0, kDiag8292C5B8,
+  kDiag825EB2A0, kDiag825EB2A0Repath, kDiag825EBE20,
   kDiagFnCount
 };
 constexpr const char* kDiagFnNames[kDiagFnCount] = {
   "825E70E8", "825E3CC8", "825E46E0", "82292300", "822902E8", "82293230",
-  "82586FF0", "8270A708", "82309E20", "827245A8", "822A01E0", "8292C5B8"};
+  "82586FF0", "8270A708", "82309E20", "827245A8", "822A01E0", "8292C5B8",
+  "825EB2A0", "825EB2A0_rp", "825EBE20"};
 std::atomic<uint32_t> g_diag_fn_calls[kDiagFnCount];
 std::atomic<uint32_t> g_diag_fn_frames{0};
 void DiagFnCall(int fn) {
@@ -406,17 +560,133 @@ void ReportDiagHighFpsFns() {
 }
 }  // namespace crackdown2
 
-REX_HOOK_RAW(sub_82586FF0) { DiagFnCall(kDiag82586FF0); __imp__sub_82586FF0(ctx, base); }
-REX_HOOK_RAW(sub_8270A708) { DiagFnCall(kDiag8270A708); __imp__sub_8270A708(ctx, base); }
-REX_HOOK_RAW(sub_82309E20) { DiagFnCall(kDiag82309E20); __imp__sub_82309E20(ctx, base); }
+REX_HOOK_RAW(sub_82586FF0) {
+  DiagFnCall(kDiag82586FF0);
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_82586FF0(ctx, base);
+}
+REX_HOOK_RAW(sub_8270A708) {
+  DiagFnCall(kDiag8270A708);
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_8270A708(ctx, base);
+}
+REX_HOOK_RAW(sub_82309E20) {
+  DiagFnCall(kDiag82309E20);
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_82309E20(ctx, base);
+}
 REX_HOOK_RAW(sub_827245A8) { DiagFnCall(kDiag827245A8); __imp__sub_827245A8(ctx, base); }
-REX_HOOK_RAW(sub_822A01E0) { DiagFnCall(kDiag822A01E0); __imp__sub_822A01E0(ctx, base); }
+REX_HOOK_RAW(sub_822A01E0) {
+  DiagFnCall(kDiag822A01E0);
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_822A01E0(ctx, base);
+}
+REX_HOOK_RAW(sub_823C2270) {
+  ScopedScaleStepLiteral guard(base);
+  __imp__sub_823C2270(ctx, base);
+}
 REX_HOOK_RAW(sub_8292C5B8) { DiagFnCall(kDiag8292C5B8); __imp__sub_8292C5B8(ctx, base); }
 
 REX_HOOK_RAW(sub_825E70E8) {
   DiagFnCall(kDiag825E70E8);
-  ScopedScaleStepLiteral guard(base);
-  __imp__sub_825E70E8(ctx, base);
+  LogCrowdSteeringLiteralsOnce(base);
+  if (!base || !Fix(1)) {
+    __imp__sub_825E70E8(ctx, base);
+    return;
+  }
+  // Replacement with fractional u16 carry accumulator so high-FPS steps with delta_f < 1.0
+  // don't truncate to 0 and stall distant crowd NPCs on long spline edges.
+  const uint32_t npc = ctx.r3.u32;
+  const uint32_t node = npc ? REX_LOAD_U32(npc + 68u) : 0u;
+  if (!node) return;
+  const uint32_t one_bits = REX_LOAD_U32(kCrowdOneAddr);
+  const uint32_t zero_bits = REX_LOAD_U32(kCrowdZeroAddr);
+  const uint16_t cur = REX_LOAD_U16(node + 28u);
+  if (cur == 0xFFFFu) {
+    {
+      std::lock_guard<std::mutex> lock(g_spline_carry_mutex);
+      g_spline_carry.erase(node);
+    }
+    REX_STORE_U32(npc + 156u, one_bits);
+    return;
+  }
+  const uint8_t flags = REX_LOAD_U8(node + 30u);
+  const uint32_t mgr = REX_LOAD_U32(kCrowdEdgeMgrAddr);
+  float seg_len = 0.0f;
+  bool valid = false;
+  bool forward = false;
+  if (flags & 1u) {
+    seg_len = std::bit_cast<float>(REX_LOAD_U32(mgr + 84u));
+    forward = true;
+    valid = true;
+  } else if (flags & 0x10u) {
+    seg_len = std::bit_cast<float>(REX_LOAD_U32(mgr + 88u));
+    forward = false;
+    valid = true;
+  }
+  if (!valid) {
+    {
+      std::lock_guard<std::mutex> lock(g_spline_carry_mutex);
+      g_spline_carry.erase(node);
+    }
+    REX_STORE_U16(node + 28u, 0xFFFFu);
+    REX_STORE_U32(npc + 156u, one_bits);
+    return;
+  }
+  const float one = std::bit_cast<float>(one_bits);
+  const float ms_mul = std::bit_cast<float>(REX_LOAD_U32(kCrowdMsMulAddr));
+  const float u16_max = std::bit_cast<float>(REX_LOAD_U32(kCrowdU16MaxAddr));
+  const float u16_inv = std::bit_cast<float>(REX_LOAD_U32(kCrowdU16InvAddr));
+  const float step_s = (1.0f / 30.0f) * StepScale();
+  const float delta_f = (((one / seg_len) * step_s) * ms_mul) * u16_max;
+  uint32_t step = 0u;
+  if (std::isfinite(delta_f) && delta_f >= 0.0f) {
+    std::lock_guard<std::mutex> lock(g_spline_carry_mutex);
+    if (g_spline_carry.size() > 4096u) g_spline_carry.clear();
+    auto& e = g_spline_carry[node];
+    if (e.last_cur != cur || e.forward != forward) {
+      e.carry = 0.0;
+      e.last_cur = cur;
+      e.forward = forward;
+    }
+    e.carry += static_cast<double>(delta_f);
+    double whole = std::floor(e.carry);
+    if (whole > 65535.0) whole = 65535.0;
+    step = static_cast<uint32_t>(whole);
+    e.carry -= static_cast<double>(step);
+    if (forward) {
+      const uint32_t next = static_cast<uint32_t>(cur) + step;
+      if (next > 65534u) {
+        g_spline_carry.erase(node);
+        REX_STORE_U32(npc + 156u, one_bits);
+        REX_STORE_U16(node + 28u, 0xFFFFu);
+        return;
+      }
+      const uint16_t new_cur = static_cast<uint16_t>(next);
+      e.last_cur = new_cur;
+      REX_STORE_U16(node + 28u, new_cur);
+      const float frac = static_cast<float>(static_cast<int32_t>(new_cur)) * u16_inv;
+      REX_STORE_U32(npc + 156u, std::bit_cast<uint32_t>(frac));
+      return;
+    } else {
+      const int32_t next = static_cast<int32_t>(cur) - static_cast<int32_t>(step);
+      if (next < 0) {
+        g_spline_carry.erase(node);
+        REX_STORE_U32(npc + 156u, zero_bits);
+        REX_STORE_U16(node + 28u, 0xFFFFu);
+        return;
+      }
+      const uint16_t new_cur = static_cast<uint16_t>(next);
+      e.last_cur = new_cur;
+      REX_STORE_U16(node + 28u, new_cur);
+      const float frac = static_cast<float>(static_cast<int32_t>(new_cur)) * u16_inv;
+      REX_STORE_U32(npc + 156u, std::bit_cast<uint32_t>(frac));
+      return;
+    }
+  }
+  REX_STORE_U16(node + 28u, cur);
+  const float frac = static_cast<float>(static_cast<int32_t>(cur)) * u16_inv;
+  REX_STORE_U32(npc + 156u, std::bit_cast<uint32_t>(frac));
 }
 REX_HOOK_RAW(sub_825E3CC8) {
   DiagFnCall(kDiag825E3CC8);
@@ -435,13 +705,91 @@ REX_HOOK_RAW(sub_82292300) {
 }
 REX_HOOK_RAW(sub_822902E8) {
   DiagFnCall(kDiag822902E8);
+  // Re-blend npc+32 facing vector written by sub_82293230 (which uses pooled 0.40f at 0x82112710,
+  // shared with a speed clamp so we cannot mutate 0x82112710 directly) before sub_822902E8 reads it.
+  if (base && Fix(1) && t_crowd_prev_fwd && uint32_t(ctx.lr) == kCrowdUpdateCallLr) {
+    const float scale = StepScale();
+    const uint32_t npc = ctx.r4.u32;
+    if (npc && scale > 0.0f && scale < 1.0f) {
+      auto it = t_crowd_prev_fwd->find(npc);
+      if (it != t_crowd_prev_fwd->end()) {
+        const float alpha = std::bit_cast<float>(REX_LOAD_U32(kCrowdFwdBlendAddr));
+        if (alpha > 0.0f && alpha < 1.0f) {
+          const auto& prev = it->second;
+          const float nx = std::bit_cast<float>(REX_LOAD_U32(npc + 32u));
+          const float ny = std::bit_cast<float>(REX_LOAD_U32(npc + 36u));
+          const float nz = std::bit_cast<float>(REX_LOAD_U32(npc + 40u));
+          const float dx = nx - prev[0];
+          const float dy = ny - prev[1];
+          const float dz = nz - prev[2];
+          if (dx * dx + dy * dy + dz * dz > 1e-10f) {
+            const float k = std::clamp((1.0f - std::pow(1.0f - alpha, scale)) / alpha, 0.0f, 1.0f);
+            const float bx = prev[0] + dx * k;
+            const float by = prev[1] + dy * k;
+            const float bz = prev[2] + dz * k;
+            const float len_sq = bx * bx + by * by + bz * bz;
+            if (len_sq > 1e-8f && std::isfinite(len_sq)) {
+              const float inv_len = 1.0f / std::sqrt(len_sq);
+              REX_STORE_U32(npc + 32u, std::bit_cast<uint32_t>(bx * inv_len));
+              REX_STORE_U32(npc + 36u, std::bit_cast<uint32_t>(by * inv_len));
+              REX_STORE_U32(npc + 40u, std::bit_cast<uint32_t>(bz * inv_len));
+            }
+          }
+        }
+      }
+    }
+  }
   ScopedScaleStepLiteral guard(base);
+  ScopedScaleNudge nudge_guard(base);
   __imp__sub_822902E8(ctx, base);
 }
 REX_HOOK_RAW(sub_82293230) {
   DiagFnCall(kDiag82293230);
+  LogCrowdSteeringLiteralsOnce(base);
+  const float scale = StepScale();
+  ScopedCrowdPrevFwd fwd_guard(base, Fix(1) && scale > 0.0f && scale < 1.0f);
   ScopedScaleStepLiteral guard(base);
+  ScopedScaleVelBlend vel_guard(base);
   __imp__sub_82293230(ctx, base);
+}
+
+// High-FPS fix for active/fleeing crowd NPC countdown ent+648 (sub_825EBE20 + sub_825EB2A0):
+// - sub_825EBE20 divides remaining distance by ([npc+76] * [npc+72]) where [npc+72] is scaled
+//   by StepScale(), so ent+648 became 1/StepScale() (~4-6x) larger and swung wildly with dt jitter.
+// - sub_825EB2A0 compares new_648 against prev_648 + 10 (hardcoded 30 Hz frames) and forces an
+//   immediate re-path (r28 = 1) when new_648 > prev_648 + 10, then decrements ent+648 by 1 per frame
+//   and compares against byte threshold ent+942.
+// Normalize ent+648 back to 30 Hz frames right after sub_825EBE20 computes it, and hold its
+// per-frame -1 decrement in sub_825EB2A0 on non-30 Hz frames.
+REX_HOOK_RAW(sub_825EBE20) {
+  DiagFnCall(kDiag825EBE20);
+  const uint32_t ent = ctx.r4.u32;
+  __imp__sub_825EBE20(ctx, base);
+  if (!base || !Fix(1) || !ent) return;
+  const float scale = StepScale();
+  if (!(scale > 0.0f && scale < 1.0f)) return;
+  const int32_t rendered = static_cast<int32_t>(REX_LOAD_U32(ent + 648u));
+  if (rendered > 1 && rendered < 1000000) {
+    const int32_t f30 = std::max<int32_t>(1, static_cast<int32_t>(std::lround(double(rendered) * double(scale))));
+    REX_STORE_U32(ent + 648u, static_cast<uint32_t>(f30));
+  }
+}
+
+REX_HOOK_RAW(sub_825EB2A0) {
+  DiagFnCall(kDiag825EB2A0);
+  const uint32_t ent = ctx.r3.u32;
+  const bool active = base && Fix(1) && ent != 0u;
+  const int32_t prev_648 = active ? static_cast<int32_t>(REX_LOAD_U32(ent + 648u)) : 0;
+  const bool hold = active && !ClimbTick30Hz() && prev_648 > 0;
+  __imp__sub_825EB2A0(ctx, base);
+  if (!active) return;
+  const int32_t after_648 = static_cast<int32_t>(REX_LOAD_U32(ent + 648u));
+  if (after_648 <= 0 || after_648 > prev_648) {
+    DiagFnCall(kDiag825EB2A0Repath);
+  }
+  if (hold && after_648 == prev_648 - 1) {
+    REX_STORE_U32(ent + 648u, static_cast<uint32_t>(prev_648));
+  }
 }
 
 // High-FPS climbing & geometry-edge traversal fixes (Fix(7)):
@@ -623,5 +971,15 @@ REX_HOOK_RAW(sub_825A4BA8) {
   __imp__sub_825A4BA8(ctx, base);
   if (hold && prev_3148 < 3u && REX_LOAD_U8(ctrl + 3148u) == uint8_t(prev_3148 + 1u)) {
     REX_STORE_U8(ctrl + 3148u, prev_3148);
+  }
+}
+
+REX_HOOK_RAW(sub_825A5DD8) {
+  const uint32_t ctrl = ctx.r3.u32;
+  const bool hold = base && Fix(7) && !ClimbTick30Hz() && ctrl != 0u;
+  const uint8_t prev_3155 = hold ? REX_LOAD_U8(ctrl + 3155u) : 0u;
+  __imp__sub_825A5DD8(ctx, base);
+  if (hold && prev_3155 < 255u && REX_LOAD_U8(ctrl + 3155u) == uint8_t(prev_3155 + 1u)) {
+    REX_STORE_U8(ctrl + 3155u, prev_3155);
   }
 }

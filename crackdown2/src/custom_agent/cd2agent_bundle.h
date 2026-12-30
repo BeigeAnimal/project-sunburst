@@ -241,6 +241,9 @@ struct Cd2AgentSummary {
   uint32_t fallback_argb = 0xFF273B61u;
   uint64_t file_size = 0;
   bool allow_p2p_share = true;
+  uint32_t thumb_width = 0;
+  uint32_t thumb_height = 0;
+  std::vector<uint8_t> thumb_rgba;
 };
 
 bool ComputeSha256Raw(const uint8_t* data, size_t size, uint8_t out_hash[32]);

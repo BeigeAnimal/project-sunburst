@@ -26,11 +26,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <numeric>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include "cd2_log.h"
 #include <rex/app/app.h>
@@ -228,7 +231,7 @@ struct GuestUiStrings {
   uint32_t dist_desc = 0;
   uint32_t shadow_labels[5]{};
   uint32_t shadow_desc = 0;
-  uint32_t shadow_dist_labels[5]{};
+  uint32_t shadow_dist_labels[crackdown2::renderer::NativeD3DDevice::kShadowDistPresetCount]{};
   uint32_t shadow_dist_desc = 0;
   uint32_t aniso_labels[5]{};
   uint32_t aniso_desc = 0;
@@ -296,10 +299,13 @@ struct GuestUiStrings {
   uint32_t kbm_reset_label = 0;
   uint32_t kbm_reset_desc = 0;
 
-  // Pause Menu Save & Close strings
+  // Pause Menu Save & Close strings (plus KTTC / quit-only Close strings)
   uint32_t save_close_label = 0;
   uint32_t save_close_desc = 0;
   uint32_t save_close_prompt = 0;
+  uint32_t close_label = 0;
+  uint32_t close_desc = 0;
+  uint32_t close_prompt = 0;
   uint32_t save_close_yes = 0;
   uint32_t save_close_no = 0;
   uint32_t main_menu_exit_label = 0;
@@ -427,12 +433,13 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.shadow_labels[3] = AllocUtf16BE("SHADOWS: 3X");
   s_strs.shadow_labels[4] = AllocUtf16BE("SHADOWS: 4X");
   s_strs.shadow_desc = AllocUtf16BE("CHANGE SHADOW MAP RESOLUTION");
-  s_strs.shadow_dist_labels[0] = AllocUtf16BE("SHADOW DIST: 1X");
-  s_strs.shadow_dist_labels[1] = AllocUtf16BE("SHADOW DIST: 1.5X");
-  s_strs.shadow_dist_labels[2] = AllocUtf16BE("SHADOW DIST: 2X");
-  s_strs.shadow_dist_labels[3] = AllocUtf16BE("SHADOW DIST: 3X");
-  s_strs.shadow_dist_labels[4] = AllocUtf16BE("SHADOW DIST: 4X");
-  s_strs.shadow_dist_desc = AllocUtf16BE("CHANGE SUN SHADOW CASCADE DISTANCE");
+  s_strs.shadow_dist_labels[0] = AllocUtf16BE("SHADOW DIST: AUTO");
+  s_strs.shadow_dist_labels[1] = AllocUtf16BE("SHADOW DIST: 1X");
+  s_strs.shadow_dist_labels[2] = AllocUtf16BE("SHADOW DIST: 1.5X");
+  s_strs.shadow_dist_labels[3] = AllocUtf16BE("SHADOW DIST: 2X");
+  s_strs.shadow_dist_labels[4] = AllocUtf16BE("SHADOW DIST: 3X");
+  s_strs.shadow_dist_labels[5] = AllocUtf16BE("SHADOW DIST: 4X");
+  s_strs.shadow_dist_desc = AllocUtf16BE("SUN SHADOW DISTANCE (AUTO MATCHES DRAW DIST)");
   s_strs.aniso_labels[0] = AllocUtf16BE("ANISO: XBOX");
   s_strs.aniso_labels[1] = AllocUtf16BE("ANISO: 2X");
   s_strs.aniso_labels[2] = AllocUtf16BE("ANISO: 4X");
@@ -549,6 +556,9 @@ GuestUiStrings& GetGuestUiStrings() {
   s_strs.save_close_label = AllocUtf16BE("SAVE AND CLOSE");
   s_strs.save_close_desc = AllocUtf16BE("SAVES AND CLOSES THE GAME TO DESKTOP");
   s_strs.save_close_prompt = AllocUtf16BE("SAVE PROGRESS AND CLOSE THE GAME?");
+  s_strs.close_label = AllocUtf16BE("CLOSE");
+  s_strs.close_desc = AllocUtf16BE("CLOSES THE GAME TO DESKTOP");
+  s_strs.close_prompt = AllocUtf16BE("CLOSE THE GAME?");
   s_strs.save_close_yes = AllocUtf16BE("YES");
   s_strs.save_close_no = AllocUtf16BE("NO");
   s_strs.main_menu_exit_label = AllocUtf16BE("EXIT");
@@ -1766,38 +1776,277 @@ REX_HOOK_RAW(sub_828F0CE8) {
   ctx.lr = saved_lr;
 }
 
+namespace {
+std::mutex g_lod_scale_mutex;
+uint32_t g_lod_scale_active = 0u;
+uint32_t g_lod_scale_orig_bits = 0u;
+uint32_t g_lod_scale_scaled_bits = 0u;
+float g_lod_scale_orig = 1.0f;
+
+float GetUnscaledLodScale() {
+  std::lock_guard<std::mutex> lock(g_lod_scale_mutex);
+  if (g_lod_scale_active > 0u) return g_lod_scale_orig;
+  return LoadFloat(kGuestLodScaleAddr);
+}
+}  // namespace
+
 // sub_8266C5C8: Per-frame world cLODClump batch LOD & draw-distance evaluator.
 // Divides g_LodDistanceScale (0x8309CF18) by the live Render Distance multiplier so all
 // world buildings, props, vehicles, and characters switch LODs & fade out at 1x..8x distance.
+// Guard entry/exit with a refcount mutex (never held across __imp__sub_8266C5C8) so overlapping
+// callers cannot double-divide or leave 0x8309CF18 corrupted.
 REX_HOOK_RAW(sub_8266C5C8) {
+  const uint32_t cam_ptr = ctx.r3.u32;
+  const uint32_t batch_vec = ctx.r4.u32;
+  const uint32_t orig_r1 = ctx.r1.u32;
+  const uint64_t orig_lr = ctx.lr;
   const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  bool entered = false;
   if (mult > 1.0f) {
-    const float orig = LoadFloat(kGuestLodScaleAddr);
-    static std::atomic<float> s_logged_mult{1.0f};
-    if (s_logged_mult.load(std::memory_order_relaxed) != mult) {
-      s_logged_mult.store(mult, std::memory_order_relaxed);
-      REXLOG_INFO("RenderDistance: sub_8266C5C8 active mult={:.1f}x (lodScale {:.3f} -> {:.4f})",
-                  mult, orig, orig / mult);
+    float orig_log = 0.0f;
+    float scaled_log = 0.0f;
+    {
+      std::lock_guard<std::mutex> lock(g_lod_scale_mutex);
+      if (g_lod_scale_active == 0u) {
+        const uint32_t orig_bits = Load32(kGuestLodScaleAddr);
+        float orig = 0.0f;
+        std::memcpy(&orig, &orig_bits, sizeof(orig));
+        if (std::isfinite(orig) && orig > 0.0f) {
+          const float scaled = orig / mult;
+          uint32_t scaled_bits = 0u;
+          std::memcpy(&scaled_bits, &scaled, sizeof(scaled_bits));
+          g_lod_scale_orig = orig;
+          g_lod_scale_orig_bits = orig_bits;
+          g_lod_scale_scaled_bits = scaled_bits;
+          Store32(kGuestLodScaleAddr, scaled_bits);
+          g_lod_scale_active = 1u;
+          entered = true;
+          orig_log = orig;
+          scaled_log = scaled;
+        }
+      } else {
+        const uint32_t cur_bits = Load32(kGuestLodScaleAddr);
+        if (cur_bits != g_lod_scale_scaled_bits) {
+          float cur = 0.0f;
+          std::memcpy(&cur, &cur_bits, sizeof(cur));
+          if (std::isfinite(cur) && cur > 0.0f) {
+            const float scaled = cur / mult;
+            uint32_t scaled_bits = 0u;
+            std::memcpy(&scaled_bits, &scaled, sizeof(scaled_bits));
+            g_lod_scale_orig = cur;
+            g_lod_scale_orig_bits = cur_bits;
+            g_lod_scale_scaled_bits = scaled_bits;
+            Store32(kGuestLodScaleAddr, scaled_bits);
+          }
+        }
+        ++g_lod_scale_active;
+        entered = true;
+        orig_log = g_lod_scale_orig;
+        scaled_log = g_lod_scale_orig / mult;
+      }
     }
-    StoreFloat(kGuestLodScaleAddr, orig / mult);
-    __imp__sub_8266C5C8(ctx, base);
-    StoreFloat(kGuestLodScaleAddr, orig);
-    return;
+
+    if (entered) {
+      static std::atomic<float> s_logged_mult{1.0f};
+      if (s_logged_mult.load(std::memory_order_relaxed) != mult) {
+        s_logged_mult.store(mult, std::memory_order_relaxed);
+        REXLOG_INFO("RenderDistance: sub_8266C5C8 active mult={:.1f}x (lodScale {:.3f} -> {:.4f})",
+                    mult, orig_log, scaled_log);
+      }
+    }
   }
+
   __imp__sub_8266C5C8(ctx, base);
+
+  // One-shot diagnostic of the 5 vanilla cLODClump obj_type threshold rows ([0x83800D24]+32..128).
+  static std::atomic<bool> s_logged_lod_tbl{false};
+  if (!s_logged_lod_tbl.load(std::memory_order_relaxed)) {
+    const uint32_t lod_mgr = Load32(0x83800D24u);
+    if (lod_mgr && GuestAt(lod_mgr + 132u)) {
+      s_logged_lod_tbl.store(true, std::memory_order_relaxed);
+      for (uint32_t t = 0; t < 5u; ++t) {
+        const uint32_t row = lod_mgr + 32u + t * 20u;
+        REXLOG_INFO("RenderDistance: lodTable type={} d=[{:.1f}, {:.1f}, {:.1f}, {:.1f}] band={:.1f}",
+                    t, LoadFloat(row + 0u), LoadFloat(row + 4u), LoadFloat(row + 8u),
+                    LoadFloat(row + 12u), LoadFloat(row + 16u));
+      }
+    }
+  }
+
+  // Upgrade obj_type==1 proxy clumps locked to LOD2 by sub_82807FC8 (+217 = 2) when Render
+  // Distance > 1.0x, using the game's own sub_8266C988 AABB distance check with g_LodDistanceScale
+  // still divided by `mult`. Only ever upgrades to a finer available LOD (never downgrades/culls),
+  // and leaves blend_a untouched so fade-in/out opacity from loc_8266C740 stays intact.
+  //
+  // Also eliminate two-LOD overlapping crossfade z-fighting: when sub_8266C5C8 writes two
+  // different active LODs with non-zero blend weights (e.g. opaque float3 LOD0 + alpha-fading
+  // quantized USHORT4N LOD1, confirmed as the dark triangular wedge in sahadsda-frame2137.rdc
+  // event 14225 vs 9402), snap to the dominant LOD using the native single-LOD encoding
+  // (blend_a=total, blend_b=0, matching sub_8266C5C8 loc_8266C6B4). Writing blend_b = blend_a
+  // caused sub_82669528 to miss the loc_826696F8 fast path (f0 == 1.0 && f31 == 0.0) and hit
+  // loc_82669924 (f0 == f31), skipping the OPAQ pass (COLORWRITEENABLE=0xF) and drawing solid
+  // walls in the ALPH pass (COLORWRITEENABLE=0x7) so background rt_6958.a outlines ghosted
+  // through them in pass 18212 (confirmed in sdad-frame5052.rdc events 17369 & 17498).
+  // At mult > 1.0x, break ties in favor of the higher-detail LOD (smaller index) so detail holds
+  // across the stretched transition band instead of popping down halfway through.
+  if (batch_vec && GuestAt(batch_vec + 16u)) {
+    const uint32_t frame_idx = Load32(0x8309CF28u);
+    const uint32_t batch_end = Load32(batch_vec);
+    const uint32_t batch_beg = batch_vec + 16u;
+    if (frame_idx < 2u && batch_end >= batch_beg) {
+      const uint32_t obj_count = (batch_end - batch_beg) / 4u;
+      const uint32_t slot_off = frame_idx * 800u;
+      if (obj_count <= 16384u && GuestAt(batch_beg + obj_count * 4u)) {
+        const uint32_t scratch = (orig_r1 > 256u) ? ((orig_r1 - 96u) & ~0xFu) : 0u;
+        for (uint32_t i = 0; i < obj_count; ++i) {
+          const uint32_t obj = Load32(batch_beg + i * 4u);
+          if (!obj || !GuestAt(obj + slot_off + 232u)) continue;
+          if (Load8(obj + slot_off + 201u) == 0u) continue;
+          const uint32_t r30 = obj + slot_off + 128u;
+          uint8_t lod_a = Load8(r30 + 76u);
+          uint8_t lod_b = Load8(r30 + 77u);
+          const uint8_t blend_a = Load8(r30 + 78u);
+          const uint8_t blend_b = Load8(r30 + 79u);
+          const bool is_type1 = (Load32(obj + 16u) == 1u);
+
+          if (entered && cam_ptr && scratch && is_type1 &&
+              static_cast<int8_t>(lod_a) > 0 && lod_a == lod_b &&
+              Load32(r30 + 100u) != 0u) {
+            const uint8_t lod_avail = Load8(r30 + 74u);
+            if ((lod_avail & ((1u << lod_a) - 1u)) != 0u) {
+              const uint32_t out_a_va = scratch + 16u;
+              const uint32_t out_b_va = scratch + 20u;
+              const uint32_t out_t_va = scratch + 24u;
+              Store32(out_a_va, 0xFFFFFFFFu);
+              Store32(out_b_va, 0xFFFFFFFFu);
+              Store32(out_t_va, 0u);
+              ctx.r1.u32 = scratch;
+              ctx.r3.u64 = cam_ptr;
+              ctx.r4.u64 = obj;
+              ctx.r5.u64 = out_a_va;
+              ctx.r6.u64 = out_b_va;
+              ctx.r7.u64 = out_t_va;
+              sub_8266C988(ctx, base);
+              ctx.r1.u32 = orig_r1;
+              ctx.lr = orig_lr;
+              const int32_t eval_a = static_cast<int32_t>(Load32(out_a_va));
+              if (eval_a >= 0 && eval_a < static_cast<int32_t>(lod_a)) {
+                lod_a = static_cast<uint8_t>(eval_a);
+                lod_b = lod_a;
+                Store8(r30 + 76u, lod_a);
+                Store8(r30 + 77u, lod_b);
+                Store8(r30 + 79u, 0u);
+              }
+            }
+          }
+
+          if (static_cast<int8_t>(lod_a) >= 0 && static_cast<int8_t>(lod_b) >= 0 &&
+              lod_a != lod_b && blend_a > 0u && blend_b > 0u) {
+            const bool pick_a = (mult > 1.0f)
+                                    ? ((lod_a != lod_b) ? (lod_a < lod_b) : (blend_a >= blend_b))
+                                    : (blend_a >= blend_b);
+            const uint8_t winner = pick_a ? lod_a : lod_b;
+            const uint8_t total_b = static_cast<uint8_t>(
+                std::min<uint32_t>(255u, static_cast<uint32_t>(blend_a) + static_cast<uint32_t>(blend_b)));
+            Store8(r30 + 76u, winner);
+            Store8(r30 + 77u, winner);
+            Store8(r30 + 78u, total_b);
+            Store8(r30 + 79u, 0u);
+          } else if (static_cast<int8_t>(lod_a) >= 0 && lod_a == lod_b &&
+                     blend_a == 255u && blend_b == 255u) {
+            Store8(r30 + 79u, 0u);
+          }
+        }
+      }
+    }
+  }
+
+  if (entered) {
+    bool race_seen = false;
+    float expected_f = 0.0f;
+    float after_f = 0.0f;
+    {
+      std::lock_guard<std::mutex> lock(g_lod_scale_mutex);
+      const uint32_t after_bits = Load32(kGuestLodScaleAddr);
+      if (after_bits != g_lod_scale_scaled_bits) {
+        race_seen = true;
+        expected_f = g_lod_scale_orig / mult;
+        std::memcpy(&after_f, &after_bits, sizeof(after_f));
+      }
+      if (--g_lod_scale_active == 0u && after_bits == g_lod_scale_scaled_bits) {
+        Store32(kGuestLodScaleAddr, g_lod_scale_orig_bits);
+      }
+    }
+    if (race_seen) {
+      static std::atomic<int> s_lod_race_warn{0};
+      if (s_lod_race_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
+        REXLOG_WARN("RenderDistance: 0x8309CF18 modified during sub_8266C5C8 ({:.4f} -> {:.4f})",
+                    expected_f, after_f);
+      }
+    }
+  }
 }
 
-// sub_823D75A8: Secondary world distance-fade evaluator reading g_LodDistanceScale (0x8309CF18).
+// sub_823D75A8(table, pos): Secondary world distance-fade evaluator (sole caller sub_82650A58).
+// Computes a [0, 1] fade from the nearest 2D XZ entry in table+96 (stride 144, count u8 at +296)
+// using a hard-coded 150.0m outer cutoff at 0x830AC620. Evaluate natively at mult > 1.0x so the
+// outer cutoff scales linearly with Render Distance without mutating 0x8309CF18 or 0x830AC620.
 REX_HOOK_RAW(sub_823D75A8) {
   const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
-  if (mult > 1.0f) {
-    const float orig = LoadFloat(kGuestLodScaleAddr);
-    StoreFloat(kGuestLodScaleAddr, orig / mult);
+  const uint32_t tbl = ctx.r3.u32;
+  const uint32_t pos = ctx.r4.u32;
+  if (mult <= 1.0f || !base || !tbl || !pos) {
     __imp__sub_823D75A8(ctx, base);
-    StoreFloat(kGuestLodScaleAddr, orig);
     return;
   }
-  __imp__sub_823D75A8(ctx, base);
+
+  const float g_lod = GetUnscaledLodScale();
+  const float c = LoadFloat(0x821149A4u);
+  const float outer = LoadFloat(0x830AC620u);
+  const float one = LoadFloat(0x8208E84Cu);
+  const float zero = LoadFloat(0x820F7680u);
+  const float outer_s = outer * mult;
+  const float outer_sq = outer_s * outer_s;
+  const float band_w_orig = (g_lod * g_lod) * c;
+  const float band_w = band_w_orig * mult;
+  const float inner = outer_s - band_w;
+  const float denom = outer_sq - inner * inner;
+  const uint32_t count = Load8(tbl + 296u);
+  if (!(outer_s > 0.0f && std::isfinite(outer_sq) && denom > 0.0f && std::isfinite(denom) &&
+        std::isfinite(one) && std::isfinite(zero)) ||
+      !GuestAt(pos + 12u) || (count > 0u && !GuestAt(tbl + 96u + (count - 1u) * 144u + 12u))) {
+    __imp__sub_823D75A8(ctx, base);
+    return;
+  }
+
+  const float px = LoadFloat(pos + 0u);
+  const float pz = LoadFloat(pos + 8u);
+  float min_d2 = outer_sq;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t entry = tbl + 96u + i * 144u;
+    const float dx = px - LoadFloat(entry + 0u);
+    const float dz = pz - LoadFloat(entry + 8u);
+    const float d2 = dx * dx + dz * dz;
+    if (d2 < min_d2) min_d2 = d2;
+  }
+
+  float t = (outer_sq - min_d2) * (one / denom);
+  if (!std::isfinite(t) || t < zero) {
+    t = zero;
+  } else if (t > one) {
+    t = one;
+  }
+
+  static std::atomic<float> s_logged_fade_mult{1.0f};
+  if (s_logged_fade_mult.load(std::memory_order_relaxed) != mult) {
+    s_logged_fade_mult.store(mult, std::memory_order_relaxed);
+    REXLOG_INFO(
+        "RenderDistance: sub_823D75A8 active mult={:.1f}x (outer {:.1f}->{:.1f}, "
+        "band {:.2f}->{:.2f}, g_lod={:.3f}, c={:.3f}, one={:.2f}, zero={:.2f}, count={})",
+        mult, outer, outer_s, band_w_orig, band_w, g_lod, c, one, zero, count);
+  }
+
+  ctx.f1.f64 = static_cast<double>(t);
 }
 
 // sub_82710D28: Orb / collectable per-entity visibility radius check (*(float*)(this + 328)).
@@ -1816,32 +2065,789 @@ REX_HOOK_RAW(sub_82710D28) {
   __imp__sub_82710D28(ctx, base);
 }
 
-// sub_828094D8(zone, ..., float dist, bool is_render_dist):
-// Updates each cZone's stream distance (zone + 612) and render/activation distance (zone + 616).
-// Dividing dist by mult preserves relative zone priority while keeping distant zones (and their
-// orbs, enemies, and props) streamed in & active up to 2x..8x further away.
-REX_HOOK_RAW(sub_828094D8) {
-  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
-  if (mult > 1.0f && ctx.f1.f64 > 0.0) {
-    static std::atomic<float> s_logged_zone_mult{1.0f};
-    if (s_logged_zone_mult.load(std::memory_order_relaxed) != mult) {
-      s_logged_zone_mult.store(mult, std::memory_order_relaxed);
-      REXLOG_INFO("RenderDistance: cZone streaming hook sub_828094D8 active mult={:.1f}x", mult);
-    }
-    ctx.f1.f64 /= static_cast<double>(mult);
+namespace {
+constexpr uint32_t kZonePoolKeyAddrs[3] = {
+    0x82155734u,  // -> zm + 4480 (active loaded list zm + 2480 cap in sub_82212960)
+    0x8215576Cu,  // -> zm + 4484 ("Ren_" render zone list zm + 2160 cap)
+    0x821557A4u,  // -> zm + 4488 (pre-request cap in sub_82212960 & sub_823AB9D8)
+};
+constexpr uint32_t kZonePoolZmOffsets[3] = {4480u, 4484u, 4488u};
+constexpr uint32_t kMaxRenZonePoolSlots = 12u;   // Ren_LOD3 (stays safely inside 64-byte stack array in sub_82211760)
+constexpr uint32_t kMaxLod1ZonePoolSlots = 56u;  // Ren_LOD1 (~155MB, leaves ~33MB free in 512MB physical heap)
+constexpr uint32_t kMaxPhyZonePoolSlots = 60u;   // Phy_cStaticEnvironment (virtual heap; keeps zm+4488 >= zm+4480)
+constexpr uint64_t kMaxLod1ZonePoolExtraBytes = 136ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxPhyZonePoolExtraBytes = 40ull * 1024ull * 1024ull;
+
+std::atomic<uint32_t> g_zone_pool_orig_slots[3] = {};
+std::atomic<uint32_t> g_zone_pool_slots[3] = {};
+thread_local uint32_t g_zone_pool_vas[3] = {};
+thread_local bool g_in_zone_pool_init = false;
+
+std::string ReadPoolNameAscii(uint32_t pool_va) {
+  std::string out;
+  out.reserve(24);
+  for (uint32_t i = 0; i < 24u; ++i) {
+    const uint32_t hi = Load8(pool_va + 12u + i * 2u);
+    const uint32_t lo = Load8(pool_va + 13u + i * 2u);
+    const uint32_t ch = (hi << 8) | lo;
+    if (ch == 0u) break;
+    out.push_back((ch >= 32u && ch < 127u) ? static_cast<char>(ch) : '?');
   }
-  __imp__sub_828094D8(ctx, base);
+  return out;
 }
 
-// sub_8228CA50(zone_mgr, zone, ...):
-// Also scales zone->player_dist at zone + 108 consistently with sub_828094D8.
-REX_HOOK_RAW(sub_8228CA50) {
-  const uint32_t zone = ctx.r4.u32;
-  __imp__sub_8228CA50(ctx, base);
+uint32_t GetDesiredPoolSlots(int pool_idx, uint32_t orig_slots, uint32_t alloc_slots, float mult) {
+  if (orig_slots == 0u || alloc_slots == 0u) return 0u;
+  if (mult <= 1.0f) return std::min(orig_slots, alloc_slots);  // DEFAULT (vanilla)
+  uint32_t target = alloc_slots;
+  if (pool_idx == 0) {
+    // Ren_LOD1_cStaticEnvironm: scales high-poly building coverage with Render Distance.
+    if (mult <= 2.0f) {
+      target = std::max(orig_slots, orig_slots * 2u);  // 9 -> 18
+    } else if (mult <= 4.0f) {
+      target = std::max(orig_slots, orig_slots * 4u);  // 9 -> 36
+    } else if (mult <= 6.0f) {
+      target = std::max(orig_slots, 46u);              // 9 -> 46
+    }
+  } else if (pool_idx == 2) {
+    // Phy_cStaticEnvironment: keep pre-request cap (zm+4488) at or above Ren_LOD1 (zm+4480).
+    if (mult <= 2.0f) {
+      target = std::max(orig_slots, static_cast<uint32_t>(std::ceil(static_cast<double>(orig_slots) * 1.6)));  // 18 -> 29
+    } else if (mult <= 4.0f) {
+      target = std::max(orig_slots, 44u);
+    } else if (mult <= 6.0f) {
+      target = std::max(orig_slots, 52u);
+    }
+  } else {
+    if (mult <= 2.0f) {
+      target = std::max(orig_slots, static_cast<uint32_t>(std::ceil(static_cast<double>(orig_slots) * 1.6)));
+    } else if (mult <= 4.0f) {
+      target = std::max(orig_slots, orig_slots * 2u);
+    }
+  }
+  return std::min(target, alloc_slots);
+}
+
+void ApplyDesiredMaxZones(uint32_t zm, float mult) {
+  if (!zm) return;
+  const uint32_t cur_4504 = Load32(zm + 4504u);
+  const uint32_t end_2480 = Load32(zm + 2464u);
+  const uint32_t beg_2480 = zm + 2480u;
+  const uint32_t cnt_2480 = (end_2480 >= beg_2480 && ((end_2480 - beg_2480) / 4u) <= 500u)
+                                ? ((end_2480 - beg_2480) / 4u)
+                                : 0u;
+  for (int i = 0; i < 3; ++i) {
+    const uint32_t orig = g_zone_pool_orig_slots[i].load(std::memory_order_acquire);
+    const uint32_t alloc = g_zone_pool_slots[i].load(std::memory_order_acquire);
+    if (orig == 0u || alloc == 0u) continue;
+    const uint32_t desired = GetDesiredPoolSlots(i, orig, alloc, mult);
+    const uint32_t off = kZonePoolZmOffsets[i];
+    const uint32_t cur_max = Load32(zm + off);
+    // Never shrink a live cZoneManager pool cap below active/loaded zones mid-session.
+    uint32_t next = desired;
+    if (next < cur_max && (cur_4504 > 0u || cnt_2480 > 0u)) {
+      uint32_t min_live = next;
+      if (i == 0 || i == 2) min_live = std::max(min_live, cnt_2480);
+      if (i == 1) min_live = std::max(min_live, cur_4504);
+      next = std::min(alloc, std::max(cur_max, min_live));
+    }
+    if (next > 0u && cur_max != next) {
+      Store32(zm + off, next);
+    }
+  }
+}
+}  // namespace
+
+// sub_82750828 / sub_8274FB48: expand the 3 cZoneManager streaming resource pools
+// (0x82155734 -> zm+4480, 0x8215576C "Ren_" -> zm+4484, 0x821557A4 -> zm+4488) BEFORE allocating
+// their slot backing buffers so raising zm+4480/4484/4488 never starves the pools.
+// Budget-checked per pool to stay safely inside guest RAM.
+REX_HOOK_RAW(sub_82750828) {
+  const uint64_t saved_r3 = ctx.r3.u64;
+  const uint64_t saved_lr = ctx.lr;
+  for (int i = 0; i < 3; ++i) {
+    ctx.r3.u64 = kZonePoolKeyAddrs[i];
+    sub_82750240(ctx, base);
+    g_zone_pool_vas[i] = ctx.r3.u32;
+  }
+  ctx.r3.u64 = saved_r3;
+  ctx.lr = saved_lr;
+
+  g_in_zone_pool_init = true;
+  __imp__sub_82750828(ctx, base);
+  g_in_zone_pool_init = false;
+  for (int i = 0; i < 3; ++i) g_zone_pool_vas[i] = 0u;
+}
+
+REX_HOOK_RAW(sub_8274FB48) {
+  const uint32_t pool_va = ctx.r3.u32;
+  const uint32_t orig_slots = ctx.r4.u32;
+  if (!g_in_zone_pool_init) {
+    __imp__sub_8274FB48(ctx, base);
+    return;
+  }
+
+  int pool_idx = -1;
+  for (int i = 0; i < 3; ++i) {
+    if (g_zone_pool_vas[i] != 0u && pool_va == g_zone_pool_vas[i]) {
+      pool_idx = i;
+      break;
+    }
+  }
+
+  const uint32_t slot_bytes = Load32(pool_va + 8u);
+  uint32_t target_slots = orig_slots;
+  if (pool_idx == 1) {
+    if (orig_slots > 0u && orig_slots < kMaxRenZonePoolSlots && slot_bytes > 0u) {
+      if (slot_bytes <= 12u * 1024u * 1024u) {
+        target_slots = kMaxRenZonePoolSlots;
+      } else if (slot_bytes <= 20u * 1024u * 1024u) {
+        target_slots = std::max(orig_slots, 8u);
+      } else if (slot_bytes <= 32u * 1024u * 1024u) {
+        target_slots = std::max(orig_slots, 6u);
+      }
+    }
+  } else if ((pool_idx == 0 || pool_idx == 2) && orig_slots > 0u && slot_bytes > 0u) {
+    const uint32_t max_slots = (pool_idx == 0) ? kMaxLod1ZonePoolSlots : kMaxPhyZonePoolSlots;
+    const uint64_t max_extra_bytes = (pool_idx == 0) ? kMaxLod1ZonePoolExtraBytes : kMaxPhyZonePoolExtraBytes;
+    const uint32_t max_extra_slots =
+        static_cast<uint32_t>(max_extra_bytes / static_cast<uint64_t>(slot_bytes));
+    target_slots = std::max(orig_slots, std::min(max_slots, orig_slots + max_extra_slots));
+  }
+
+  ctx.r4.u64 = target_slots;
+  __imp__sub_8274FB48(ctx, base);
+
+  const uint32_t arr_va = Load32(pool_va + 0u);
+  const uint32_t actual_slots = Load32(pool_va + 4u);
+  uint32_t nonnull = 0u;
+  uint32_t first_slot = 0u;
+  uint32_t last_slot = 0u;
+  if (arr_va) {
+    for (uint32_t i = 0; i < actual_slots; ++i) {
+      const uint32_t p = Load32(arr_va + i * 8u);
+      if (p != 0u) {
+        if (!first_slot) first_slot = p;
+        last_slot = p;
+        ++nonnull;
+      }
+    }
+  }
+  if (pool_idx >= 0) {
+    g_zone_pool_orig_slots[pool_idx].store(orig_slots, std::memory_order_release);
+    g_zone_pool_slots[pool_idx].store(nonnull, std::memory_order_release);
+  }
+  REXLOG_INFO(
+      "RenderDistance: cZone pool idx={} name='{}' key=0x{:08X} slots {} -> {} "
+      "(slot={}KB, total={}MB, nonnull={}/{}, pool=0x{:08X}, range=0x{:08X}..0x{:08X})",
+      pool_idx, ReadPoolNameAscii(pool_va),
+      pool_idx >= 0 ? kZonePoolKeyAddrs[pool_idx] : 0u,
+      orig_slots, actual_slots, slot_bytes / 1024u,
+      (static_cast<uint64_t>(actual_slots) * slot_bytes) / (1024ull * 1024ull),
+      nonnull, actual_slots, pool_va, first_slot, last_slot);
+}
+
+// sub_8220C968: mirrors pool->4 into zm + 4480/4484/4488 after sub_82750828 finishes.
+// Immediately clamp them to the active Render Distance preset so 1X stays vanilla.
+REX_HOOK_RAW(sub_8220C968) {
+  __imp__sub_8220C968(ctx, base);
+  const uint32_t zm = Load32(0x83801548u);
   const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
-  if (zone && mult > 1.0f) {
-    const float d = LoadFloat(zone + 108u);
-    if (d > 0.0f) StoreFloat(zone + 108u, d / mult);
+  ApplyDesiredMaxZones(zm, mult);
+}
+
+// sub_82212960: Ren_LOD1_cStaticEnvironm streaming manager.
+// Vanilla allocates two 32-byte stack arrays (r1+128[32] and r1+160[32]), which overflow if
+// zm+4480 (Ren_LOD1 pool cap) or zm+2480 active count exceeds 32. Dispatch straight to
+// __imp__sub_82212960 whenever both are <= 32 (vanilla 1X/2X), and otherwise run a faithful
+// heap-vector version supporting up to 490 pointers in zm+2480..4480.
+REX_HOOK_RAW(sub_82212960) {
+  const uint32_t zm = ctx.r3.u32;
+  const uint8_t flag_b = ctx.r4.u8;
+  if (!zm || !GuestAt(zm + 4512u)) {
+    __imp__sub_82212960(ctx, base);
+    return;
+  }
+  const uint32_t max_z0_chk = Load32(zm + 4480u);
+  const uint32_t end_2480_chk = Load32(zm + 2464u);
+  const uint32_t beg_2480_chk = zm + 2480u;
+  const uint32_t cnt_2480_chk = (end_2480_chk >= beg_2480_chk) ? ((end_2480_chk - beg_2480_chk) / 4u) : 0u;
+  if (max_z0_chk <= 32u && cnt_2480_chk <= 32u) {
+    __imp__sub_82212960(ctx, base);
+    return;
+  }
+
+  // Restore caller's full PPCContext (including r14..r31, f14..f31, lr) on every exit path.
+  using CtxT = std::remove_reference_t<decltype(ctx)>;
+  struct CtxRestoreGuard {
+    CtxT& dst;
+    CtxT saved;
+    ~CtxRestoreGuard() { dst = saved; }
+  } ctx_guard{ctx, ctx};
+
+  const uint32_t g_world_init = Load32(0x83800F88u);
+  const uint8_t r19 = (flag_b != 0u || (g_world_init != 0u && Load32(g_world_init + 4072u) != 0u)) ? 1u : 0u;
+  if (g_world_init != 0u) {
+    ctx.r3.u64 = zm;
+    ctx.r4.u64 = flag_b;
+    ctx.r5.u64 = r19;
+    sub_82211760(ctx, base);
+  }
+
+  const uint32_t zm2480_end_ptr = zm + 2464u;
+  const uint32_t zm2480_beg = zm + 2480u;
+  auto sort_2480 = [&]() {
+    const uint32_t end_va = Load32(zm2480_end_ptr);
+    if (end_va < zm2480_beg) return;
+    const int32_t cnt = static_cast<int32_t>((end_va - zm2480_beg) / 4u);
+    ctx.r3.u64 = zm2480_beg;
+    ctx.r4.u64 = end_va;
+    ctx.r5.s64 = cnt;
+    ctx.r6.u64 = 0u;
+    sub_822134F8(ctx, base);
+  };
+  auto call_vtbl1 = [&](uint32_t obj_608, uint32_t arg) -> int32_t {
+    const uint32_t vtbl = Load32(obj_608);
+    if (!vtbl) return 0;
+    const uint32_t fn = Load32(vtbl + 4u);
+    if (!fn) return 0;
+    ctx.r3.u64 = obj_608;
+    ctx.r4.u64 = arg;
+    ctx.ctr.u64 = fn;
+    REX_CALL_INDIRECT_FUNC(fn);
+    return ctx.r3.s32;
+  };
+  auto get_time_ms = [&]() -> uint32_t {
+    if (Load8(0x83800FB9u) != 0u) return Load32(0x8377ADD0u);
+    sub_82954E48(ctx, base);
+    return ctx.r3.u32;
+  };
+
+  const float f30 = LoadFloat(0x8208E84Cu);  // lis -32247 / lfs -6068
+  const float f31 = LoadFloat(0x820F8CE4u);  // lis -32240 / addi -29568 / lfs 100
+  const float f_min = LoadFloat(0x832A5D84u);
+  const float f_max = LoadFloat(0x832A5D88u);
+
+  auto set_obj_fade = [&](uint32_t z, uint32_t val192, float f_alpha) {
+    const uint32_t slot_idx = Load32(0x83800D28u);
+    const uint32_t base_obj = Load32(z + 244u);
+    const uint32_t e = base_obj + slot_idx * 800u;
+    Store32(e + 192u, val192);
+    const int64_t a64 = static_cast<int64_t>(static_cast<double>(f_alpha) * static_cast<double>(f31));
+    Store8(e + 203u, static_cast<uint8_t>(a64 & 0xFF));
+    Store32(base_obj + 8u, Load32(base_obj + 8u) | 0x00020000u);
+  };
+  auto set_obj_fade_raw = [&](uint32_t z, uint32_t val192, uint8_t b203) {
+    const uint32_t slot_idx = Load32(0x83800D28u);
+    const uint32_t base_obj = Load32(z + 244u);
+    const uint32_t e = base_obj + slot_idx * 800u;
+    Store32(e + 192u, val192);
+    Store8(e + 203u, b203);
+    Store32(base_obj + 8u, Load32(base_obj + 8u) | 0x00020000u);
+  };
+  auto check_can_fade = [&](uint32_t z) -> bool {
+    const uint32_t gw = Load32(0x83800F88u);
+    bool ok = false;
+    if (gw != 0u) {
+      const uint32_t cam = Load32(gw + 3864u);
+      if (cam != 0u) {
+        const uint32_t e = Load32(z + 244u) + Load32(0x83800D28u) * 800u;
+        if (Load8(e + 216u) != 0u) {
+          ctx.r3.u64 = z;
+          ctx.r4.u64 = cam;
+          sub_8230B110(ctx, base);
+          ok = (ctx.r3.u8 != 0u);
+        }
+      }
+    }
+    const uint32_t e2 = Load32(z + 244u) + Load32(0x83800D28u) * 800u;
+    return ok && (Load8(e2 + 216u) != 0u);
+  };
+
+  sort_2480();
+
+  int32_t idx = 0;
+  for (;;) {
+    const uint32_t end_va = Load32(zm2480_end_ptr);
+    if (end_va < zm2480_beg) break;
+    const uint32_t cnt = (end_va - zm2480_beg) / 4u;
+    if (idx < 0) idx = 0;
+    if (static_cast<uint32_t>(idx) >= cnt) break;
+
+    const uint32_t entry_va = zm2480_beg + static_cast<uint32_t>(idx) * 4u;
+    uint32_t z = Load32(entry_va);
+    const uint32_t st = Load32(z + 636u);
+    if (st == 4u) {
+      const uint32_t dur = Load32(zm + 4496u);
+      if (check_can_fade(z) && r19 == 0u && (get_time_ms() - Load32(z + 632u)) <= dur) {
+        const uint32_t elapsed = get_time_ms() - Load32(z + 632u);
+        float t = static_cast<float>(elapsed) / static_cast<float>(dur);
+        if (t > f_max) t = f_max;
+        else if (t < f_min) t = f_min;
+        set_obj_fade(z, 2u, t);
+        ++idx;
+      } else {
+        const uint32_t p628 = Load32(z + 628u);
+        const uint32_t repl = p628 ? (p628 - 620u) : 0u;
+        const uint32_t cur_end = Load32(zm2480_end_ptr);
+        if (entry_va == cur_end) {
+          Store32(zm2480_end_ptr, cur_end - 4u);
+        } else {
+          const uint32_t next_va = entry_va + 4u;
+          const int32_t rem = static_cast<int32_t>(cur_end - next_va) / 4;
+          if (rem > 0) {
+            std::memmove(GuestAt(entry_va), GuestAt(next_va), static_cast<size_t>(rem) * 4u);
+          }
+          Store32(zm2480_end_ptr, entry_va + static_cast<uint32_t>(rem > 0 ? rem : 0) * 4u);
+        }
+        ctx.r3.u64 = z + 620u;
+        sub_828076F8(ctx, base);
+        set_obj_fade(z, 0u, f_max);
+        if (repl != 0u) {
+          if (call_vtbl1(repl + 608u, 2u) == 7) {
+            ctx.r3.u64 = repl;
+            ctx.r4.u64 = flag_b;
+            sub_8280A188(ctx, base);
+          }
+          const uint32_t push_end = Load32(zm2480_end_ptr);
+          if (push_end >= zm2480_beg && push_end < zm + 4480u) {
+            Store32(push_end, repl);
+            Store32(zm2480_end_ptr, push_end + 4u);
+          }
+          set_obj_fade(repl, 0u, f_max);
+          if (call_vtbl1(repl + 608u, 2u) == 0) {
+            ctx.r3.u64 = repl + 620u;
+            sub_828076F8(ctx, base);
+          }
+        }
+        // Vanilla falls through to loc_82212F44 with the ORIGINAL zone (r30), idx unchanged.
+      }
+    } else if (st == 2u) {
+      if (check_can_fade(z) && r19 == 0u) {
+        const uint32_t dur = Load32(zm + 4492u);
+        const uint32_t elapsed = get_time_ms() - Load32(z + 632u);
+        float t = static_cast<float>(elapsed) / static_cast<float>(dur);
+        if (t > f_max) t = f_max;
+        else if (t < f_min) t = f_min;
+        if (t == f30) {
+          ctx.r3.u64 = z + 620u;
+          sub_828076F8(ctx, base);
+          set_obj_fade(z, 0u, f_max);
+        } else {
+          set_obj_fade(z, 1u, t);
+        }
+      } else {
+        // loc_82212EB8
+        set_obj_fade(z, 0u, f_max);
+        ctx.r3.u64 = z + 620u;
+        sub_828076F8(ctx, base);
+      }
+      ++idx;
+    } else if (st == 5u) {
+      ++idx;
+    } else {
+      set_obj_fade(z, 0u, f_max);
+      ++idx;
+    }
+
+    // loc_82212F44
+    if (Load32(z + 636u) == 1u) {
+      if (call_vtbl1(z + 608u, 2u) == 0) {
+        ctx.r3.u64 = z + 620u;
+        sub_828076F8(ctx, base);
+        set_obj_fade_raw(z, 1u, 0u);
+        const uint32_t e = Load32(z + 244u) + Load32(0x83800D28u) * 800u;
+        if (Load8(e + 216u) == 0u && Load32(z + 636u) == 2u) {
+          --idx;
+        }
+      } else if (call_vtbl1(z + 608u, 2u) == 7) {
+        const uint32_t cur_end = Load32(zm2480_end_ptr);
+        for (uint32_t p = zm2480_beg; p < cur_end; p += 4u) {
+          if (Load32(p) == z) {
+            ctx.r3.u64 = zm2480_end_ptr;
+            ctx.r4.u64 = p;
+            sub_828317E0(ctx, base);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  sort_2480();
+
+  const uint32_t zm128_end_ptr = zm + 128u;
+  const uint32_t zm128_beg = zm + 144u;
+  if (Load8(zm + 4510u) == 0u) {
+    const uint32_t end_128 = Load32(zm128_end_ptr);
+    if (end_128 >= zm128_beg) {
+      const uint32_t cnt_128 = (end_128 - zm128_beg) / 4u;
+      ctx.r3.u64 = zm128_beg;
+      ctx.r4.u64 = end_128;
+      ctx.r5.s64 = static_cast<int32_t>(cnt_128);
+      ctx.r6.u64 = 0u;
+      sub_8236AB90(ctx, base);
+
+      const uint32_t end_128_after = Load32(zm128_end_ptr);
+      const uint32_t cnt_after = (end_128_after >= zm128_beg) ? ((end_128_after - zm128_beg) / 4u) : 0u;
+      const uint32_t pre_n = std::min(Load32(zm + 4488u), cnt_after);
+      for (uint32_t i = 0; i < pre_n; ++i) {
+        const uint32_t z = Load32(zm128_beg + i * 4u);
+        if (z != 0u && (Load8(z + 121u) & 1u) == 0u) {
+          ctx.r3.u64 = z;
+          ctx.r4.u64 = flag_b;
+          sub_8280A120(ctx, base);
+        }
+      }
+    }
+  }
+
+  {
+    const uint32_t end_128 = Load32(zm128_end_ptr);
+    if (end_128 >= zm128_beg) {
+      ctx.r3.u64 = zm128_beg;
+      ctx.r4.u64 = end_128;
+      ctx.r5.s64 = static_cast<int32_t>((end_128 - zm128_beg) / 4u);
+      ctx.r6.u64 = 0u;
+      sub_822134F8(ctx, base);
+    }
+  }
+
+  const uint32_t end_2480_fin = Load32(zm2480_end_ptr);
+  const uint32_t end_128_fin = Load32(zm128_end_ptr);
+  const uint32_t cnt_2480 = (end_2480_fin >= zm2480_beg) ? ((end_2480_fin - zm2480_beg) / 4u) : 0u;
+  const uint32_t cnt_128 = (end_128_fin >= zm128_beg) ? ((end_128_fin - zm128_beg) / 4u) : 0u;
+  const uint32_t max_z0 = Load32(zm + 4480u);
+  const uint32_t lim = std::min(max_z0, cnt_128);
+
+  static std::atomic<uint32_t> s_logged_hwm{0u};
+  if (cnt_2480 > s_logged_hwm.load(std::memory_order_relaxed) + 4u && cnt_2480 >= 24u) {
+    s_logged_hwm.store(cnt_2480, std::memory_order_relaxed);
+    REXLOG_INFO("RenderDistance: sub_82212960 (expanded) cnt_2480={}/{} cnt_128={} max_z2={} f=[{:.3f},{:.3f},{:.3f},{:.3f}]",
+                cnt_2480, max_z0, cnt_128, Load32(zm + 4488u), f30, f31, f_min, f_max);
+  }
+
+  if (lim == 0u) return;
+
+  thread_local std::vector<uint8_t> in_cand;
+  thread_local std::vector<uint8_t> evictable;
+  in_cand.assign(lim, 0u);
+  evictable.assign(cnt_2480, 0u);
+
+  for (uint32_t i = 0; i < cnt_2480; ++i) {
+    const uint32_t z = Load32(zm2480_beg + i * 4u);
+    const uint32_t p628 = Load32(z + 628u);
+    const uint32_t match_z = (p628 != 0u && p628 != 620u) ? (p628 - 620u) : z;
+    uint8_t can_evict = 1u;
+    for (uint32_t j = 0; j < lim; ++j) {
+      if (match_z == Load32(zm128_beg + j * 4u)) {
+        can_evict = 0u;
+        in_cand[j] = 1u;
+      }
+    }
+    const uint32_t p680 = Load32(z + 680u);
+    const uint32_t res_va = p680 ? Load32(p680 + 132u) : 0u;
+    const uint32_t r10 = res_va ? Load32(res_va + 364u) : 0xFFFFFFFFu;
+    const uint32_t st636 = Load32(z + 636u);
+    evictable[i] = (can_evict != 0u && p628 == 0u && (r10 == 0u || r10 == 2u) && st636 <= 3u) ? 1u : 0u;
+  }
+
+  uint32_t evict_cursor = 0u;
+  constexpr uint32_t kZoneEvictMagic = 0xEEEEEEEEu;
+  constexpr uint32_t kZonePoolCs = 0x8320536Cu;
+  constexpr uint32_t kMaxZm2480VecCap = 490u;
+
+  for (uint32_t j = 0; j < lim; ++j) {
+    if (in_cand[j] != 0u) continue;
+    const uint32_t z = Load32(zm128_beg + j * 4u);
+    if (!z || Load32(z + 628u) != 0u || Load32(z + 636u) == 5u) continue;
+    const uint32_t p680 = Load32(z + 680u);
+    if (p680 != 0u) {
+      const uint32_t res = Load32(p680 + 132u);
+      if (res != 0u) {
+        const uint32_t st364 = Load32(res + 364u);
+        if (st364 == 6u || st364 == 8u) continue;
+      }
+    }
+    const uint32_t cur_end = Load32(zm2480_end_ptr);
+    const uint32_t cur_cnt = (cur_end >= zm2480_beg) ? ((cur_end - zm2480_beg) / 4u) : 0u;
+    const uint32_t cap_now = std::min(Load32(zm + 4480u), kMaxZm2480VecCap);
+    if (cur_cnt < cap_now) {
+      Store32(z + 632u, 0u);
+      Store32(z + 624u, 0u);
+      Store32(z + 636u, 1u);
+      Store32(z + 628u, 0u);
+      if (call_vtbl1(z + 608u, 2u) == 7) {
+        ctx.r3.u64 = z;
+        ctx.r4.u64 = flag_b;
+        sub_8280A188(ctx, base);
+      }
+      if (call_vtbl1(z + 608u, 2u) == 0) {
+        ctx.r3.u64 = z + 620u;
+        sub_828076F8(ctx, base);
+      }
+      if (cur_end >= zm2480_beg && cur_end < zm + 4480u) {
+        Store32(cur_end, z);
+        Store32(zm2480_end_ptr, cur_end + 4u);
+      }
+      continue;
+    }
+
+    uint32_t victim = 0u;
+    uint32_t victim_idx = 0u;
+    uint32_t stolen_slot = 0u;
+    while (evict_cursor < cnt_2480 && victim == 0u) {
+      if (evictable[evict_cursor] != 0u) {
+        ctx.r3.u64 = kZonePoolCs;
+        __imp__RtlEnterCriticalSection(ctx, base);
+        const uint32_t cand = Load32(zm2480_beg + evict_cursor * 4u);
+        const uint32_t c_p680 = Load32(cand + 680u);
+        const uint32_t c_res = c_p680 ? Load32(c_p680 + 132u) : 0u;
+        const uint32_t c_st = c_res ? Load32(c_res + 364u) : 0xFFFFFFFFu;
+        if (c_st == 2u) {
+          ctx.r3.u64 = c_res;
+          sub_82750020(ctx, base);
+          stolen_slot = ctx.r3.u32;
+          Store32(c_res + 364u, 6u);
+          Store32(stolen_slot + 4u, kZoneEvictMagic);
+          victim = cand;
+          victim_idx = evict_cursor;
+        } else if (c_st == 0u) {
+          victim = cand;
+          victim_idx = evict_cursor;
+        }
+        ctx.r3.u64 = kZonePoolCs;
+        __imp__RtlLeaveCriticalSection(ctx, base);
+      }
+      ++evict_cursor;
+    }
+    if (victim == 0u) continue;
+    if (stolen_slot != 0u) {
+      Store32(victim + 624u, 0u);
+      Store32(victim + 628u, 0u);
+      Store32(victim + 632u, 0u);
+      Store32(victim + 636u, 0u);
+      Store32(z + 624u, 0u);
+      Store32(z + 636u, 1u);
+      Store32(z + 632u, 0u);
+      Store32(z + 628u, 0u);
+      ctx.r3.u64 = Load32(Load32(z + 680u) + 132u);
+      ctx.r4.u64 = stolen_slot;
+      ctx.r5.u64 = flag_b;
+      sub_827500F0(ctx, base);
+      Store32(zm2480_beg + victim_idx * 4u, z);
+    } else {
+      ctx.r3.u64 = victim + 620u;
+      ctx.r4.u64 = z + 620u;
+      sub_82807608(ctx, base);
+      Store32(z + 628u, 0u);
+      Store32(z + 632u, 0u);
+      Store32(z + 636u, 1u);
+      Store32(z + 624u, victim + 620u);
+    }
+  }
+}
+
+// sub_821EA3B0(out_streamers, out_count):
+// Populates the active player cZone streamer entries (stride 32: +0..15 pos, +16 radius,
+// +20 camera, +24/+25 flags). Scaling +16 expands the real spatial query radius in sub_823A2C80
+// and the positive priority/active-zone checks in sub_8228CA50 / sub_828094D8 (which use MAX
+// priority, higher = closer; dividing sub_828094D8's arg was previously inverted).
+// Also keeps zm + 4480/4484/4488 synced to Render Distance, strictly <= allocated pool slots.
+REX_HOOK_RAW(sub_821EA3B0) {
+  const uint32_t out_streamers = ctx.r3.u32;
+  const uint32_t out_count_ptr = ctx.r4.u32;
+  __imp__sub_821EA3B0(ctx, base);
+  if (!out_streamers || !out_count_ptr) return;
+
+  const uint32_t count = Load32(out_count_ptr);
+  if (count == 0u || count > 8u) return;
+
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+  // Cap cZone radius expansion at 4x to avoid thrashing the expanded 8..12 zone slots.
+  const float zone_mult = std::min(mult, 4.0f);
+  const float orig_r = LoadFloat(out_streamers + 16u);
+  if (zone_mult > 1.0f) {
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t addr = out_streamers + i * 32u + 16u;
+      const float r = LoadFloat(addr);
+      if (r > 0.0f && std::isfinite(r)) {
+        StoreFloat(addr, r * zone_mult);
+      }
+    }
+  }
+
+  const uint32_t zm = Load32(0x83801548u);
+  ApplyDesiredMaxZones(zm, mult);
+  const uint32_t max_z0 = zm ? Load32(zm + 4480u) : 0u;
+  const uint32_t max_z1 = zm ? Load32(zm + 4484u) : 0u;
+  const uint32_t max_z2 = zm ? Load32(zm + 4488u) : 0u;
+  const uint32_t cur_z = zm ? Load32(zm + 4504u) : 0u;
+  static std::atomic<float> s_logged_zone_mult{-1.0f};
+  static std::atomic<uint32_t> s_logged_zone_hwm{0u};
+  const bool mult_changed = (s_logged_zone_mult.load(std::memory_order_relaxed) != mult);
+  const uint32_t prev_hwm = s_logged_zone_hwm.load(std::memory_order_relaxed);
+  const bool new_hwm = (cur_z > prev_hwm && (cur_z >= prev_hwm + 2u || (prev_hwm <= 5u && cur_z > 5u)));
+  if (mult_changed || new_hwm) {
+    if (mult_changed) s_logged_zone_mult.store(mult, std::memory_order_relaxed);
+    if (cur_z > prev_hwm) s_logged_zone_hwm.store(cur_z, std::memory_order_relaxed);
+    auto vec_count = [&](uint32_t end_off) -> uint32_t {
+      if (!zm) return 0u;
+      const uint32_t v_end = Load32(zm + end_off);
+      const uint32_t v_beg = zm + end_off + 16u;
+      return (v_end >= v_beg) ? ((v_end - v_beg) / 4u) : 0u;
+    };
+    REXLOG_INFO(
+        "RenderDistance: cZone streamer sub_821EA3B0 mult={:.1f}x zoneMult={:.1f}x "
+        "radius {:.1f} -> {:.1f} (cur={} max=[{},{},{}] pool=[{},{},{}] lists=[128={},2480={},2160={}])",
+        mult, zone_mult, orig_r, orig_r * zone_mult, cur_z, max_z0, max_z1, max_z2,
+        g_zone_pool_slots[0].load(std::memory_order_acquire),
+        g_zone_pool_slots[1].load(std::memory_order_acquire),
+        g_zone_pool_slots[2].load(std::memory_order_acquire),
+        vec_count(128u), vec_count(2464u), vec_count(2144u));
+  }
+}
+
+namespace {
+thread_local uint32_t g_crowd_1748_addr = 0u;
+thread_local float g_crowd_1748_orig = 1.0f;
+thread_local uint32_t g_type3_1748_addr = 0u;
+thread_local float g_type3_1748_orig = 1.0f;
+thread_local uint32_t g_bldg_1748_addr = 0u;
+thread_local float g_bldg_1748_orig = 1.0f;
+thread_local uint32_t g_emit_1748_addr = 0u;
+thread_local float g_emit_1748_orig = 1.0f;
+
+bool IsSub1748Scaled(uint32_t addr) {
+  return addr != 0u && (addr == g_crowd_1748_addr || addr == g_type3_1748_addr ||
+                        addr == g_bldg_1748_addr || addr == g_emit_1748_addr);
+}
+}  // namespace
+
+// sub_825E1ED8: DO NOT mutate *(float*)0x830AC620! That .data global is shared by 11 functions
+// across threads, including sub_821EA3A0 (cZone streamer default radius), sub_823D75A8 (world
+// distance-fade), sub_823DA008 (which can persist the raised value), sub_823D8068, sub_826736C8,
+// sub_8227E948, sub_82674228, and sub_82674330.
+// Scale only sub + 1748 temporarily via sub_82295DC0 (caller 0x825E27E0) and restore on return.
+REX_HOOK_RAW(sub_825E1ED8) {
+  __imp__sub_825E1ED8(ctx, base);
+  if (g_emit_1748_addr != 0u) {
+    StoreFloat(g_emit_1748_addr, g_emit_1748_orig);
+    g_emit_1748_addr = 0u;
+  }
+}
+
+// sub_82295DC0: returns the player/vehicle sub-object whose +1748 float scales:
+//   - Promoted crowd NPC / car distance^2 & LOD bucket selection in sub_825EA670 (lr 0x825EA6F4)
+//   - obj_type==3 distance scale global 0x8309D02C in sub_82661878 (lr 0x8266191C)
+//   - Building/obj_type==3 LOD 0..4 detail scale global 0x8309D3AC in sub_8265EDC8 (lr 0x8265EE38)
+//   - Spatial emitter/detail distance^2 cull in sub_825E1ED8 (lr 0x825E27E0, squared by caller)
+// Scale +1748 by 1/(mult^2) for crowd and 1/mult for linear callers (sub_82661878, sub_8265EDC8,
+// and sub_825E1ED8 which squares f0 itself), restoring immediately when each caller returns.
+REX_HOOK_RAW(sub_82295DC0) {
+  const uint32_t caller = static_cast<uint32_t>(ctx.lr);
+  __imp__sub_82295DC0(ctx, base);
+  const uint32_t sub = ctx.r3.u32;
+  if (!sub) return;
+  const uint32_t addr = sub + 1748u;
+
+  if (caller == 0x825EA6F4u && g_crowd_1748_addr == 0u && !IsSub1748Scaled(addr)) {
+    const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+    if (mult > 1.0f) {
+      const float orig = LoadFloat(addr);
+      if (orig > 0.0f && std::isfinite(orig)) {
+        g_crowd_1748_addr = addr;
+        g_crowd_1748_orig = orig;
+        StoreFloat(addr, orig / (mult * mult));
+      }
+    }
+  } else if (caller == 0x8266191Cu) {
+    const float p1748 = LoadFloat(addr);
+    const float t3_thresh = LoadFloat(0x832B6D30u);
+    static std::atomic<bool> s_logged_dist_globals{false};
+    if (!s_logged_dist_globals.exchange(true, std::memory_order_relaxed)) {
+      const float crowd_val = LoadFloat(0x830AC620u);
+      const uint32_t cm = 0x8384C7A8u;
+      REXLOG_INFO(
+          "RenderDistance: live thresholds p1748={:.4f} type3_thresh={:.2f} "
+          "crowd_0x830AC620={:.2f} mgr84C7A8=[+68={:.1f} +76={:.1f} +80={:.1f} +336={:.1f}]",
+          p1748, t3_thresh, crowd_val, LoadFloat(cm + 68u), LoadFloat(cm + 76u),
+          LoadFloat(cm + 80u), LoadFloat(cm + 336u));
+    }
+    const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+    if (mult > 1.0f && g_type3_1748_addr == 0u && !IsSub1748Scaled(addr) && p1748 > 0.0f &&
+        std::isfinite(p1748)) {
+      g_type3_1748_addr = addr;
+      g_type3_1748_orig = p1748;
+      StoreFloat(addr, p1748 / mult);
+      static std::atomic<float> s_logged_type3_mult{1.0f};
+      if (s_logged_type3_mult.load(std::memory_order_relaxed) != mult) {
+        s_logged_type3_mult.store(mult, std::memory_order_relaxed);
+        REXLOG_INFO("RenderDistance: obj_type=3 sub_82661878 mult={:.1f}x (scale {:.3f}->{:.4f}, thresh {:.1f}m->{:.1f}m)",
+                    mult, p1748, p1748 / mult, t3_thresh, t3_thresh * mult);
+      }
+    }
+  } else if (caller == 0x8265EE38u) {
+    const float p1748 = LoadFloat(addr);
+    static std::atomic<bool> s_logged_bldg_thresh{false};
+    if (!s_logged_bldg_thresh.exchange(true, std::memory_order_relaxed)) {
+      REXLOG_INFO(
+          "RenderDistance: bldg LOD table 0x832B6D08=[{:.1f}, {:.1f}, {:.1f}, {:.1f}] p1748={:.4f}",
+          LoadFloat(0x832B6D08u), LoadFloat(0x832B6D0Cu), LoadFloat(0x832B6D10u),
+          LoadFloat(0x832B6D14u), p1748);
+    }
+    const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+    if (mult > 1.0f && g_bldg_1748_addr == 0u && !IsSub1748Scaled(addr) && p1748 > 0.0f &&
+        std::isfinite(p1748)) {
+      g_bldg_1748_addr = addr;
+      g_bldg_1748_orig = p1748;
+      StoreFloat(addr, p1748 / mult);
+      static std::atomic<float> s_logged_bldg_mult{1.0f};
+      if (s_logged_bldg_mult.load(std::memory_order_relaxed) != mult) {
+        s_logged_bldg_mult.store(mult, std::memory_order_relaxed);
+        REXLOG_INFO("RenderDistance: bldg detail sub_8265EDC8 mult={:.1f}x (scale {:.3f}->{:.4f})",
+                    mult, p1748, p1748 / mult);
+      }
+    }
+  } else if (caller == 0x825E27E0u) {
+    const float p1748 = LoadFloat(addr);
+    const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+    if (mult > 1.0f && g_emit_1748_addr == 0u && !IsSub1748Scaled(addr) && p1748 > 0.0f &&
+        std::isfinite(p1748)) {
+      g_emit_1748_addr = addr;
+      g_emit_1748_orig = p1748;
+      StoreFloat(addr, p1748 / mult);
+      static std::atomic<float> s_logged_emit_mult{1.0f};
+      if (s_logged_emit_mult.load(std::memory_order_relaxed) != mult) {
+        s_logged_emit_mult.store(mult, std::memory_order_relaxed);
+        REXLOG_INFO("RenderDistance: detail/emitter sub_825E1ED8 mult={:.1f}x (scale {:.3f}->{:.4f})",
+                    mult, p1748, p1748 / mult);
+      }
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_8265EDC8) {
+  __imp__sub_8265EDC8(ctx, base);
+  if (g_bldg_1748_addr != 0u) {
+    StoreFloat(g_bldg_1748_addr, g_bldg_1748_orig);
+    g_bldg_1748_addr = 0u;
+  }
+}
+
+REX_HOOK_RAW(sub_82661878) {
+  __imp__sub_82661878(ctx, base);
+  if (g_type3_1748_addr != 0u) {
+    StoreFloat(g_type3_1748_addr, g_type3_1748_orig);
+    g_type3_1748_addr = 0u;
+  }
+}
+
+REX_HOOK_RAW(sub_825EA670) {
+  __imp__sub_825EA670(ctx, base);
+  if (g_crowd_1748_addr != 0u) {
+    StoreFloat(g_crowd_1748_addr, g_crowd_1748_orig);
+    g_crowd_1748_addr = 0u;
   }
 }
 
@@ -1922,14 +2928,22 @@ REX_HOOK_RAW(sub_823925F8) {
   static std::atomic<float> s_logged_orb_mult{1.0f};
   if (s_logged_orb_mult.load(std::memory_order_relaxed) != mult) {
     s_logged_orb_mult.store(mult, std::memory_order_relaxed);
-    const uint32_t vfx_mgr = Load32(0x8388D18Cu);
-    const uint32_t vfx_begin = vfx_mgr ? Load32(vfx_mgr + 220u) : 0u;
-    const uint32_t vfx_end = vfx_mgr ? Load32(vfx_mgr + 224u) : 0u;
-    const uint32_t vfx_active =
-        (vfx_begin && vfx_end >= vfx_begin) ? (vfx_end - vfx_begin) / 4u : 0u;
+    const uint32_t vfx_mgr = Load32(0x8377D18Cu);
+    const uint32_t vfx_a1_beg = vfx_mgr ? Load32(vfx_mgr + 220u) : 0u;
+    const uint32_t vfx_a1_end = vfx_mgr ? Load32(vfx_mgr + 224u) : 0u;
+    const uint32_t vfx_a2_beg = vfx_mgr ? Load32(vfx_mgr + 232u) : 0u;
+    const uint32_t vfx_a2_end = vfx_mgr ? Load32(vfx_mgr + 236u) : 0u;
+    const uint32_t vfx_a1 = (vfx_a1_beg && vfx_a1_end >= vfx_a1_beg) ? (vfx_a1_end - vfx_a1_beg) / 4u : 0u;
+    const uint32_t vfx_a2 = (vfx_a2_beg && vfx_a2_end >= vfx_a2_beg) ? (vfx_a2_end - vfx_a2_beg) / 4u : 0u;
+    const uint32_t vfx_pend = vfx_mgr ? Load32(vfx_mgr + 136u) : 0u;
     const uint32_t vfx_cap = vfx_mgr ? Load32(vfx_mgr + 128u) : 0u;
-    REXLOG_INFO("RenderDistance: Orb grid sub_823925F8 mult={:.1f}x radius={} cell=({},{}) extraCells={} vfx={}/{}",
-                mult, radius, gx, gz, extra_cells_scanned, vfx_active, vfx_cap);
+    const uint32_t vfx_used_mem = vfx_mgr ? Load32(vfx_mgr + 140u) : 0u;
+    const uint32_t vfx_max_mem = vfx_mgr ? Load32(vfx_mgr + 132u) : 0u;
+    REXLOG_INFO(
+        "RenderDistance: Orb grid sub_823925F8 mult={:.1f}x radius={} cell=({},{}) extraCells={} "
+        "vfx={}/{} (pend={}) mem={}/{}",
+        mult, radius, gx, gz, extra_cells_scanned, vfx_a1 + vfx_a2, vfx_cap, vfx_pend,
+        vfx_used_mem, vfx_max_mem);
   }
 
   ctx.lr = saved_lr;
@@ -2077,6 +3091,54 @@ REX_HOOK_RAW(sub_827F8378) {
   __imp__sub_827F8378(ctx, base);
 }
 
+// sub_822B8608(mgr, cap): initializes the VFX manager pool arrays (+220, +232, +240, +244, +248)
+// and the fixed 1 KB free-list slab (+656, vanilla 700 blocks = 4 * 175). With extended render
+// distance (up to 8x), distant orbs/beacons (e.g. id=284) fill all 175 slots and drain all 700
+// slab blocks, preventing prio=0.00 player effects like jet boots (id=305/307) from spawning.
+// Scale capacity 4x (700) and rebuild the +656 slab 4x (2800 x 1 KB = 2.8 MB) safely together.
+REX_HOOK_RAW(sub_822B8608) {
+  const uint32_t mgr = ctx.r3.u32;
+  const uint32_t orig_cap = ctx.r4.u32;
+  constexpr uint32_t kMinVfxCap = 700u;
+  constexpr uint32_t kNewSlabBlocks = 2800u;
+  constexpr uint32_t kSlabBlockBytes = 1024u;
+  const uint32_t target_cap = (orig_cap > 0u && orig_cap < kMinVfxCap) ? kMinVfxCap : orig_cap;
+  const uint64_t saved_lr = ctx.lr;
+
+  ctx.r4.u64 = target_cap;
+  __imp__sub_822B8608(ctx, base);
+
+  if (mgr && target_cap >= kMinVfxCap && GuestAt(mgr + 676u)) {
+    const uint32_t old_slab = Load32(mgr + 656u);
+    const uint32_t old_free = Load32(mgr + 664u);
+    const uint32_t old_used = Load32(mgr + 668u);
+    const uint32_t old_other = Load32(mgr + 672u);
+    if (old_slab && old_free == 700u && old_used == 0u && old_other == 0u) {
+      ctx.r3.u64 = kNewSlabBlocks * kSlabBlockBytes;
+      sub_8264DDA0(ctx, base);
+      const uint32_t new_slab = ctx.r3.u32;
+      if (new_slab && GuestAt(new_slab + kNewSlabBlocks * kSlabBlockBytes)) {
+        for (uint32_t i = 0; i + 1u < kNewSlabBlocks; ++i) {
+          const uint32_t cur = new_slab + i * kSlabBlockBytes;
+          Store32(cur, cur + kSlabBlockBytes);
+        }
+        Store32(new_slab + (kNewSlabBlocks - 1u) * kSlabBlockBytes, 0u);
+        Store32(mgr + 656u, new_slab);
+        Store32(mgr + 660u, new_slab);
+        Store32(mgr + 664u, kNewSlabBlocks);
+        Store32(mgr + 668u, 0u);
+        Store32(mgr + 672u, 0u);
+        ctx.r3.u64 = old_slab;
+        sub_8264DCF8(ctx, base);
+        REXLOG_INFO("VfxPool: expanded cap {} -> {} and slab {} -> {} blocks ({} KB)",
+                    orig_cap, target_cap, old_free, kNewSlabBlocks,
+                    (kNewSlabBlocks * kSlabBlockBytes) / 1024u);
+      }
+    }
+  }
+  ctx.lr = saved_lr;
+}
+
 // sub_82713460(ring, f1=max_dist):
 // Stunt Ring & Race Ring trigger/base-VFX activation distance gate (skips if xz_dist > f1).
 REX_HOOK_RAW(sub_82713460) {
@@ -2175,14 +3237,17 @@ thread_local bool g_in_shadow_dist_scale = false;
 
 template <typename Fn>
 void RunWithScaledShadowDistance(const char* fn_name, PPCContext& ctx, uint8_t* base, Fn&& fn) {
-  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetShadowDistMultiplier();
-  if (mult <= 1.0f || g_in_shadow_dist_scale) {
+  const uint32_t mgr = Load32(kShadowMgrPtrAddr);
+  if (!mgr || g_in_shadow_dist_scale) {
     fn(ctx, base);
     return;
   }
-  const uint32_t mgr = Load32(kShadowMgrPtrAddr);
-  if (!mgr) {
+
+  const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetShadowDistMultiplier();
+  if (mult <= 1.0f) {
+    g_in_shadow_dist_scale = true;
     fn(ctx, base);
+    g_in_shadow_dist_scale = false;
     return;
   }
 
@@ -2270,8 +3335,7 @@ REX_HOOK_RAW(sub_82B89380) {
       if (std::isfinite(half_w) && half_w > 0.0f && half_w < 20000.0f &&
           std::isfinite(near_z) && std::isfinite(far_z) && far_z > near_z) {
         const float extra_far = std::max(half_w * 1.5f, 300.0f);
-        const float new_far = far_z + extra_far;
-        StoreFloat(cam + 116u, new_far);
+        StoreFloat(cam + 116u, far_z + extra_far);
       }
     }
   }
@@ -2313,7 +3377,35 @@ REX_HOOK_RAW(sub_825D3728) {
 
 REX_HOOK_RAW(sub_8224FA70) {
   SyncGuestAspectRatio();
+  uint32_t saved_far_addr = 0u;
+  float saved_far = 0.0f;
+  const uint32_t cam_mgr = ctx.r3.u32;
+  if (cam_mgr && Load32(cam_mgr) != 0u) {
+    const uint32_t view_idx = Load32(0x8309CF28u);
+    if (view_idx < 16u) {
+      const uint32_t cam_state = cam_mgr + view_idx * 96u;
+      if (Load32(cam_state + 92u) == 3u) {
+        const float orig_far = LoadFloat(cam_state + 88u);
+        static std::atomic<bool> s_logged_far{false};
+        if (!s_logged_far.exchange(true, std::memory_order_relaxed)) {
+          REXLOG_INFO("RenderDistance: camera far clip vanilla={:.1f}m", orig_far);
+        }
+        const float mult = crackdown2::renderer::NativeD3DDevice::Instance().GetRenderDistanceMultiplier();
+        if (mult > 1.0f && orig_far > 10.0f && orig_far < 8000.0f && std::isfinite(orig_far)) {
+          const float new_far = std::min(orig_far * mult, 12000.0f);
+          if (new_far > orig_far) {
+            saved_far_addr = cam_state + 88u;
+            saved_far = orig_far;
+            StoreFloat(saved_far_addr, new_far);
+          }
+        }
+      }
+    }
+  }
   __imp__sub_8224FA70(ctx, base);
+  if (saved_far_addr != 0u) {
+    StoreFloat(saved_far_addr, saved_far);
+  }
 }
 
 // The 5 XGetVideoMode 2D screen-space element builders compute (s, s / 1.7778) from
@@ -2372,6 +3464,7 @@ constexpr uint32_t kSaveDirtyMaskAddr = 0x83800FBAu;
 constexpr uint32_t kLocalPlayerPtrAddr = 0x83800F88u;
 
 std::atomic<uint32_t> g_save_close_popup_handle{kInvalidPopupHandle};
+std::atomic<bool> g_save_close_is_quit_only{false};
 std::atomic<bool> g_pending_clean_exit{false};
 std::atomic<bool> g_external_save_close_requested{false};
 std::atomic<int64_t> g_external_close_req_ms{0};
@@ -2581,7 +3674,13 @@ REX_HOOK_RAW(sub_828C5358) {
   if (!panel) return;
 
   const auto& s = GetGuestUiStrings();
-  if (!s.ready || !s.save_close_label) return;
+  if (!s.ready || !s.save_close_label || !s.close_label) return;
+
+  // In non-saving modes such as Keys to the City (sub_828C5358 loc_828C5C14), the game places
+  // "QUIT" at pause_screen+396 and leaves "SAVE AND QUIT" at pause_screen+400 unset (-1).
+  const bool quit_only = (Load32(pause_screen + 396u) != 0xFFFFFFFFu) &&
+                         (Load32(pause_screen + 400u) == 0xFFFFFFFFu);
+  g_save_close_is_quit_only.store(quit_only, std::memory_order_release);
 
   const uint64_t saved_r3 = ctx.r3.u64;
   const uint64_t saved_r4 = ctx.r4.u64;
@@ -2590,7 +3689,8 @@ REX_HOOK_RAW(sub_828C5358) {
   const uint64_t saved_lr = ctx.lr;
 
   const uint32_t save_close_item =
-      CreateActionItem(ctx, base, panel, s.save_close_label, s.save_close_desc, 3u,
+      CreateActionItem(ctx, base, panel, quit_only ? s.close_label : s.save_close_label,
+                       quit_only ? s.close_desc : s.save_close_desc, 3u,
                        kSaveAndCloseMagic, /*use_col0=*/true);
   if (save_close_item) {
     // Move the newly appended item from the end to index 1 (right below "SAVE AND QUIT").
@@ -2635,11 +3735,15 @@ REX_HOOK_RAW(sub_828C6550) {
   if (screen && action_id == 0u && Load32(screen + 344u) == 4u) {
     if (item_idx == 1u) {
       if (g_pending_clean_exit.load(std::memory_order_acquire)) return;
+      const bool quit_only = (Load32(screen + 396u) != 0xFFFFFFFFu) &&
+                             (Load32(screen + 400u) == 0xFFFFFFFFu);
+      g_save_close_is_quit_only.store(quit_only, std::memory_order_release);
       const auto& s = GetGuestUiStrings();
-      if (s.ready && s.save_close_prompt && s.save_close_yes && s.save_close_no) {
+      const uint32_t prompt = quit_only ? s.close_prompt : s.save_close_prompt;
+      if (s.ready && prompt && s.save_close_yes && s.save_close_no) {
         const uint64_t saved_r3 = ctx.r3.u64;
         const uint64_t saved_lr = ctx.lr;
-        ctx.r3.u64 = s.save_close_prompt;
+        ctx.r3.u64 = prompt;
         sub_828B2308(ctx, base);
         const uint32_t handle = ctx.r3.u32;
         g_save_close_popup_handle.store(handle, std::memory_order_release);
@@ -2670,7 +3774,13 @@ REX_HOOK_RAW(sub_828C8A30) {
   if (screen_id == 24u && expected != kInvalidPopupHandle && handle == expected) {
     g_save_close_popup_handle.store(kInvalidPopupHandle, std::memory_order_release);
     if (btn_idx == 0u) {
-      BeginSaveAndClose(ctx, base);
+      if (g_save_close_is_quit_only.load(std::memory_order_acquire)) {
+        g_clean_exit_dispatched.store(true, std::memory_order_release);
+        REXLOG_INFO("SaveAndClose: KTTC/quit-only close confirmed, exiting without saving");
+        rex::app::RequestShutdown(0);
+      } else {
+        BeginSaveAndClose(ctx, base);
+      }
     }
     return;
   }

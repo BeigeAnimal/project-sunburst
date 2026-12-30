@@ -577,6 +577,7 @@ class SpscCmdRing {
     cached_write_pos_ = 0;
     read_pos_.store(0, std::memory_order_relaxed);
     consumer_waiting_.store(0, std::memory_order_relaxed);
+    aborted_.store(false, std::memory_order_release);
     if (buf_) UpdateFastBudget();
     return buf_ && consumer_event_ && producer_event_;
   }
@@ -659,9 +660,18 @@ class SpscCmdRing {
     if (consumer_event_) SetEvent(consumer_event_);
   }
 
+  void AbortWaiters() {
+    aborted_.store(true, std::memory_order_release);
+    if (consumer_event_) SetEvent(consumer_event_);
+    if (producer_event_) SetEvent(producer_event_);
+  }
+
   bool PopPacket(CmdPacketHeader& out_hdr, const uint8_t*& out_payload,
                  const std::atomic<bool>& stop_flag) {
     for (;;) {
+      if (stop_flag.load(std::memory_order_acquire) || aborted_.load(std::memory_order_acquire)) {
+        return false;
+      }
       if (static_cast<int64_t>(cached_write_pos_ - local_read_pos_) <= 0) {
         FlushConsumer();
         cached_write_pos_ = write_pos_.load(std::memory_order_acquire);
@@ -721,13 +731,6 @@ class SpscCmdRing {
     }
   }
 
- private:
-  static inline void Pause() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#endif
-  }
-
   uint8_t* ReserveUnlocked(CmdOp op, uint32_t payload_bytes) {
     const uint32_t total = Align8(static_cast<uint32_t>(sizeof(CmdPacketHeader)) + payload_bytes);
     if (fast_remaining_ >= total) {
@@ -752,6 +755,13 @@ class SpscCmdRing {
       FlushProducerLocked(force_flush);
     }
     UpdateFastBudget();
+  }
+
+ private:
+  static inline void Pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
   }
 
   void FlushProducerLocked(bool /*force_wake*/ = false) {
@@ -815,21 +825,25 @@ class SpscCmdRing {
   }
 
   void WaitForSpace(size_t needed) {
+    if (aborted_.load(std::memory_order_acquire)) return;
     if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity) return;
     FlushProducerLocked(true);
     cached_read_pos_ = read_pos_.load(std::memory_order_acquire);
     if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity) return;
 
     for (int i = 0; i < 2048; ++i) {
+      if (aborted_.load(std::memory_order_acquire)) return;
       Pause();
       cached_read_pos_ = read_pos_.load(std::memory_order_acquire);
       if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity) return;
     }
     for (;;) {
+      if (aborted_.load(std::memory_order_acquire)) return;
       producer_waiting_.store(1u, std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       cached_read_pos_ = read_pos_.load(std::memory_order_acquire);
-      if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity) {
+      if ((pending_write_pos_ - cached_read_pos_) + needed <= kCapacity ||
+          aborted_.load(std::memory_order_acquire)) {
         producer_waiting_.store(0u, std::memory_order_relaxed);
         return;
       }
@@ -856,6 +870,7 @@ class SpscCmdRing {
   uint64_t cached_write_pos_ = 0;
   std::atomic<uint64_t> read_pos_{0};
   std::atomic<uint32_t> consumer_waiting_{0};
+  std::atomic<bool> aborted_{false};
 };
 
 // Lightweight command recorder mirroring ID3D12GraphicsCommandList methods.

@@ -100,6 +100,14 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
 
     rexglue_guide::ConfigureFonts(&ui.GetFonts());
     rexglue_guide::AddCredit("Pacific City Recompiled", "Project Sunburst");
+    crackdown2::custom_agent::CustomAgentRegistry::Instance().SetTextureCallbacks(
+        [this](uint32_t w, uint32_t h, const uint8_t* rgba) -> ImTextureID {
+          return overlay_renderer_ ? overlay_renderer_->CreateTexture(w, h, rgba)
+                                   : ImTextureID_Invalid;
+        },
+        [this](ImTextureID tex) {
+          if (overlay_renderer_) overlay_renderer_->DestroyTexture(tex);
+        });
     ui.AddDialog(crackdown2::custom_agent::CustomAgentRegistry::Instance().CreateAgentSetupDialog());
     rexglue_guide::Install(ui, {
         .title_name = "Crackdown 2",
@@ -115,7 +123,7 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
         .player_for_controller = [](int controller) {
           return crackdown2::GetSettings().input_all_pads_user0.Get() ? 0 : controller;
         },
-        .build = "v0.3.1",
+        .build = "v0.4.0-pre2",
     });
     return rex::Ok();
   }
@@ -289,6 +297,9 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
     crackdown2::KbmInput::Instance().Shutdown();
     crackdown2::renderer::D3D12Backend::Instance().SetWindowClosing();
     crackdown2::renderer::NativeD3DDevice::Instance().LogStats("shutdown");
+    // Stop the D3D12 replay worker BEFORE TitleApp::OnStop() unloads/unmaps guest memory
+    // so the worker cannot fault in EnsureTextureUploaded / XXH3 while reading guest textures.
+    crackdown2::renderer::D3D12Backend::Instance().BeginShutdown();
     crackdown2::FlushFrameLog();
     crackdown2::ap::Shutdown();
     TitleApp::OnStop();
@@ -301,6 +312,7 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
     subclassed_hwnd_ = nullptr;
     orig_wndproc_ = nullptr;
     rexglue_guide::Shutdown();
+    crackdown2::custom_agent::CustomAgentRegistry::Instance().Shutdown();
     event_guard_.Reset();
     auto& backend = crackdown2::renderer::D3D12Backend::Instance();
     backend.SetCursorDrawer(nullptr);
@@ -308,6 +320,12 @@ class Crackdown2App : public rex::app::TitleApp, private rex::ui::IUIEventListen
     backend.SetUISystem(nullptr);
     backend.SetGraphicsSystem(nullptr);
     overlay_renderer_.reset();
+    // Tear down GPU resources, DLAA/NGX, shader compiler, and DXGI exclusive fullscreen cleanly
+    // while HWND and COM are still valid (after TitleApp::OnStop() stopped all guest threads),
+    // rather than inside atexit static destructors after window destruction.
+    crackdown2::renderer::NativeD3DDevice::Instance().Shutdown();
+    crackdown2::renderer::ShaderCache::Instance().Shutdown();
+    backend.Shutdown();
     TitleApp::OnShutdown();
   }
 

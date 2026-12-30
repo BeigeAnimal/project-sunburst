@@ -46,6 +46,22 @@ bool NoPhaseBEnv() {
 #endif
 }
 
+bool GpuProfEnvEnabled() {
+#if defined(_WIN32)
+  char* val = nullptr;
+  size_t len = 0;
+  bool on = false;
+  if (_dupenv_s(&val, &len, "CD2_GPU_PROF") == 0 && val) {
+    on = (val[0] == '1');
+    std::free(val);
+  }
+  return on;
+#else
+  const char* val = std::getenv("CD2_GPU_PROF");
+  return val && val[0] == '1';
+#endif
+}
+
 thread_local bool t_is_replay_worker = false;
 }  // namespace
 
@@ -66,8 +82,9 @@ void D3D12Backend::DeferFreeGuestHeap(uint32_t addr) {
   pending_free_guest_addrs_.push_back(addr);
 }
 
-D3D12Backend& D3D12Backend::Instance() {
+D3D12Backend& D3D12Backend::InitInstance() {
   static D3D12Backend instance;
+  s_instance_ = &instance;
   return instance;
 }
 
@@ -180,28 +197,60 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     }
   }
 
-  // Pick first hardware adapter supporting D3D12 feature level 12_0 (fallback 11_0).
+  // Prefer high-performance discrete GPU (Optimus laptops: pick GTX 965M over Intel iGPU).
   ComPtr<IDXGIAdapter1> adapter;
   DXGI_ADAPTER_DESC1 chosen_desc{};
   const char* chosen_fl = "11_0";
-  for (UINT i = 0; factory_->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
-    DXGI_ADAPTER_DESC1 desc{};
-    adapter->GetDesc1(&desc);
-    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
-      adapter.Reset();
-      continue;
-    }
-    if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)))) {
+  auto try_create_device = [&](IDXGIAdapter1* cand, const DXGI_ADAPTER_DESC1& desc) -> bool {
+    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) return false;
+    if (SUCCEEDED(D3D12CreateDevice(cand, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device_)))) {
       chosen_desc = desc;
       chosen_fl = "12_0";
-      break;
+      return true;
     }
-    if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
+    if (SUCCEEDED(D3D12CreateDevice(cand, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
       chosen_desc = desc;
       chosen_fl = "11_0";
-      break;
+      return true;
     }
-    adapter.Reset();
+    return false;
+  };
+  ComPtr<IDXGIFactory6> factory6;
+  if (SUCCEEDED(factory_.As(&factory6))) {
+    for (UINT i = 0;
+         factory6->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                              IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND;
+         ++i) {
+      DXGI_ADAPTER_DESC1 desc{};
+      adapter->GetDesc1(&desc);
+      if (try_create_device(adapter.Get(), desc)) break;
+      adapter.Reset();
+    }
+  }
+  if (!device_) {
+    // Fallback: pick hardware adapter with the largest dedicated VRAM.
+    struct CandAdapter {
+      ComPtr<IDXGIAdapter1> ptr;
+      DXGI_ADAPTER_DESC1 desc{};
+    };
+    std::vector<CandAdapter> cands;
+    for (UINT i = 0; factory_->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+      DXGI_ADAPTER_DESC1 desc{};
+      adapter->GetDesc1(&desc);
+      if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+        cands.push_back({adapter, desc});
+      }
+      adapter.Reset();
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const CandAdapter& a, const CandAdapter& b) {
+      return a.desc.DedicatedVideoMemory > b.desc.DedicatedVideoMemory;
+    });
+    for (auto& c : cands) {
+      if (try_create_device(c.ptr.Get(), c.desc)) {
+        adapter = c.ptr;
+        break;
+      }
+    }
   }
   if (!device_) {
     hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
@@ -210,14 +259,65 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
       return false;
     }
   }
+  vendor_id_ = chosen_desc.VendorId;
+  device_id_ = chosen_desc.DeviceId;
+  dedicated_vram_mb_ = static_cast<uint64_t>(chosen_desc.DedicatedVideoMemory / (1024ull * 1024ull));
+  {
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_0};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
+      shader_model_ = static_cast<uint32_t>(sm.HighestShaderModel);
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts)))) {
+      binding_tier_ = static_cast<uint32_t>(opts.ResourceBindingTier);
+    }
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch, sizeof(arch)))) {
+      is_uma_ = arch.UMA != FALSE;
+      is_cache_coherent_uma_ = arch.CacheCoherentUMA != FALSE;
+    }
+  }
+  // VRAM-aware primary upload ring sizing (override via CD2_UPLOAD_RING_MB).
+  if (dedicated_vram_mb_ > 0 && dedicated_vram_mb_ <= 4096ull) {
+    upload_ring_bytes_ = 64u * 1024u * 1024u;
+  } else if (dedicated_vram_mb_ > 0 && dedicated_vram_mb_ <= 6144ull) {
+    upload_ring_bytes_ = 128u * 1024u * 1024u;
+  } else {
+    upload_ring_bytes_ = kUploadRingBytesPerFrame;
+  }
+  {
+    uint32_t override_mb = 0;
+#if defined(_WIN32)
+    char* val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, "CD2_UPLOAD_RING_MB") == 0 && val) {
+      if (val[0] != '\0') override_mb = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+      std::free(val);
+    }
+#else
+    if (const char* val = std::getenv("CD2_UPLOAD_RING_MB"); val && val[0] != '\0') {
+      override_mb = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+    }
+#endif
+    if (override_mb > 0u) {
+      override_mb = std::clamp<uint32_t>(override_mb, 32u, 512u);
+      upload_ring_bytes_ = override_mb * 1024u * 1024u;
+    }
+  }
   {
     char gpu_name[128]{};
     WideCharToMultiByte(CP_UTF8, 0, chosen_desc.Description, -1, gpu_name, sizeof(gpu_name) - 1,
                         nullptr, nullptr);
-    REXLOG_INFO("D3D12Backend: adapter='{}' vid=0x{:04X} did=0x{:04X} vram={}MB fl={} dred={}",
-                gpu_name[0] ? gpu_name : "default", chosen_desc.VendorId, chosen_desc.DeviceId,
-                static_cast<uint64_t>(chosen_desc.DedicatedVideoMemory / (1024ull * 1024ull)),
-                chosen_fl, enable_dred ? 1 : 0);
+    REXLOG_INFO(
+        "D3D12Backend: adapter='{}' vid=0x{:04X} did=0x{:04X} vram={}MB fl={} sm=0x{:X} "
+        "tier={} uma={}/{} upload_ring={}MB dred={}",
+        gpu_name[0] ? gpu_name : "default", vendor_id_, device_id_, dedicated_vram_mb_, chosen_fl,
+        shader_model_, binding_tier_, is_uma_ ? 1 : 0, is_cache_coherent_uma_ ? 1 : 0,
+        upload_ring_bytes_ / (1024u * 1024u), enable_dred ? 1 : 0);
+    if (shader_model_ != 0u && shader_model_ < static_cast<uint32_t>(D3D_SHADER_MODEL_6_0)) {
+      REXLOG_WARN("D3D12Backend: adapter reports highest SM 0x{:X} (< 6.0); update GPU driver!",
+                  shader_model_);
+    }
   }
   device_.As(&info_queue_);
 
@@ -228,6 +328,13 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
   if (FAILED(hr)) {
     REXLOG_ERROR("D3D12Backend: CreateCommandQueue failed: 0x{:08X}", static_cast<uint32_t>(hr));
     return false;
+  }
+  gpu_prof_enabled_ = GpuProfEnvEnabled();
+  if (gpu_prof_enabled_) {
+    if (FAILED(queue_->GetTimestampFrequency(&ts_freq_)) || ts_freq_ == 0) {
+      ts_freq_ = 0;
+      gpu_prof_enabled_ = false;
+    }
   }
 
   // Create descriptor heaps
@@ -296,7 +403,7 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC rd{};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = kUploadRingBytesPerFrame;
+    rd.Width = upload_ring_bytes_;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
@@ -304,6 +411,17 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     hr = device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
                                           nullptr, IID_PPV_ARGS(&frames_[i].upload_buffer));
+    if (FAILED(hr) && i == 0u) {
+      while (FAILED(hr) && upload_ring_bytes_ > 32u * 1024u * 1024u) {
+        upload_ring_bytes_ /= 2u;
+        rd.Width = upload_ring_bytes_;
+        REXLOG_WARN("D3D12Backend: retrying upload ring allocation at {} MB",
+                    upload_ring_bytes_ / (1024u * 1024u));
+        hr = device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                              IID_PPV_ARGS(&frames_[i].upload_buffer));
+      }
+    }
     if (FAILED(hr)) return false;
 
     D3D12_RANGE read_range{0, 0};
@@ -331,6 +449,32 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
         void* mapped = nullptr;
         if (SUCCEEDED(frames_[i].occ_readback->Map(0, nullptr, &mapped))) {
           frames_[i].occ_cpu_ptr = static_cast<const uint64_t*>(mapped);
+        }
+      }
+    }
+
+    if (gpu_prof_enabled_) {
+      D3D12_QUERY_HEAP_DESC thd{};
+      thd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+      thd.Count = kTimestampQueryCapacity;
+      if (SUCCEEDED(device_->CreateQueryHeap(&thd, IID_PPV_ARGS(&frames_[i].ts_query_heap)))) {
+        D3D12_HEAP_PROPERTIES rhp{};
+        rhp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rrd{};
+        rrd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rrd.Width = static_cast<UINT64>(kTimestampQueryCapacity) * sizeof(uint64_t);
+        rrd.Height = 1;
+        rrd.DepthOrArraySize = 1;
+        rrd.MipLevels = 1;
+        rrd.SampleDesc.Count = 1;
+        rrd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (SUCCEEDED(device_->CreateCommittedResource(&rhp, D3D12_HEAP_FLAG_NONE, &rrd,
+                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       IID_PPV_ARGS(&frames_[i].ts_readback)))) {
+          void* mapped = nullptr;
+          if (SUCCEEDED(frames_[i].ts_readback->Map(0, nullptr, &mapped))) {
+            frames_[i].ts_cpu_ptr = static_cast<const uint64_t*>(mapped);
+          }
         }
       }
     }
@@ -381,6 +525,7 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
 }
 
 void D3D12Backend::Shutdown() {
+  const auto shutdown_t0 = std::chrono::steady_clock::now();
   shutting_down_.store(true, std::memory_order_release);
   std::function<void()> pre_cb;
   {
@@ -388,7 +533,11 @@ void D3D12Backend::Shutdown() {
     pre_cb = std::move(pre_shutdown_cb_);
   }
   if (pre_cb) pre_cb();
+  const auto rt_t0 = std::chrono::steady_clock::now();
   StopRenderThread();
+  const auto rt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - rt_t0)
+                         .count();
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
   cmd_recorder_.Configure(nullptr, nullptr);
@@ -412,14 +561,40 @@ void D3D12Backend::Shutdown() {
   }
   cmd_ring_.Destroy();
 
+  const auto gpu_t0 = std::chrono::steady_clock::now();
   if (queue_ && fence_ && fence_event_) {
     const uint64_t val = next_fence_value_++;
     queue_->Signal(fence_.Get(), val);
     if (fence_->GetCompletedValue() < val) {
       fence_->SetEventOnCompletion(val, fence_event_);
-      WaitForSingleObject(fence_event_, INFINITE);
+      const DWORD wr = WaitForSingleObject(fence_event_, 5000);
+      if (wr == WAIT_TIMEOUT) {
+        REXLOG_WARN("D3D12Backend: shutdown GPU idle wait timed out after 5000ms (completed={} target={})",
+                    fence_->GetCompletedValue(), val);
+      }
     }
   }
+  const auto gpu_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - gpu_t0)
+                          .count();
+
+  // Exit DXGI exclusive fullscreen cleanly while HWND is still valid and GPU is idle.
+  const auto fs_t0 = std::chrono::steady_clock::now();
+  if (swapchain_) {
+    BOOL is_fs = FALSE;
+    if (dxgi_exclusive_active_ ||
+        (SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && is_fs)) {
+      const HRESULT fs_hr = swapchain_->SetFullscreenState(FALSE, nullptr);
+      if (FAILED(fs_hr)) {
+        REXLOG_WARN("D3D12Backend: SetFullscreenState(FALSE) failed 0x{:08X}",
+                    static_cast<uint32_t>(fs_hr));
+      }
+    }
+    dxgi_exclusive_active_ = false;
+  }
+  const auto fs_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - fs_t0)
+                         .count();
 
   for (auto& f : frames_) {
     if (f.upload_buffer && f.upload_cpu_ptr) {
@@ -452,13 +627,6 @@ void D3D12Backend::Shutdown() {
     f.upload_allocator.Reset();
     f.allocator.Reset();
   }
-  if (swapchain_) {
-    BOOL is_fs = FALSE;
-    if (SUCCEEDED(swapchain_->GetFullscreenState(&is_fs, nullptr)) && is_fs) {
-      swapchain_->SetFullscreenState(FALSE, nullptr);
-    }
-    dxgi_exclusive_active_ = false;
-  }
   ReleaseSwapChainResources();
   xenos_root_sig_.Reset();
   upload_dirty_arenas_.clear();
@@ -486,6 +654,12 @@ void D3D12Backend::Shutdown() {
   worker_frame_open_ = false;
   bound_heaps_valid_ = false;
   render_thread_enabled_ = false;
+  const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - shutdown_t0)
+                            .count();
+  REXLOG_INFO(
+      "D3D12Backend: shutdown complete (stop_rt={}ms gpu_idle={}ms exit_fs={}ms total={}ms)",
+      rt_ms, gpu_ms, fs_ms, total_ms);
 }
 
 bool D3D12Backend::CreateSwapChainResources() {
@@ -895,6 +1069,7 @@ void D3D12Backend::EnterDxgiExclusiveFullscreen(uint32_t target_mon) {
       rw = static_cast<uint32_t>(rc.right - rc.left);
       rh = static_cast<uint32_t>(rc.bottom - rc.top);
     }
+    // DXGI requires ResizeBuffers after SetFullscreenState(TRUE) even when dimensions match.
     ResizeSwapChainBuffers(rw, rh);
     REXLOG_INFO("D3D12Backend: entered exclusive fullscreen on monitor {} ({}x{})", target_mon,
                 width_, height_);
@@ -1010,12 +1185,27 @@ void D3D12Backend::StartRenderThread() {
   worker_thread_ = std::thread([this]() { RenderThreadMain(); });
 }
 
+void D3D12Backend::BeginShutdown() {
+  shutting_down_.store(true, std::memory_order_release);
+  window_closing_.store(true, std::memory_order_release);
+  worker_stop_.store(true, std::memory_order_release);
+  cmd_ring_.AbortWaiters();
+  NotifySyncWaiter();
+  if (worker_thread_.joinable()) {
+    worker_thread_.join();
+  }
+  worker_running_.store(false, std::memory_order_release);
+  NotifySyncWaiter();
+}
+
 void D3D12Backend::StopRenderThread() {
   if (!worker_running_.load(std::memory_order_acquire)) return;
-  DrainRenderThread();
+  if (!shutting_down_.load(std::memory_order_acquire)) {
+    DrainRenderThread();
+  }
   worker_stop_.store(true, std::memory_order_release);
   cmd_ring_.FlushProducer(true);
-  cmd_ring_.WakeConsumer();
+  cmd_ring_.AbortWaiters();
   if (worker_thread_.joinable()) {
     worker_thread_.join();
   }
@@ -1031,21 +1221,25 @@ void D3D12Backend::NotifySyncWaiter() {
 
 void D3D12Backend::WaitForWorkerFrameSeq(uint64_t needed_seq) {
   if (needed_seq == 0 || !render_thread_enabled_ ||
+      shutting_down_.load(std::memory_order_acquire) ||
       !worker_running_.load(std::memory_order_acquire)) {
     return;
   }
   if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq) return;
   cmd_ring_.FlushProducer(true);
   for (int i = 0; i < 2048; ++i) {
+    if (shutting_down_.load(std::memory_order_acquire)) return;
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
 #endif
     if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq) return;
   }
   for (;;) {
+    if (shutting_down_.load(std::memory_order_acquire)) return;
     sync_waiting_.store(1u, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq) {
+    if (worker_done_frame_seq_.load(std::memory_order_acquire) >= needed_seq ||
+        shutting_down_.load(std::memory_order_acquire)) {
       sync_waiting_.store(0u, std::memory_order_relaxed);
       return;
     }
@@ -1057,7 +1251,10 @@ void D3D12Backend::WaitForWorkerFrameSeq(uint64_t needed_seq) {
 }
 
 void D3D12Backend::DrainRenderThread() {
-  if (!render_thread_enabled_ || !worker_running_.load(std::memory_order_acquire)) return;
+  if (!render_thread_enabled_ || shutting_down_.load(std::memory_order_acquire) ||
+      !worker_running_.load(std::memory_order_acquire)) {
+    return;
+  }
   // Called from the replay worker itself (e.g. AAPass::EnsureDlaaFeature during AA replay): everything
   // queued before this point has already executed in order on this thread, and pushing a fence sync and
   // waiting for ourselves would deadlock (DLAA black screen / hang, crackdown2_050).
@@ -1101,7 +1298,45 @@ void D3D12Backend::RenderThreadMain() {
   CmdPacketHeader hdr{};
   const uint8_t* payload = nullptr;
   while (cmd_ring_.PopPacket(hdr, payload, worker_stop_)) {
-    ExecutePacket(hdr, payload);
+    if (gpu_prof_enabled_) {
+      // Avoid 50k+ steady_clock::now() syscalls/frame: time only frame boundaries + E2P.
+      if (hdr.op == CmdOp::kBeginFrame) {
+        CmdBeginFrame bf{};
+        std::memcpy(&bf, payload, sizeof(bf));
+        const uint64_t now_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        ExecutePacket(hdr, payload);
+        if (bf.slot < kFrameCount) {
+          frames_[bf.slot].prof_worker_frame_start_ns = now_ns;
+        }
+      } else if (hdr.op == CmdOp::kFenceSync) {
+        const uint64_t now_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        if (worker_frame_open_) {
+          auto& f = frames_[active_frame_slot()];
+          if (f.prof_worker_frame_start_ns > 0 && now_ns >= f.prof_worker_frame_start_ns) {
+            f.prof_replay_us = (now_ns - f.prof_worker_frame_start_ns) / 1000ull;
+          }
+        }
+        ExecutePacket(hdr, payload);
+      } else if (hdr.op == CmdOp::kEndFrameAndPresent) {
+        const uint32_t pre_slot = active_frame_slot();
+        const auto t0 = std::chrono::steady_clock::now();
+        ExecutePacket(hdr, payload);
+        frames_[pre_slot].prof_e2p_cpu_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+      } else {
+        ExecutePacket(hdr, payload);
+      }
+    } else {
+      ExecutePacket(hdr, payload);
+    }
     const bool flush = (hdr.op == CmdOp::kEndFrameAndPresent || hdr.op == CmdOp::kFenceSync);
     cmd_ring_.AdvancePacket(hdr, flush);
   }
@@ -1421,6 +1656,26 @@ void D3D12Backend::WorkerBeginFrame(uint32_t slot) {
   upload_cmd_open_ = false;
   upload_dirty_arenas_.clear();
   upload_dirty_textures_.clear();
+  f.ts_used_mask = 0;
+  f.ts_resolve_count = 0;
+  f.ts_has_pending = false;
+  f.prof_draws = 0;
+  f.prof_shadow_draws = 0;
+  f.prof_depth_draws = 0;
+  f.prof_full_draws = 0;
+  f.prof_half_draws = 0;
+  f.prof_res_copy = 0;
+  f.prof_res_blit = 0;
+  f.prof_res_other = 0;
+  f.prof_res_skip = 0;
+  f.prof_barrier_calls = 0;
+  f.prof_barriers = 0;
+  f.prof_replay_us = 0;
+  f.prof_pop_wait_us = 0;
+  f.prof_aoaa_cpu_us = 0;
+  f.prof_e2p_cpu_us = 0;
+  f.prof_sync_lag_us = 0;
+  f.prof_worker_frame_start_ns = 0;
   const HRESULT alloc_hr = f.allocator->Reset();
   if (FAILED(alloc_hr)) {
     static int s_alloc_err = 0;
@@ -1457,6 +1712,10 @@ void D3D12Backend::WorkerBeginFrame(uint32_t slot) {
   }
   TransitionResource(backbuffers_[worker_backbuffer_index_].Get(), D3D12_RESOURCE_STATE_PRESENT,
                      D3D12_RESOURCE_STATE_RENDER_TARGET);
+  if (gpu_prof_enabled_ && f.ts_query_heap && f.ts_readback) {
+    cmd_list_->EndQuery(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    f.ts_used_mask |= 1u;
+  }
   worker_frame_number_.fetch_add(1u, std::memory_order_release);
   worker_frame_open_ = true;
 }
@@ -1473,6 +1732,7 @@ void D3D12Backend::WorkerBindBackbufferTarget(uint32_t width, uint32_t height) {
 
 bool D3D12Backend::BeginFrame() {
   if (t_is_replay_worker) return worker_frame_open_;
+  if (shutting_down_.load(std::memory_order_acquire)) return false;
   if (device_lost_.load(std::memory_order_acquire)) return false;
   if (!EnsureInitialized()) return false;
   if (frame_open_) return true;
@@ -1492,6 +1752,115 @@ bool D3D12Backend::BeginFrame() {
   }
 
   auto& f = frames_[frame_index_];
+  if (gpu_prof_enabled_ && f.ts_has_pending && f.ts_cpu_ptr && ts_freq_ > 0) {
+    const double tick_to_ms = 1000.0 / static_cast<double>(ts_freq_);
+    auto span_ms = [&](uint32_t s, uint32_t e) -> double {
+      const uint64_t a = f.ts_cpu_ptr[s];
+      const uint64_t b = f.ts_cpu_ptr[e];
+      return (b >= a) ? (static_cast<double>(b - a) * tick_to_ms) : 0.0;
+    };
+    const double tot_ms = ((f.ts_used_mask & 3u) == 3u) ? span_ms(0, 1) : 0.0;
+    prof_gpu_total_ms_ += tot_ms;
+    if (tot_ms > prof_gpu_total_max_ms_) prof_gpu_total_max_ms_ = tot_ms;
+    if ((f.ts_used_mask & (3u << 2)) == (3u << 2)) prof_gpu_ao_ms_ += span_ms(2, 3);
+    if ((f.ts_used_mask & (3u << 4)) == (3u << 4)) prof_gpu_aa_ms_ += span_ms(4, 5);
+    if ((f.ts_used_mask & ((1u << 4) | (1u << 11))) == ((1u << 4) | (1u << 11))) {
+      prof_gpu_aa_mv_ms_ += span_ms(4, 11);
+    }
+    if ((f.ts_used_mask & (3u << 6)) == (3u << 6)) prof_gpu_post_copy_ms_ += span_ms(6, 7);
+    if ((f.ts_used_mask & (3u << 8)) == (3u << 8)) prof_gpu_blit_ms_ += span_ms(8, 9);
+    if ((f.ts_used_mask & ((1u << 10) | (1u << 1))) == ((1u << 10) | (1u << 1))) {
+      prof_gpu_ui_ms_ += span_ms(10, 1);
+    }
+    for (uint32_t ri = 0; ri < f.ts_resolve_count; ++ri) {
+      const double rm = span_ms(12u + ri * 2u, 13u + ri * 2u);
+      const uint8_t rk = f.ts_resolve_kind[ri];
+      if (rk == 1u) prof_gpu_res_copy_ms_ += rm;
+      else if (rk == 2u) prof_gpu_res_blit_ms_ += rm;
+      else prof_gpu_res_other_ms_ += rm;
+    }
+    prof_wait_ms_ += static_cast<double>(last_wait_us_.load(std::memory_order_relaxed)) / 1000.0;
+    prof_present_ms_ +=
+        static_cast<double>(last_present_us_.load(std::memory_order_relaxed)) / 1000.0;
+    prof_replay_ms_ += static_cast<double>(f.prof_replay_us) / 1000.0;
+    prof_pop_wait_ms_ += static_cast<double>(f.prof_pop_wait_us) / 1000.0;
+    prof_aoaa_cpu_ms_ += static_cast<double>(f.prof_aoaa_cpu_us) / 1000.0;
+    prof_e2p_cpu_ms_ += static_cast<double>(f.prof_e2p_cpu_us) / 1000.0;
+    prof_sum_draws_ += f.prof_draws;
+    prof_sum_shadow_ += f.prof_shadow_draws;
+    prof_sum_depth_ += f.prof_depth_draws;
+    prof_sum_full_ += f.prof_full_draws;
+    prof_sum_half_ += f.prof_half_draws;
+    prof_sum_res_copy_ += f.prof_res_copy;
+    prof_sum_res_blit_ += f.prof_res_blit;
+    prof_sum_res_other_ += f.prof_res_other;
+    prof_sum_res_skip_ += f.prof_res_skip;
+    prof_sum_bar_calls_ += f.prof_barrier_calls;
+    prof_sum_bars_ += f.prof_barriers;
+    f.ts_has_pending = false;
+    ++prof_frames_;
+    if (prof_frames_ >= 120u) {
+      const double nf = static_cast<double>(prof_frames_);
+      const double gpu_tot = prof_gpu_total_ms_ / nf;
+      const double gpu_ao = prof_gpu_ao_ms_ / nf;
+      const double gpu_aa = prof_gpu_aa_ms_ / nf;
+      const double gpu_aa_mv = prof_gpu_aa_mv_ms_ / nf;
+      const double gpu_pc = prof_gpu_post_copy_ms_ / nf;
+      const double gpu_rc = prof_gpu_res_copy_ms_ / nf;
+      const double gpu_rb = prof_gpu_res_blit_ms_ / nf;
+      const double gpu_ro = prof_gpu_res_other_ms_ / nf;
+      const double gpu_bl = prof_gpu_blit_ms_ / nf;
+      const double gpu_ui = prof_gpu_ui_ms_ / nf;
+      const double gpu_sc = gpu_tot - (gpu_ao + gpu_aa + gpu_pc + gpu_rc + gpu_rb + gpu_ro + gpu_bl + gpu_ui);
+      REXLOG_INFO(
+          "D3D12Backend [gpu_prof]: n={} gpu={:.2f}ms(max={:.2f}) [scene={:.2f} ao={:.2f} aa={:.2f}(mv={:.2f}) "
+          "pcopy={:.2f} rcopy={:.2f} rblit={:.2f} roth={:.2f} pblit={:.2f} ui={:.2f}] "
+          "cpu/f [guest={:.2f}(pre={:.2f} dr={:.2f}) drain={:.2f} replay={:.2f}(popw={:.2f} aoaa={:.2f} e2p={:.2f}) gwait={:.2f} pres={:.2f}] "
+          "cnt/f [dr={} sh={} dp={} full={} half={} rc={} rb={} rsk={} bar={}/{}]",
+          prof_frames_, gpu_tot, prof_gpu_total_max_ms_, gpu_sc, gpu_ao, gpu_aa, gpu_aa_mv, gpu_pc,
+          gpu_rc, gpu_rb, gpu_ro, gpu_bl, gpu_ui, prof_guest_ms_ / nf, prof_guest_pre_ms_ / nf,
+          prof_guest_draw_ms_ / nf, prof_drain_ms_ / nf, prof_replay_ms_ / nf,
+          prof_pop_wait_ms_ / nf, prof_aoaa_cpu_ms_ / nf, prof_e2p_cpu_ms_ / nf, prof_wait_ms_ / nf,
+          prof_present_ms_ / nf, prof_sum_draws_ / prof_frames_, prof_sum_shadow_ / prof_frames_,
+          prof_sum_depth_ / prof_frames_, prof_sum_full_ / prof_frames_,
+          prof_sum_half_ / prof_frames_, prof_sum_res_copy_ / prof_frames_,
+          prof_sum_res_blit_ / prof_frames_, prof_sum_res_skip_ / prof_frames_,
+          prof_sum_bar_calls_ / prof_frames_, prof_sum_bars_ / prof_frames_);
+      prof_frames_ = 0;
+      prof_gpu_total_ms_ = 0.0;
+      prof_gpu_total_max_ms_ = 0.0;
+      prof_gpu_ao_ms_ = 0.0;
+      prof_gpu_aa_ms_ = 0.0;
+      prof_gpu_aa_mv_ms_ = 0.0;
+      prof_gpu_post_copy_ms_ = 0.0;
+      prof_gpu_res_copy_ms_ = 0.0;
+      prof_gpu_res_blit_ms_ = 0.0;
+      prof_gpu_res_other_ms_ = 0.0;
+      prof_gpu_blit_ms_ = 0.0;
+      prof_gpu_ui_ms_ = 0.0;
+      prof_guest_ms_ = 0.0;
+      prof_guest_pre_ms_ = 0.0;
+      prof_guest_draw_ms_ = 0.0;
+      prof_drain_ms_ = 0.0;
+      prof_wait_ms_ = 0.0;
+      prof_present_ms_ = 0.0;
+      prof_replay_ms_ = 0.0;
+      prof_pop_wait_ms_ = 0.0;
+      prof_aoaa_cpu_ms_ = 0.0;
+      prof_e2p_cpu_ms_ = 0.0;
+      prof_sum_draws_ = 0;
+      prof_sum_shadow_ = 0;
+      prof_sum_depth_ = 0;
+      prof_sum_full_ = 0;
+      prof_sum_half_ = 0;
+      prof_sum_res_copy_ = 0;
+      prof_sum_res_blit_ = 0;
+      prof_sum_res_other_ = 0;
+      prof_sum_res_skip_ = 0;
+      prof_sum_bar_calls_ = 0;
+      prof_sum_bars_ = 0;
+    }
+  }
   f.transient_resources.clear();
   {
     std::lock_guard<std::mutex> plock(pending_res_mutex_);
@@ -1795,6 +2164,38 @@ void D3D12Backend::WorkerEndFrameAndPresent(uint32_t /*slot*/, uint64_t guest_se
 
   TransitionResource(backbuffers_[worker_backbuffer_index_].Get(),
                      D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+  {
+    auto& f = frames_[active_frame_slot()];
+    if (gpu_prof_enabled_ && f.ts_query_heap && f.ts_readback) {
+      cmd_list_->EndQuery(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+      f.ts_used_mask |= 2u;
+      if ((f.ts_used_mask & 3u) == 3u) {
+        cmd_list_->ResolveQueryData(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                                    f.ts_readback.Get(), 0);
+      }
+      for (uint32_t pair_base = 2u; pair_base <= 8u; pair_base += 2u) {
+        if ((f.ts_used_mask & (3u << pair_base)) == (3u << pair_base)) {
+          cmd_list_->ResolveQueryData(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, pair_base,
+                                      2, f.ts_readback.Get(),
+                                      static_cast<UINT64>(pair_base) * sizeof(uint64_t));
+        }
+      }
+      if ((f.ts_used_mask & (1u << 10)) != 0u) {
+        cmd_list_->ResolveQueryData(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 10, 1,
+                                    f.ts_readback.Get(), 10ull * sizeof(uint64_t));
+      }
+      if ((f.ts_used_mask & (1u << 11)) != 0u) {
+        cmd_list_->ResolveQueryData(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 11, 1,
+                                    f.ts_readback.Get(), 11ull * sizeof(uint64_t));
+      }
+      if (f.ts_resolve_count > 0u) {
+        cmd_list_->ResolveQueryData(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 12,
+                                    f.ts_resolve_count * 2u, f.ts_readback.Get(),
+                                    12ull * sizeof(uint64_t));
+      }
+      f.ts_has_pending = true;
+    }
+  }
 
   HRESULT close_hr = cmd_list_->Close();
   if (FAILED(close_hr)) {
@@ -1874,6 +2275,15 @@ void D3D12Backend::WorkerEndFrameAndPresent(uint32_t /*slot*/, uint64_t guest_se
       ID3D12CommandList* lists[1] = {cmd_list_.Get()};
       queue_->ExecuteCommandLists(1, lists);
     }
+  } else {
+    queue_->Signal(fence_.Get(), fence_val);
+    worker_pending_fence_val_ = fence_val + 1u;
+    worker_frame_open_ = false;
+    if (guest_seq != 0) {
+      worker_done_frame_seq_.store(guest_seq, std::memory_order_release);
+      NotifySyncWaiter();
+    }
+    return;
   }
 
   UINT sync_interval = vsync ? 1 : 0;
@@ -1941,7 +2351,10 @@ void D3D12Backend::WorkerEndFrameAndPresent(uint32_t /*slot*/, uint64_t guest_se
 }
 
 void D3D12Backend::EndFrameAndPresent(bool vsync) {
-  if (!initialized_.load(std::memory_order_acquire)) return;
+  if (!initialized_.load(std::memory_order_acquire) ||
+      shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
   if (!frame_open_) {
     if (!BeginFrame()) return;
   }
@@ -2027,7 +2440,7 @@ UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment,
     f.upload_bytes[ti] += size;
     ++f.upload_calls[ti];
     const uint32_t aligned = (f.upload_offset + alignment - 1u) & ~(alignment - 1u);
-    if (aligned + size + kCbTailGuardBytes <= kUploadRingBytesPerFrame) {
+    if (aligned + size + kCbTailGuardBytes <= upload_ring_bytes_) {
       out.cpu_ptr = f.upload_cpu_ptr + aligned;
       out.gpu_addr = f.upload_gpu_base + aligned;
       out.offset = aligned;
@@ -2091,7 +2504,7 @@ UploadAllocation D3D12Backend::AllocateUpload(uint32_t size, uint32_t alignment,
       REXLOG_INFO(
           "D3D12Backend: allocated {} MB upload overflow chunk (primary={} MB, req={}, "
           "tex={:.1f}MB vf_s={:.1f}MB vf_d={:.1f}MB vf_d_n={} vb_s={:.1f}MB vb_d={:.1f}MB ib={:.1f}MB oth={:.1f}MB)",
-          chunk_bytes / (1024u * 1024u), kUploadRingBytesPerFrame / (1024u * 1024u), size,
+          chunk_bytes / (1024u * 1024u), upload_ring_bytes_ / (1024u * 1024u), size,
           mb(UploadTag::kTex), mb(UploadTag::kVfStatic), mb(UploadTag::kVfDyn),
           f.upload_calls[static_cast<size_t>(UploadTag::kVfDyn)],
           mb(UploadTag::kVbStatic), mb(UploadTag::kVbDyn), mb(UploadTag::kIb),
@@ -2181,6 +2594,25 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12Backend::current_backbuffer_rtv() const {
   return h;
 }
 
+void D3D12Backend::TransitionResources(const D3D12_RESOURCE_BARRIER* barriers, uint32_t count) {
+  if (!barriers || count == 0u) return;
+  if (render_thread_enabled_ && !t_is_replay_worker) {
+    uint32_t off = 0u;
+    while (off < count) {
+      const uint32_t n = std::min<uint32_t>(count - off, 8u);
+      cmd_recorder_.ResourceBarrier(n, barriers + off);
+      off += n;
+    }
+    return;
+  }
+  if (gpu_prof_enabled_) {
+    auto& f = frames_[active_frame_slot()];
+    ++f.prof_barrier_calls;
+    f.prof_barriers += count;
+  }
+  cmd_list_->ResourceBarrier(count, barriers);
+}
+
 void D3D12Backend::TransitionResource(ID3D12Resource* res, D3D12_RESOURCE_STATES before,
                                       D3D12_RESOURCE_STATES after) {
   if (!res || before == after) return;
@@ -2190,11 +2622,82 @@ void D3D12Backend::TransitionResource(ID3D12Resource* res, D3D12_RESOURCE_STATES
   b.Transition.StateBefore = before;
   b.Transition.StateAfter = after;
   b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-  if (render_thread_enabled_ && !t_is_replay_worker) {
-    cmd_recorder_.ResourceBarrier(1, &b);
-    return;
+  TransitionResources(&b, 1u);
+}
+
+void D3D12Backend::GpuProfMark(GpuProfMarkId mark) {
+  if (!gpu_prof_enabled_ || !worker_frame_open_ || !cmd_list_) return;
+  auto& f = frames_[active_frame_slot()];
+  if (!f.ts_query_heap || !f.ts_readback) return;
+  const uint32_t idx = static_cast<uint32_t>(mark);
+  if (idx >= 12u) return;
+  cmd_list_->EndQuery(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, idx);
+  f.ts_used_mask |= (1u << idx);
+}
+
+uint32_t D3D12Backend::GpuProfBeginResolve(uint8_t kind) {
+  if (!gpu_prof_enabled_ || !worker_frame_open_ || !cmd_list_) return UINT32_MAX;
+  auto& f = frames_[active_frame_slot()];
+  if (kind == 1u) ++f.prof_res_copy;
+  else if (kind == 2u) ++f.prof_res_blit;
+  else ++f.prof_res_other;
+  if (!f.ts_query_heap || !f.ts_readback || f.ts_resolve_count >= kMaxTimedResolves) {
+    return UINT32_MAX;
   }
-  cmd_list_->ResourceBarrier(1, &b);
+  const uint32_t idx = f.ts_resolve_count++;
+  f.ts_resolve_kind[idx] = kind;
+  cmd_list_->EndQuery(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 12u + idx * 2u);
+  return idx;
+}
+
+void D3D12Backend::GpuProfEndResolve(uint32_t idx) {
+  if (idx == UINT32_MAX || !gpu_prof_enabled_ || !worker_frame_open_ || !cmd_list_) return;
+  auto& f = frames_[active_frame_slot()];
+  if (!f.ts_query_heap || idx >= kMaxTimedResolves) return;
+  cmd_list_->EndQuery(f.ts_query_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 13u + idx * 2u);
+}
+
+void D3D12Backend::GpuProfAddDraw(bool is_shadow, bool is_depth_only, bool is_full_res,
+                                  bool is_half_res) {
+  if (!gpu_prof_enabled_) return;
+  auto& f = frames_[active_frame_slot()];
+  ++f.prof_draws;
+  if (is_shadow) ++f.prof_shadow_draws;
+  else if (is_depth_only) ++f.prof_depth_draws;
+  else if (is_full_res) ++f.prof_full_draws;
+  else if (is_half_res) ++f.prof_half_draws;
+}
+
+void D3D12Backend::GpuProfAddBarrierCall(uint32_t count) {
+  if (!gpu_prof_enabled_) return;
+  auto& f = frames_[active_frame_slot()];
+  ++f.prof_barrier_calls;
+  f.prof_barriers += count;
+}
+
+void D3D12Backend::GpuProfAddResolveSkipped() {
+  if (!gpu_prof_enabled_) return;
+  ++frames_[active_frame_slot()].prof_res_skip;
+}
+
+void D3D12Backend::GpuProfRecordAoAaCpu(uint64_t aoaa_us) {
+  if (!gpu_prof_enabled_) return;
+  frames_[active_frame_slot()].prof_aoaa_cpu_us += aoaa_us;
+}
+
+void D3D12Backend::GpuProfRecordGuestSwap(uint64_t guest_work_us, uint64_t drain_wait_us,
+                                          uint64_t guest_pre_draw_us,
+                                          uint64_t guest_draw_span_us) {
+  if (!gpu_prof_enabled_) return;
+  prof_guest_ms_ += static_cast<double>(guest_work_us) / 1000.0;
+  prof_guest_pre_ms_ += static_cast<double>(guest_pre_draw_us) / 1000.0;
+  prof_guest_draw_ms_ += static_cast<double>(guest_draw_span_us) / 1000.0;
+  prof_drain_ms_ += static_cast<double>(drain_wait_us) / 1000.0;
+}
+
+void D3D12Backend::GpuProfRecordReplayTime(uint64_t replay_us) {
+  if (!gpu_prof_enabled_) return;
+  frames_[active_frame_slot()].prof_replay_us += replay_us;
 }
 
 void D3D12Backend::TrackFrameResource(ComPtr<ID3D12Resource> res) {

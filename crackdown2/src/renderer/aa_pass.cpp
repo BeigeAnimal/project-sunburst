@@ -1362,6 +1362,7 @@ bool AAPass::RunDlaa(ReplayCmdList* cmd, const AAPassInputs& inputs) {
   }
 
   // Transition inputs to NON_PIXEL_SHADER_RESOURCE (DLSS runs on compute) and output to UAV.
+  backend.GpuProfMark(D3D12Backend::GpuProfMarkId::kAaMvEnd);
   emit_barriers({
       make_bar(mv_tex_.Get(), mv_tex_state_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
       make_bar(dlaa_depth_tex_.Get(), dlaa_depth_state_,
@@ -1390,20 +1391,42 @@ bool AAPass::RunDlaa(ReplayCmdList* cmd, const AAPassInputs& inputs) {
 
   auto* dlss_handle = dlss_handle_;
   auto* ngx_params = ngx_params_;
-  backend.SubmitCallback([dlss_handle, ngx_params, ep](ID3D12GraphicsCommandList* raw_cmd) {
-    NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = ep;
-    NVSDK_NGX_Result res =
-        NGX_D3D12_EVALUATE_DLSS_EXT(raw_cmd, dlss_handle, ngx_params, &eval_params);
-    D3D12Backend::Instance().InvalidateDescriptorHeaps();
-    if (NVSDK_NGX_FAILED(res)) {
-      static int s_dlss_warn = 0;
-      if (s_dlss_warn < 5) {
-        ++s_dlss_warn;
-        REXLOG_WARN("AAPass: NGX_D3D12_EVALUATE_DLSS_EXT failed (0x{:08X})",
-                    static_cast<uint32_t>(res));
+  const bool inline_cb = backend.IsOnReplayWorker() || !backend.render_thread_enabled();
+  bool eval_ok = true;
+  if (inline_cb) {
+    eval_ok = false;
+    backend.SubmitCallback([dlss_handle, ngx_params, ep, &eval_ok](ID3D12GraphicsCommandList* raw_cmd) {
+      NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = ep;
+      NVSDK_NGX_Result res =
+          NGX_D3D12_EVALUATE_DLSS_EXT(raw_cmd, dlss_handle, ngx_params, &eval_params);
+      D3D12Backend::Instance().InvalidateDescriptorHeaps();
+      if (NVSDK_NGX_FAILED(res)) {
+        static int s_dlss_warn = 0;
+        if (s_dlss_warn < 5) {
+          ++s_dlss_warn;
+          REXLOG_WARN("AAPass: NGX_D3D12_EVALUATE_DLSS_EXT failed (0x{:08X})",
+                      static_cast<uint32_t>(res));
+        }
+      } else {
+        eval_ok = true;
       }
-    }
-  });
+    });
+  } else {
+    backend.SubmitCallback([dlss_handle, ngx_params, ep](ID3D12GraphicsCommandList* raw_cmd) {
+      NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = ep;
+      NVSDK_NGX_Result res =
+          NGX_D3D12_EVALUATE_DLSS_EXT(raw_cmd, dlss_handle, ngx_params, &eval_params);
+      D3D12Backend::Instance().InvalidateDescriptorHeaps();
+      if (NVSDK_NGX_FAILED(res)) {
+        static int s_dlss_warn = 0;
+        if (s_dlss_warn < 5) {
+          ++s_dlss_warn;
+          REXLOG_WARN("AAPass: NGX_D3D12_EVALUATE_DLSS_EXT failed (0x{:08X})",
+                      static_cast<uint32_t>(res));
+        }
+      }
+    });
+  }
   backend.InvalidateDescriptorHeaps();
   emit_barriers({
       make_bar(inputs.color_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -1411,7 +1434,7 @@ bool AAPass::RunDlaa(ReplayCmdList* cmd, const AAPassInputs& inputs) {
       make_bar(aa_output_.Get(), aa_output_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
   });
   aa_output_state_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-  return true;
+  return eval_ok;
 #else
   (void)cmd;
   (void)inputs;
@@ -1754,18 +1777,38 @@ bool AAPass::RunXess(ReplayCmdList* cmd, const AAPassInputs& inputs) {
   ep.inputHeight = inputs.height;
 
   auto* xess_ctx = xess_ctx_;
-  backend.SubmitCallback([xess_ctx, ep](ID3D12GraphicsCommandList* raw_cmd) {
-    xess_d3d12_execute_params_t exec_params = ep;
-    xess_result_t res = g_xess_api.d3d12_execute(xess_ctx, raw_cmd, &exec_params);
-    D3D12Backend::Instance().InvalidateDescriptorHeaps();
-    if (res < XESS_RESULT_SUCCESS) {
-      static int s_xess_warn = 0;
-      if (s_xess_warn < 5) {
-        ++s_xess_warn;
-        REXLOG_WARN("AAPass: xessD3D12Execute failed ({})", static_cast<int>(res));
+  const bool inline_cb = backend.IsOnReplayWorker() || !backend.render_thread_enabled();
+  bool eval_ok = true;
+  if (inline_cb) {
+    eval_ok = false;
+    backend.SubmitCallback([xess_ctx, ep, &eval_ok](ID3D12GraphicsCommandList* raw_cmd) {
+      xess_d3d12_execute_params_t exec_params = ep;
+      xess_result_t res = g_xess_api.d3d12_execute(xess_ctx, raw_cmd, &exec_params);
+      D3D12Backend::Instance().InvalidateDescriptorHeaps();
+      if (res < XESS_RESULT_SUCCESS) {
+        static int s_xess_warn = 0;
+        if (s_xess_warn < 5) {
+          ++s_xess_warn;
+          REXLOG_WARN("AAPass: xessD3D12Execute failed ({})", static_cast<int>(res));
+        }
+      } else {
+        eval_ok = true;
       }
-    }
-  });
+    });
+  } else {
+    backend.SubmitCallback([xess_ctx, ep](ID3D12GraphicsCommandList* raw_cmd) {
+      xess_d3d12_execute_params_t exec_params = ep;
+      xess_result_t res = g_xess_api.d3d12_execute(xess_ctx, raw_cmd, &exec_params);
+      D3D12Backend::Instance().InvalidateDescriptorHeaps();
+      if (res < XESS_RESULT_SUCCESS) {
+        static int s_xess_warn = 0;
+        if (s_xess_warn < 5) {
+          ++s_xess_warn;
+          REXLOG_WARN("AAPass: xessD3D12Execute failed ({})", static_cast<int>(res));
+        }
+      }
+    });
+  }
   backend.InvalidateDescriptorHeaps();
   emit_barriers({
       make_bar(inputs.color_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -1773,7 +1816,7 @@ bool AAPass::RunXess(ReplayCmdList* cmd, const AAPassInputs& inputs) {
       make_bar(aa_output_.Get(), aa_output_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
   });
   aa_output_state_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-  return true;
+  return eval_ok;
 #else
   (void)cmd;
   (void)inputs;

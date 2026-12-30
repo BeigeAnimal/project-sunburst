@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "cd2_log.h"
@@ -11,12 +12,28 @@ namespace crackdown2::renderer {
 
 namespace {
 
+bool AoNoHalfDepthEnv() {
+#if defined(_WIN32)
+  char* val = nullptr;
+  size_t len = 0;
+  bool off = false;
+  if (_dupenv_s(&val, &len, "CD2_AO_NO_HALFDEPTH") == 0 && val) {
+    off = (val[0] == '1');
+    std::free(val);
+  }
+  return off;
+#else
+  const char* val = std::getenv("CD2_AO_NO_HALFDEPTH");
+  return val && val[0] == '1';
+#endif
+}
+
 // Root signature layout:
 //   [0] Root 32-bit constants (b0, 12 uints / floats):
 //       inv_w, inv_h, tan_half_fov_x, tan_half_fov_y,
 //       proj_p23, proj_p22_over_p32, param0 (radius / blur_dx), param1 (intensity / blur_dy),
 //       param2 (bias / sharpness), param3 (power), proj_offset_x, proj_offset_y
-//   [1..3] Descriptor tables: 3 SRVs (t0, t1, t2) — all shaders use .Load() / .GetDimensions()
+//   [1..4] Descriptor tables: 4 SRVs (t0, t1, t2, t3) — all shaders use .Load() / .GetDimensions()
 struct AORootConstants {
   float inv_w;
   float inv_h;
@@ -47,6 +64,7 @@ cbuffer AOParams : register(b0) {
 Texture2D<float4> g_Tex0 : register(t0);
 Texture2D<float4> g_Tex1 : register(t1);
 Texture2D<float4> g_Tex2 : register(t2);
+Texture2D<float>  g_Tex3 : register(t3);
 
 struct VSOut {
   float4 pos : SV_Position;
@@ -67,15 +85,31 @@ float3 ReconstructViewPos(float2 uv, float linearZ) {
 // Fetch view-space position at an exact integer depth texel, pairing the loaded depth
 // with its exact texel-center UV so half-res point sampling never hits integer texel
 // boundaries (which otherwise causes periodic mod-45 horizontal normal/AO banding).
-float3 FetchViewPosTexel(int2 pix, int2 dims, float2 invDims, out float rawD) {
+float3 FetchViewPosTexel(int2 pix, int2 dims, float2 invDims, out float rawZ) {
   int2 cpix = clamp(pix, int2(0, 0), dims - 1);
-  rawD = g_Tex0.Load(int3(cpix, 0)).r;
+#if USE_HALF_DEPTH
+  rawZ = g_Tex0.Load(int3(cpix, 0)).r;
   float2 uv = (float2(cpix) + 0.5) * invDims;
-  return ReconstructViewPos(uv, LinearizeDepth(rawD));
+  return ReconstructViewPos(uv, max(rawZ, 0.1));
+#else
+  rawZ = g_Tex0.Load(int3(cpix, 0)).r;
+  float2 uv = (float2(cpix) + 0.5) * invDims;
+  return ReconstructViewPos(uv, LinearizeDepth(rawZ));
+#endif
 }
 
 bool TryFetchViewPosUV(float2 uv, int2 dims, float2 invDims, out float3 outPos) {
   int2 cpix = clamp(int2(floor(uv * float2(dims))), int2(0, 0), dims - 1);
+#if USE_HALF_DEPTH
+  float linZ = g_Tex0.Load(int3(cpix, 0)).r;
+  if (linZ <= 0.0) {
+    outPos = float3(0.0, 0.0, 0.0);
+    return false;
+  }
+  float2 tuv = (float2(cpix) + 0.5) * invDims;
+  outPos = ReconstructViewPos(tuv, linZ);
+  return true;
+#else
   float rawD = g_Tex0.Load(int3(cpix, 0)).r;
   if (rawD <= 1e-5) {
     outPos = float3(0.0, 0.0, 0.0);
@@ -84,6 +118,7 @@ bool TryFetchViewPosUV(float2 uv, int2 dims, float2 invDims, out float3 outPos) 
   float2 tuv = (float2(cpix) + 0.5) * invDims;
   outPos = ReconstructViewPos(tuv, LinearizeDepth(rawD));
   return true;
+#endif
 }
 
 // Edge-preserving view-space normal reconstruction at exact +-1 full-res depth texels
@@ -141,6 +176,20 @@ VSOut main(uint id : SV_VertexID) {
 }
 )HLSL";
 
+// Pass 0: Downsample & pre-linearize full-res D32S8 depth into compact half-res R32_FLOAT
+// (3.6 MB @ 1440p, fits in RTX 3070 L2 cache, eliminates 37x LinearizeDepth divisions per pixel).
+static const char* kDepthDownsamplePsBody = R"HLSL(
+float main(VSOut inp) : SV_Target {
+  uint dw, dh;
+  g_Tex0.GetDimensions(dw, dh);
+  int2 dims = int2(dw, dh);
+  int2 cPix = clamp(int2(inp.pos.xy) * 2, int2(0, 0), dims - 1);
+  float rawD = g_Tex0.Load(int3(cPix, 0)).r;
+  if (rawD <= 1e-5) return 0.0;
+  return LinearizeDepth(rawD);
+}
+)HLSL";
+
 // 1. Classic Screen-Space Ambient Occlusion (SSAO): 16-tap rotated Vogel-disk hemisphere.
 static const char* kSsaoPsBody = R"HLSL(
 float4 main(VSOut inp) : SV_Target {
@@ -148,11 +197,17 @@ float4 main(VSOut inp) : SV_Target {
   g_Tex0.GetDimensions(dw, dh);
   int2 dims = int2(dw, dh);
   float2 invDims = 1.0 / float2(dims);
+#if USE_HALF_DEPTH
+  int2 cPix = clamp(int2(inp.pos.xy), int2(0, 0), dims - 1);
+  float rawD;
+  float3 P = FetchViewPosTexel(cPix, dims, invDims, rawD);
+  if (rawD <= 0.0 || P.z > 120.0) return float4(1.0, 1.0, 1.0, 1.0);
+#else
   int2 cPix = clamp(int2(inp.pos.xy) * 2, int2(0, 0), dims - 1);
-
   float rawD;
   float3 P = FetchViewPosTexel(cPix, dims, invDims, rawD);
   if (rawD <= 1e-5 || P.z > 120.0) return float4(1.0, 1.0, 1.0, 1.0);
+#endif
 
   float3 N = ReconstructNormalTexel(cPix, dims, invDims, P);
   float2 centerUV = (float2(cPix) + 0.5) * invDims;
@@ -211,11 +266,17 @@ float4 main(VSOut inp) : SV_Target {
   g_Tex0.GetDimensions(dw, dh);
   int2 dims = int2(dw, dh);
   float2 invDims = 1.0 / float2(dims);
+#if USE_HALF_DEPTH
+  int2 cPix = clamp(int2(inp.pos.xy), int2(0, 0), dims - 1);
+  float rawD;
+  float3 P = FetchViewPosTexel(cPix, dims, invDims, rawD);
+  if (rawD <= 0.0 || P.z > 120.0) return float4(1.0, 1.0, 1.0, 1.0);
+#else
   int2 cPix = clamp(int2(inp.pos.xy) * 2, int2(0, 0), dims - 1);
-
   float rawD;
   float3 P = FetchViewPosTexel(cPix, dims, invDims, rawD);
   if (rawD <= 1e-5 || P.z > 120.0) return float4(1.0, 1.0, 1.0, 1.0);
+#endif
 
   float3 N = ReconstructNormalTexel(cPix, dims, invDims, P);
   float2 centerUV = (float2(cPix) + 0.5) * invDims;
@@ -295,11 +356,17 @@ float4 main(VSOut inp) : SV_Target {
   g_Tex0.GetDimensions(dw, dh);
   int2 dims = int2(dw, dh);
   float2 invDims = 1.0 / float2(dims);
+#if USE_HALF_DEPTH
+  int2 cPix = clamp(int2(inp.pos.xy), int2(0, 0), dims - 1);
+  float rawD;
+  float3 P = FetchViewPosTexel(cPix, dims, invDims, rawD);
+  if (rawD <= 0.0 || P.z > 120.0) return float4(1.0, 1.0, 1.0, 1.0);
+#else
   int2 cPix = clamp(int2(inp.pos.xy) * 2, int2(0, 0), dims - 1);
-
   float rawD;
   float3 P = FetchViewPosTexel(cPix, dims, invDims, rawD);
   if (rawD <= 1e-5 || P.z > 120.0) return float4(1.0, 1.0, 1.0, 1.0);
+#endif
 
   float3 N = ReconstructNormalTexel(cPix, dims, invDims, P);
   float2 centerUV = (float2(cPix) + 0.5) * invDims;
@@ -371,13 +438,17 @@ float4 main(VSOut inp) : SV_Target {
   int2 depthDims = int2(dw, dh);
   int2 aoDims = int2(aw, ah);
   int2 aoPix = clamp(int2(inp.pos.xy), int2(0, 0), aoDims - 1);
+#if USE_HALF_DEPTH
+  float centerZ = g_Tex0.Load(int3(aoPix, 0)).r;
+  float centerAO = g_Tex1.Load(int3(aoPix, 0)).r;
+  if (centerZ <= 0.0) return float4(1.0, 1.0, 1.0, 1.0);
+#else
   int2 depthPix = clamp(aoPix * 2, int2(0, 0), depthDims - 1);
-
   float centerD = g_Tex0.Load(int3(depthPix, 0)).r;
   float centerAO = g_Tex1.Load(int3(aoPix, 0)).r;
   if (centerD <= 1e-5) return float4(1.0, 1.0, 1.0, 1.0);
-
   float centerZ = LinearizeDepth(centerD);
+#endif
   int2 stepDir = int2(int(round(g_Param0)), int(round(g_Param1)));
   float sharpness = g_Param2;
   float depthScale = -sharpness / max(centerZ, 0.25);
@@ -392,10 +463,15 @@ float4 main(VSOut inp) : SV_Target {
     [unroll]
     for (int sgn = -1; sgn <= 1; sgn += 2) {
       int2 sAoPix = clamp(aoPix + stepDir * (i * sgn), int2(0, 0), aoDims - 1);
+#if USE_HALF_DEPTH
+      float sz = g_Tex0.Load(int3(sAoPix, 0)).r;
+      if (sz <= 0.0) continue;
+#else
       int2 sDepthPix = clamp(sAoPix * 2, int2(0, 0), depthDims - 1);
       float sd = g_Tex0.Load(int3(sDepthPix, 0)).r;
       if (sd <= 1e-5) continue;
       float sz = LinearizeDepth(sd);
+#endif
       float wDepth = exp(abs(sz - centerZ) * depthScale);
       float w = kGauss[i] * wDepth;
       aoSum += g_Tex1.Load(int3(sAoPix, 0)).r * w;
@@ -450,9 +526,14 @@ float4 main(VSOut inp) : SV_Target {
   float wSum = 0.0;
   [unroll]
   for (int i = 0; i < 4; ++i) {
+#if USE_HALF_DEPTH
+    float sz = g_Tex3.Load(int3(aoCoords[i], 0)).r;
+    sz = (sz > 0.0) ? sz : 2000.0;
+#else
     int2 dPix = clamp(aoCoords[i] * 2, int2(0, 0), fullDims - 1);
     float sd = g_Tex2.Load(int3(dPix, 0)).r;
     float sz = (sd > 1e-5) ? LinearizeDepth(sd) : 2000.0;
+#endif
     float w = bw[i] * exp(abs(sz - centerZ) * depthScale);
     aoSum += g_Tex1.Load(int3(aoCoords[i], 0)).r * w;
     wSum += w;
@@ -473,6 +554,7 @@ AOPass::~AOPass() { Shutdown(); }
 
 void AOPass::Shutdown() {
   ReleaseTargets();
+  depth_ds_pso_.Reset();
   ssao_pso_.Reset();
   cacao_pso_.Reset();
   hbao_pso_.Reset();
@@ -495,6 +577,7 @@ void AOPass::ReleaseTargets() {
     }
     st = D3D12_RESOURCE_STATE_COMMON;
   };
+  release_tex(ao_depth_, ao_depth_state_);
   release_tex(ao_raw_, ao_raw_state_);
   release_tex(ao_blur_tmp_, ao_blur_tmp_state_);
   release_tex(color_out_, color_out_state_);
@@ -511,7 +594,8 @@ bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
   auto& sc = ShaderCache::Instance();
 
   if (!root_sig_ready_) {
-    // Root signature: 12 32-bit constants (b0), 3 SRV tables (t0, t1, t2).
+    use_half_depth_ = !AoNoHalfDepthEnv();
+    // Root signature: 12 32-bit constants (b0), 4 SRV tables (t0, t1, t2, t3).
     // All AO shaders use .Load()/.GetDimensions(), so no samplers are needed.
     D3D12_DESCRIPTOR_RANGE srv_range0{};
     srv_range0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -528,7 +612,12 @@ bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
     srv_range2.NumDescriptors = 1;
     srv_range2.BaseShaderRegister = 2;
 
-    D3D12_ROOT_PARAMETER params[4]{};
+    D3D12_DESCRIPTOR_RANGE srv_range3{};
+    srv_range3.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range3.NumDescriptors = 1;
+    srv_range3.BaseShaderRegister = 3;
+
+    D3D12_ROOT_PARAMETER params[5]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.Num32BitValues = sizeof(AORootConstants) / 4;
@@ -549,8 +638,13 @@ bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
     params[3].DescriptorTable.pDescriptorRanges = &srv_range2;
     params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[4].DescriptorTable.NumDescriptorRanges = 1;
+    params[4].DescriptorTable.pDescriptorRanges = &srv_range3;
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
     D3D12_ROOT_SIGNATURE_DESC rs_desc{};
-    rs_desc.NumParameters = 4;
+    rs_desc.NumParameters = 5;
     rs_desc.pParameters = params;
     rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
@@ -579,7 +673,9 @@ bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
   auto MakePso = [&](const char* body, const char* dbg_name, DXGI_FORMAT rt_fmt,
                      ComPtr<ID3D12PipelineState>& out_pso) -> bool {
     if (out_pso) return true;
-    std::string full_src = std::string(kAOCommonHeader) + body;
+    std::string full_src = std::string(use_half_depth_ ? "#define USE_HALF_DEPTH 1\n"
+                                                       : "#define USE_HALF_DEPTH 0\n") +
+                           kAOCommonHeader + body;
     auto ps_bc = sc.CompileHlsl(full_src, true);
     if (ps_bc.empty()) {
       REXLOG_ERROR("AOPass: failed to compile {}", dbg_name);
@@ -607,6 +703,10 @@ bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
     return true;
   };
 
+  if (use_half_depth_) {
+    if (!MakePso(kDepthDownsamplePsBody, "ao_depth_ds_ps", DXGI_FORMAT_R32_FLOAT, depth_ds_pso_))
+      return false;
+  }
   if (!MakePso(kBlurPsBody, "ao_blur_ps", DXGI_FORMAT_R8_UNORM, blur_pso_)) return false;
   if (!MakePso(kCompositePsBody, "ao_composite_ps", DXGI_FORMAT_R8G8B8A8_UNORM, composite_pso_))
     return false;
@@ -624,7 +724,8 @@ bool AOPass::EnsurePipelines(AmbientOcclusionMode mode) {
 
 bool AOPass::EnsureTargets(uint32_t width, uint32_t height) {
   if (width == 0 || height == 0) return false;
-  if (cur_width_ == width && cur_height_ == height && ao_raw_ && ao_blur_tmp_ && color_out_) {
+  if (cur_width_ == width && cur_height_ == height && ao_raw_ && ao_blur_tmp_ && color_out_ &&
+      (!use_half_depth_ || ao_depth_)) {
     return true;
   }
   auto& backend = D3D12Backend::Instance();
@@ -666,6 +767,11 @@ bool AOPass::EnsureTargets(uint32_t width, uint32_t height) {
     return true;
   };
 
+  if (use_half_depth_) {
+    if (!MakeTex(ao_w, ao_h, DXGI_FORMAT_R32_FLOAT, ao_depth_, ao_depth_state_,
+                 ao_depth_rtv_, ao_depth_srv_))
+      return false;
+  }
   if (!MakeTex(ao_w, ao_h, DXGI_FORMAT_R8_UNORM, ao_raw_, ao_raw_state_, ao_raw_rtv_, ao_raw_srv_))
     return false;
   if (!MakeTex(ao_w, ao_h, DXGI_FORMAT_R8_UNORM, ao_blur_tmp_, ao_blur_tmp_state_,
@@ -724,7 +830,10 @@ DescriptorHandle AOPass::Apply(AmbientOcclusionMode mode, const AOPassInputs& in
       s1 = d1;
       ++count;
     }
-    if (count > 0) cmd->ResourceBarrier(count, barriers);
+    if (count > 0) {
+      backend.GpuProfAddBarrierCall(count);
+      cmd->ResourceBarrier(count, barriers);
+    }
   };
 
   backend.SetDescriptorHeapsIfChanged();
@@ -781,12 +890,28 @@ DescriptorHandle AOPass::Apply(AmbientOcclusionMode mode, const AOPassInputs& in
       return {};
   }
 
-  Trans(ao_raw_.Get(), ao_raw_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
-  cmd->OMSetRenderTargets(1, &ao_raw_rtv_.cpu, FALSE, nullptr);
-  cmd->SetPipelineState(ao_pso);
-  cmd->SetGraphicsRoot32BitConstants(0, sizeof(AORootConstants) / 4, &rc, 0);
-  cmd->SetGraphicsRootDescriptorTable(1, inputs.depth_srv.gpu);
-  cmd->DrawInstanced(3, 1, 0, 0);
+  if (use_half_depth_) {
+    Trans2(ao_depth_.Get(), ao_depth_state_, D3D12_RESOURCE_STATE_RENDER_TARGET,
+           ao_raw_.Get(), ao_raw_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmd->OMSetRenderTargets(1, &ao_depth_rtv_.cpu, FALSE, nullptr);
+    cmd->SetPipelineState(depth_ds_pso_.Get());
+    cmd->SetGraphicsRoot32BitConstants(0, sizeof(AORootConstants) / 4, &rc, 0);
+    cmd->SetGraphicsRootDescriptorTable(1, inputs.depth_srv.gpu);
+    cmd->DrawInstanced(3, 1, 0, 0);
+
+    Trans(ao_depth_.Get(), ao_depth_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cmd->OMSetRenderTargets(1, &ao_raw_rtv_.cpu, FALSE, nullptr);
+    cmd->SetPipelineState(ao_pso);
+    cmd->SetGraphicsRootDescriptorTable(1, ao_depth_srv_.gpu);
+    cmd->DrawInstanced(3, 1, 0, 0);
+  } else {
+    Trans(ao_raw_.Get(), ao_raw_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmd->OMSetRenderTargets(1, &ao_raw_rtv_.cpu, FALSE, nullptr);
+    cmd->SetPipelineState(ao_pso);
+    cmd->SetGraphicsRoot32BitConstants(0, sizeof(AORootConstants) / 4, &rc, 0);
+    cmd->SetGraphicsRootDescriptorTable(1, inputs.depth_srv.gpu);
+    cmd->DrawInstanced(3, 1, 0, 0);
+  }
 
   // Pass 2: Horizontal bilateral blur (ao_raw_ -> ao_blur_tmp_).
   Trans2(ao_raw_.Get(), ao_raw_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -820,6 +945,9 @@ DescriptorHandle AOPass::Apply(AmbientOcclusionMode mode, const AOPassInputs& in
   cmd->SetGraphicsRootDescriptorTable(1, inputs.color_srv.gpu);
   cmd->SetGraphicsRootDescriptorTable(2, ao_raw_srv_.gpu);
   cmd->SetGraphicsRootDescriptorTable(3, inputs.depth_srv.gpu);
+  if (use_half_depth_) {
+    cmd->SetGraphicsRootDescriptorTable(4, ao_depth_srv_.gpu);
+  }
   cmd->DrawInstanced(3, 1, 0, 0);
 
   Trans(color_out_.Get(), color_out_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);

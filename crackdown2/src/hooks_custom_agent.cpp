@@ -373,9 +373,49 @@ REX_HOOK_RAW(sub_8289AD08) {
   const uint32_t screen = ctx.r3.u32;
   if (ValidGuest(screen, 780u) && Ld32(base, screen + 412u) != 0u) {
     const uint32_t holder = Ld32(base, screen + 412u);
-    if (holder >= 28u) NoteFrontEndAgentObj(base, holder - 28u);
-    crackdown2::custom_agent::CustomAgentRegistry::Instance().NotifyScreen13Tick(
-        Ld32(base, screen + 772u));
+    const uint32_t agent = holder >= 28u ? (holder - 28u) : 0u;
+    if (agent) NoteFrontEndAgentObj(base, agent);
+    auto& reg = crackdown2::custom_agent::CustomAgentRegistry::Instance();
+    int32_t panel_idx = -1;
+    int32_t item_idx = -1;
+    if (ValidGuest(screen + 32u, 20u)) {
+      const uint32_t raw_panel = Ld32(base, screen + 32u);
+      const uint32_t panels_beg = Ld32(base, screen + 48u);
+      const uint32_t panels_end = Ld32(base, screen + 52u);
+      if (raw_panel < 8u && panels_beg && panels_end > panels_beg &&
+          (raw_panel * 4u) < (panels_end - panels_beg)) {
+        panel_idx = static_cast<int32_t>(raw_panel);
+        const uint32_t panel_ptr = Ld32(base, panels_beg + raw_panel * 4u);
+        if (ValidGuest(panel_ptr + 24u, 4u)) {
+          item_idx = static_cast<int32_t>(Ld32(base, panel_ptr + 24u));
+        }
+      }
+    }
+    reg.NotifyScreen13Tick(Ld32(base, screen + 772u), panel_idx, item_idx);
+    uint8_t fb_head = 0u;
+    uint8_t fb_color = 0u;
+    uint32_t fb_argb = 0xFF273B61u;
+    bool advance_to_color = false;
+    if (agent && ValidGuest(agent, 4u) && Ld32(base, agent) == kFrontEndAgentVt &&
+        reg.ConsumePendingFallback(fb_head, fb_color, fb_argb, advance_to_color)) {
+      const PPCContext saved_ctx = ctx;
+      ctx.r3.u64 = agent;
+      ctx.r4.u64 = fb_head;
+      __imp__sub_82538EF0(ctx, base);
+      ctx.r3.u64 = agent;
+      ctx.r4.u64 = fb_color;
+      ctx.r5.u64 = fb_argb;
+      __imp__sub_82538FE8(ctx, base);
+      if (advance_to_color) {
+        const uint32_t game_mode = Ld32(base, screen + 772u);
+        if (game_mode < 32u && ValidGuest(screen + (game_mode + 104u) * 4u, 4u)) {
+          St32(base, screen + (game_mode + 104u) * 4u, fb_head);
+        }
+        ctx.r3.u64 = screen;
+        sub_8289C018(ctx, base);
+      }
+      ctx = saved_ctx;
+    }
   }
   __imp__sub_8289AD08(ctx, base);
 }

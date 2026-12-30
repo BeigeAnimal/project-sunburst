@@ -16,6 +16,9 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <nlohmann/json.hpp>
 
@@ -708,6 +711,66 @@ bool HexToSha256Bytes(const std::string& hex, uint8_t out_hash[32]) {
   return true;
 }
 
+bool DecodePngRgbaFromMemory(const std::vector<uint8_t>& png_bytes, uint32_t& out_w,
+                             uint32_t& out_h, std::vector<uint8_t>& out_rgba) {
+  out_w = 0;
+  out_h = 0;
+  out_rgba.clear();
+  if (png_bytes.empty() || png_bytes.size() > 4u * 1024u * 1024u) return false;
+
+  thread_local bool t_com_init = false;
+  if (!t_com_init) {
+    const HRESULT chr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(chr) || chr == RPC_E_CHANGED_MODE) t_com_init = true;
+  }
+
+  using Microsoft::WRL::ComPtr;
+  ComPtr<IWICImagingFactory> factory;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&factory))) ||
+      !factory) {
+    return false;
+  }
+
+  ComPtr<IWICStream> stream;
+  if (FAILED(factory->CreateStream(&stream)) || !stream) return false;
+  if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(png_bytes.data()),
+                                          static_cast<DWORD>(png_bytes.size())))) {
+    return false;
+  }
+
+  ComPtr<IWICBitmapDecoder> decoder;
+  if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr,
+                                              WICDecodeMetadataCacheOnDemand, &decoder)) ||
+      !decoder) {
+    return false;
+  }
+
+  ComPtr<IWICBitmapFrameDecode> frame;
+  if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return false;
+
+  ComPtr<IWICFormatConverter> conv;
+  if (FAILED(factory->CreateFormatConverter(&conv)) || !conv) return false;
+  if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                              nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+    return false;
+  }
+
+  UINT w = 0, h = 0;
+  if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 512u || h > 512u) return false;
+
+  const UINT stride = w * 4u;
+  out_rgba.resize(static_cast<size_t>(stride) * h);
+  if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(out_rgba.size()),
+                              out_rgba.data()))) {
+    out_rgba.clear();
+    return false;
+  }
+  out_w = w;
+  out_h = h;
+  return true;
+}
+
 bool LoadCd2AgentSummary(const std::string& path, Cd2AgentSummary& out_summary,
                          std::string& out_error) {
   std::ifstream ifs(Utf8ToPath(path), std::ios::binary | std::ios::ate);
@@ -752,6 +815,8 @@ bool LoadCd2AgentSummary(const std::string& path, Cd2AgentSummary& out_summary,
   }
 
   int manifest_idx = -1;
+  int default_thumb_idx = -1;
+  std::unordered_map<std::string, int> entry_indices;
   std::unordered_set<std::string> lower_seen;
   for (mz_uint i = 0; i < num_files; ++i) {
     mz_zip_archive_file_stat st{};
@@ -772,7 +837,9 @@ bool LoadCd2AgentSummary(const std::string& path, Cd2AgentSummary& out_summary,
       out_error = "duplicate path in archive: " + nm;
       return false;
     }
+    entry_indices.emplace(nm, static_cast<int>(i));
     if (nm == "manifest.json") manifest_idx = static_cast<int>(i);
+    if (low == "thumbnail.png") default_thumb_idx = static_cast<int>(i);
   }
   if (manifest_idx < 0) {
     out_error = "missing manifest.json";
@@ -813,6 +880,23 @@ bool LoadCd2AgentSummary(const std::string& path, Cd2AgentSummary& out_summary,
     }
     if (j.contains("co_op") && j["co_op"].is_object()) {
       s.allow_p2p_share = j["co_op"].value("allow_p2p_share", true);
+    }
+    int thumb_idx = default_thumb_idx;
+    if (j.contains("thumbnail") && j["thumbnail"].is_string()) {
+      const std::string tp = j["thumbnail"].get<std::string>();
+      if (!tp.empty() && IsSafeArchivePath(tp)) {
+        auto it = entry_indices.find(tp);
+        if (it != entry_indices.end()) thumb_idx = it->second;
+      }
+    }
+    if (thumb_idx >= 0) {
+      std::vector<uint8_t> thumb_bytes;
+      std::string thumb_err;
+      uint64_t thumb_total = total_uncomp;
+      if (ExtractEntryBytes(zip, thumb_idx, thumb_bytes, thumb_total,
+                            total_uncomp + 4u * 1024u * 1024u, thumb_err)) {
+        DecodePngRgbaFromMemory(thumb_bytes, s.thumb_width, s.thumb_height, s.thumb_rgba);
+      }
     }
   } catch (const nlohmann::json::exception& ex) {
     out_error = std::string("invalid manifest.json field: ") + ex.what();

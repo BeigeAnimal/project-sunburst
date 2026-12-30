@@ -16,7 +16,7 @@
 #define NOMINMAX
 #endif
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -96,15 +96,48 @@ class D3D12Backend {
   static constexpr uint32_t kUploadRingBytesPerFrame = 256 * 1024 * 1024;  // 256 MB
   static constexpr uint32_t kUiUploadBytesPerFrame = 8 * 1024 * 1024;      // 8 MB reserved for guest UI/cursor
   static constexpr uint32_t kOcclusionQueryCapacity = 4096;
+  static constexpr uint32_t kTimestampQueryCapacity = 256;
+  static constexpr uint32_t kMaxTimedResolves = 122;
 
-  static D3D12Backend& Instance();
+  enum class GpuProfMarkId : uint32_t {
+    kAoStart = 2,
+    kAoEnd = 3,
+    kAaStart = 4,
+    kAaEnd = 5,
+    kPostCopyStart = 6,
+    kPostCopyEnd = 7,
+    kPresentBlitStart = 8,
+    kPresentBlitEnd = 9,
+    kUiStart = 10,
+    kAaMvEnd = 11,
+  };
+
+  bool gpu_prof_enabled() const { return gpu_prof_enabled_; }
+  void GpuProfMark(GpuProfMarkId mark);
+  uint32_t GpuProfBeginResolve(uint8_t kind);  // 1=copy, 2=blit, 3=other; UINT32_MAX if disabled/full
+  void GpuProfEndResolve(uint32_t idx);
+  void GpuProfAddDraw(bool is_shadow, bool is_depth_only, bool is_full_res, bool is_half_res);
+  void GpuProfAddBarrierCall(uint32_t count = 1u);
+  void GpuProfAddResolveSkipped();
+  void GpuProfRecordGuestSwap(uint64_t guest_work_us, uint64_t drain_wait_us,
+                              uint64_t guest_pre_draw_us = 0,
+                              uint64_t guest_draw_span_us = 0);
+  void GpuProfRecordReplayTime(uint64_t replay_us);
+  void GpuProfRecordAoAaCpu(uint64_t aoaa_us);
+
+  static D3D12Backend& Instance() {
+    if (s_instance_) return *s_instance_;
+    return InitInstance();
+  }
 
   bool Initialize(HWND hwnd, uint32_t width, uint32_t height);
+  void BeginShutdown();
   void Shutdown();
 
   void SetUISystem(rex::ui::IUISystem* ui) { ui_system_ = ui; }
   void SetGraphicsSystem(rex::gpu::IGraphicsSystem* gfx) { graphics_system_ = gfx; }
   void SetWindowClosing() { window_closing_.store(true, std::memory_order_release); }
+  bool shutting_down() const { return shutting_down_.load(std::memory_order_acquire); }
   bool IsWindowFullscreen() const;
   void SetPendingWindow(HWND hwnd, uint32_t width, uint32_t height);
   bool EnsureInitialized();
@@ -173,6 +206,11 @@ class D3D12Backend {
   // Helpers for texture/buffer upload on active command list
   void TransitionResource(ID3D12Resource* res, D3D12_RESOURCE_STATES before,
                           D3D12_RESOURCE_STATES after);
+  void TransitionResources(const D3D12_RESOURCE_BARRIER* barriers, uint32_t count);
+  uint32_t upload_ring_bytes() const { return upload_ring_bytes_; }
+  uint32_t vendor_id() const { return vendor_id_; }
+  uint64_t dedicated_vram_mb() const { return dedicated_vram_mb_; }
+  bool is_uma() const { return is_uma_; }
   void TrackFrameResource(ComPtr<ID3D12Resource> res);
 
   ID3D12Device* device() const { return device_.Get(); }
@@ -220,6 +258,8 @@ class D3D12Backend {
   std::mutex& mutex() { return mutex_; }
 
  private:
+  static D3D12Backend& InitInstance();
+  static inline D3D12Backend* s_instance_ = nullptr;
   D3D12Backend() = default;
   ~D3D12Backend();
 
@@ -276,6 +316,30 @@ class D3D12Backend {
     ComPtr<ID3D12Resource> occ_readback;
     const uint64_t* occ_cpu_ptr = nullptr;
     uint32_t occ_cursor = 0;
+    ComPtr<ID3D12QueryHeap> ts_query_heap;
+    ComPtr<ID3D12Resource> ts_readback;
+    const uint64_t* ts_cpu_ptr = nullptr;
+    uint32_t ts_used_mask = 0;
+    uint32_t ts_resolve_count = 0;
+    std::array<uint8_t, kMaxTimedResolves> ts_resolve_kind{};
+    bool ts_has_pending = false;
+    uint32_t prof_draws = 0;
+    uint32_t prof_shadow_draws = 0;
+    uint32_t prof_depth_draws = 0;
+    uint32_t prof_full_draws = 0;
+    uint32_t prof_half_draws = 0;
+    uint32_t prof_res_copy = 0;
+    uint32_t prof_res_blit = 0;
+    uint32_t prof_res_other = 0;
+    uint32_t prof_res_skip = 0;
+    uint32_t prof_barrier_calls = 0;
+    uint32_t prof_barriers = 0;
+    uint64_t prof_replay_us = 0;
+    uint64_t prof_pop_wait_us = 0;
+    uint64_t prof_aoaa_cpu_us = 0;
+    uint64_t prof_e2p_cpu_us = 0;
+    uint64_t prof_sync_lag_us = 0;
+    uint64_t prof_worker_frame_start_ns = 0;
     std::vector<ComPtr<ID3D12Resource>> transient_resources;
     std::vector<uint32_t> deferred_free_srvs;
     std::vector<uint32_t> deferred_free_guest_addrs;
@@ -335,6 +399,42 @@ class D3D12Backend {
 
   std::atomic<uint64_t> last_wait_us_{0};
   std::atomic<uint64_t> last_present_us_{0};
+  bool gpu_prof_enabled_ = false;
+  uint64_t ts_freq_ = 0;
+  uint64_t prof_frames_ = 0;
+  double prof_gpu_total_ms_ = 0.0;
+  double prof_gpu_total_max_ms_ = 0.0;
+  double prof_gpu_ao_ms_ = 0.0;
+  double prof_gpu_aa_ms_ = 0.0;
+  double prof_gpu_aa_mv_ms_ = 0.0;
+  double prof_gpu_post_copy_ms_ = 0.0;
+  double prof_gpu_res_copy_ms_ = 0.0;
+  double prof_gpu_res_blit_ms_ = 0.0;
+  double prof_gpu_res_other_ms_ = 0.0;
+  double prof_gpu_blit_ms_ = 0.0;
+  double prof_gpu_ui_ms_ = 0.0;
+  double prof_guest_ms_ = 0.0;
+  double prof_guest_pre_ms_ = 0.0;
+  double prof_guest_draw_ms_ = 0.0;
+  double prof_drain_ms_ = 0.0;
+  double prof_wait_ms_ = 0.0;
+  double prof_present_ms_ = 0.0;
+  double prof_replay_ms_ = 0.0;
+  double prof_pop_wait_ms_ = 0.0;
+  double prof_aoaa_cpu_ms_ = 0.0;
+  double prof_e2p_cpu_ms_ = 0.0;
+  double prof_sync_lag_ms_ = 0.0;
+  uint64_t prof_sum_draws_ = 0;
+  uint64_t prof_sum_shadow_ = 0;
+  uint64_t prof_sum_depth_ = 0;
+  uint64_t prof_sum_full_ = 0;
+  uint64_t prof_sum_half_ = 0;
+  uint64_t prof_sum_res_copy_ = 0;
+  uint64_t prof_sum_res_blit_ = 0;
+  uint64_t prof_sum_res_other_ = 0;
+  uint64_t prof_sum_res_skip_ = 0;
+  uint64_t prof_sum_bar_calls_ = 0;
+  uint64_t prof_sum_bars_ = 0;
   std::array<FrameContext, kFrameCount> frames_{};
   std::array<ComPtr<ID3D12Resource>, kFrameCount> backbuffers_{};
   uint32_t frame_index_ = 0;
@@ -394,6 +494,16 @@ class D3D12Backend {
   uint32_t next_sampler_index_ = 0;
   uint32_t next_rtv_index_ = kFrameCount;  // 0..kFrameCount-1 reserved for backbuffers
   uint32_t next_dsv_index_ = 0;
+
+  // Adapter capabilities & VRAM-aware sizing
+  uint32_t vendor_id_ = 0;
+  uint32_t device_id_ = 0;
+  uint64_t dedicated_vram_mb_ = 0;
+  uint32_t binding_tier_ = 0;
+  uint32_t shader_model_ = 0;
+  bool is_uma_ = false;
+  bool is_cache_coherent_uma_ = false;
+  uint32_t upload_ring_bytes_ = kUploadRingBytesPerFrame;
 };
 
 }  // namespace crackdown2::renderer
